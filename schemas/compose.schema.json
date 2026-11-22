@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://homelab.dev/schemas/compose.schema.json",
+  "title": "Duckyard Compose Package",
+  "description": "The supported package subset of Docker Compose. The Agent generates the Compose document it runs from this definition.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["services"],
+  "properties": {
+    "services": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "$ref": "#/$defs/service" }
+    },
+    "networks": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "internal": { "type": "boolean" } }
+      }
+    }
+  },
+  "$defs": {
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
+    "names": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/name" } },
+    "duration": { "type": "string", "pattern": "^([0-9]+(ms|us|ns|h|m|s))+$" },
+    "service": {
+      "type": "object",
+      "required": ["image"],
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "description": "An exact SemVer tag or SHA-256 image digest. Use a digest for reproducible pulls.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "anyOf": [
+            { "pattern": "@sha256:[a-f0-9]{64}$" },
+            { "pattern": ":v?(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$" }
+          ]
+        },
+        "restart": { "enum": ["no", "unless-stopped"] },
+        "environment": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "type": "string" }
+        },
+        "command": {
+          "description": "Container command arguments in exec form.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "ports": {
+          "description": "Use [hostIP:]published:target[/tcp|udp]. The address defaults to 127.0.0.1. Published and target ports may reference integer config fields.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "volumes": {
+          "description": "Use ${HOMELAB_STORAGE_ID}:/declared/mount[:ro|rw] for a directory declared in app.yaml.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "networks": { "$ref": "#/$defs/names" },
+        "depends_on": { "$ref": "#/$defs/names" },
+        "healthcheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["test"],
+          "properties": {
+            "test": {
+              "type": "array",
+              "minItems": 2,
+              "prefixItems": [{ "const": "CMD" }],
+              "items": { "type": "string" }
+            },
+            "interval": { "$ref": "#/$defs/duration" },
+            "timeout": { "$ref": "#/$defs/duration" },
+            "start_period": { "$ref": "#/$defs/duration" },
+            "retries": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    }
+  }
+}

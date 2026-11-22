@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://homelab.dev/schemas/app.schema.json",
+  "title": "Duckyard App Package",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": { "const": "homelab.dev/v1" },
+    "kind": { "const": "App" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "version"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1 },
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+        },
+        "description": { "type": "string" },
+        "category": { "type": "string" },
+        "icon": { "type": "string", "pattern": "^[a-zA-Z0-9_-]+\\.(svg|png|jpg|webp)$" }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runtime"],
+      "properties": {
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "file"],
+          "properties": {
+            "type": { "const": "docker-compose" },
+            "file": { "const": "compose.yaml" }
+          }
+        },
+        "config": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/config" }
+        },
+        "ingress": {
+          "description": "Service metadata for manual routing. Duckyard does not configure routing in this version.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "service", "port", "protocol"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "service": { "$ref": "#/$defs/id" },
+            "port": { "$ref": "#/$defs/port" },
+            "protocol": { "enum": ["http", "https"] },
+            "hostnameConfigKey": { "$ref": "#/$defs/configKey" }
+          }
+        },
+        "health": {
+          "description": "HTTP GET to a published port on the selected service, through the Agent's loopback interface.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "path"],
+          "properties": {
+            "type": { "const": "http" },
+            "service": { "$ref": "#/$defs/id" },
+            "port": { "$ref": "#/$defs/port" },
+            "path": { "type": "string", "pattern": "^/([^/?#][^?#]*)?$" },
+            "intervalSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+            "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+          }
+        },
+        "storage": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "type", "mountPath"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "type": { "const": "directory" },
+              "mountPath": { "type": "string", "pattern": "^/[^/]" },
+              "backup": { "type": "boolean" }
+            }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memoryLimit": {
+              "description": "Memory limit of at least 6 MiB, given in bytes or an IEC unit.",
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(B|Ki|Mi|Gi|Ti)?$"
+            },
+            "cpuLimit": {
+              "type": "number",
+              "minimum": 0.01,
+              "exclusiveMaximum": 92233.720368548
+            }
+          }
+        },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hostNetwork": { "const": false },
+            "privileged": { "const": false },
+            "hostPaths": { "type": "array", "maxItems": 0 }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
+    "configKey": {
+      "type": "string",
+      "pattern": "^[A-Z_][A-Z0-9_]*$",
+      "not": { "pattern": "^HOMELAB_" }
+    },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "type"],
+      "properties": {
+        "key": { "$ref": "#/$defs/configKey" },
+        "label": { "type": "string", "minLength": 1 },
+        "type": { "enum": ["string", "integer", "boolean", "enum", "password", "secret", "path"] },
+        "default": { "type": ["integer", "boolean", "string"] },
+        "required": { "type": "boolean" },
+        "immutable": { "type": "boolean" },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "enum" } } },
+          "then": { "required": ["options"], "properties": { "default": { "type": "string" } } },
+          "else": { "not": { "required": ["options"] } }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["password", "secret"] } } },
+          "then": { "not": { "required": ["default"] } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "integer" } } },
+          "then": { "properties": { "default": { "type": "integer" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "boolean" } } },
+          "then": { "properties": { "default": { "type": "boolean" } } }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["string", "path"] } } },
+          "then": { "properties": { "default": { "type": "string" } } }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,44 @@
+apiVersion: homelab.dev/v1
+kind: App
+metadata:
+  id: whoami
+  name: Whoami
+  version: 1.0.0
+  description: HTTP service that reports request and container information.
+  category: Utilities
+spec:
+  runtime:
+    type: docker-compose
+    file: compose.yaml
+  config:
+    - key: HOSTNAME
+      label: Display name
+      type: string
+      default: whoami.home.arpa
+      required: true
+    - key: HOST_PORT
+      label: Published HTTP port
+      type: integer
+      default: 8081
+      required: true
+    - key: BIND_ADDRESS
+      label: Listen address
+      type: enum
+      default: 127.0.0.1
+      options: [127.0.0.1, 0.0.0.0]
+      required: true
+    - key: APP_PORT
+      label: Container HTTP port
+      type: integer
+      default: 80
+      required: true
+      immutable: true
+  health:
+    type: http
+    service: web
+    path: /
+    intervalSeconds: 10
+    timeoutSeconds: 3
+  resources:
+    memoryLimit: 128Mi
+    cpuLimit: 0.5
