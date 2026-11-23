@@ -1,0 +1,26 @@
+[Unit]
+Description=Duckyard Server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=duckyard-server
+Group=duckyard-server
+StateDirectory=duckyard-server
+StateDirectoryMode=0700
+Environment=DUCKYARD_STATE_DIR=/var/lib/duckyard-server
+Environment=DUCKYARD_CATALOG_DIR=/usr/local/share/duckyard/catalog
+Environment=DUCKYARD_WEB_DIR=/usr/local/share/duckyard/web
+EnvironmentFile=-/etc/duckyard/server.env
+LoadCredential=admin-password:/etc/duckyard/admin-password
+ExecStart=/usr/local/bin/duckyard-server --admin-password-file ${CREDENTIALS_DIRECTORY}/admin-password
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
