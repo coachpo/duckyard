@@ -1,0 +1,24 @@
+[Unit]
+Description=Duckyard Host Agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=duckyard-agent
+Group=duckyard-agent
+SupplementaryGroups=docker
+StateDirectory=duckyard-agent
+StateDirectoryMode=0700
+Environment=DUCKYARD_STATE_DIR=/var/lib/duckyard-agent
+EnvironmentFile=-/etc/duckyard/agent.env
+ExecStart=/usr/local/bin/duckyard-agent
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

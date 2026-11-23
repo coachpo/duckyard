@@ -1,0 +1,339 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"duckyard/internal/apppackage"
+	"duckyard/internal/model"
+)
+
+func TestApplicationLogsRedactSecretsAndKeepUTF8(t *testing.T) {
+	containers := []container{{Name: "dy-project-web-1", Service: "web"}}
+	output := []byte("web-1  | before multi-first\nweb-1  | multi-last and sample-token\nweb-1  | " + strings.Repeat("界", 2000) + "\n")
+	logs := parseLogs(output, containers, []string{"sample-token", "multi-first\nmulti-last"})
+	if len(logs) != 3 || logs[0].Service != "web" {
+		t.Fatalf("unexpected parsed logs = %#v", logs)
+	}
+	if logs[0].Line != "before [redacted]" || logs[1].Line != "[redacted] and [redacted]" {
+		t.Fatal("parsed logs did not redact complete and multiline secrets")
+	}
+	if !utf8.ValidString(logs[2].Line) || len(logs[2].Line) > 4096 {
+		t.Fatal("a long log entry was truncated incorrectly")
+	}
+}
+
+func TestDockerLogTailKeepsCompleteRecentLines(t *testing.T) {
+	var tail logTail
+	write := func(chunk string) {
+		t.Helper()
+		if n, err := tail.Write([]byte(chunk)); n != len(chunk) || err != nil {
+			t.Fatalf("Docker output was not drained: wrote %d of %d, %v", n, len(chunk), err)
+		}
+	}
+	write("oldest\n" + strings.Repeat(strings.Repeat("a", 4000)+"\n", 80))
+	write("complete ")
+	write("before large line\n" + strings.Repeat("b", dockerOutputLimit))
+	write("partial credential\ncomplete after large line\n")
+	got := string(tail.bytes())
+	if len(got) > dockerOutputLimit || strings.Contains(got, "oldest") || strings.Contains(got, "partial credential") {
+		t.Fatal("log tail exceeded its limit or retained an evicted or partial line")
+	}
+	if !strings.HasSuffix(got, "complete before large line\ncomplete after large line\n") {
+		t.Fatal("complete recent lines were missing")
+	}
+}
+
+func TestDockerLogTailKeepsNewestTimestampsAcrossServices(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		count int
+		width int
+	}{
+		{name: "line limit", count: maxLogLines + 1, width: 10},
+		{name: "byte limit", count: 80, width: 4000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const newer = "web-1 | 2026-11-22T10:00:02.000000000Z latest\n"
+			const middle = "web-1 | 2026-11-22T10:00:01.000000000Z earlier\n"
+			older := "database-1 | 2026-11-22T10:00:00.000000000Z " + strings.Repeat("x", test.width) + "\n"
+			var tail logTail
+			for _, part := range []string{newer, middle, strings.Repeat(older, test.count)} {
+				if _, err := tail.Write([]byte(part)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := tail.bytes()
+			if len(got) > dockerOutputLimit || strings.Count(string(got), "\n") > maxLogLines {
+				t.Fatalf("log tail exceeded its bounds: %d bytes", len(got))
+			}
+			if !strings.HasSuffix(string(got), middle+newer) {
+				t.Fatal("older lines delivered later displaced or reordered newer lines")
+			}
+		})
+	}
+}
+
+func TestDockerDiagnosticLimitDoesNotCloseStream(t *testing.T) {
+	var output boundedOutput
+	size := dockerOutputLimit + 1
+	if n, err := output.Write(make([]byte, size)); n != size || err != nil || !output.truncated || output.buffer.Len() != dockerOutputLimit {
+		t.Fatalf("diagnostic stream boundary: write = %d, %v, buffered = %d", n, err, output.buffer.Len())
+	}
+}
+
+func TestHeartbeatBatchesRespectEncodedSizeAndReportOrder(t *testing.T) {
+	h := model.Heartbeat{RuntimeStatus: "ready", Instances: []model.InstanceReport{
+		{DeploymentID: "a", Logs: []model.LogLine{{Service: "web", Line: strings.Repeat("<", 100)}}},
+		{DeploymentID: "b", Logs: []model.LogLine{{Service: "web", Line: strings.Repeat("<", 100)}}},
+		{DeploymentID: "c", Logs: []model.LogLine{{Service: "web", Line: strings.Repeat("<", 300)}}},
+	}}
+	const limit = 1024
+	batches, err := heartbeatBatches(h, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reports []model.InstanceReport
+	for _, batch := range batches {
+		body, err := json.Marshal(batch)
+		if err != nil || len(body) > limit || batch.RuntimeStatus != "ready" || len(batch.Instances) == 0 {
+			t.Fatalf("invalid heartbeat batch: size %d, instances %d, error %v", len(body), len(batch.Instances), err)
+		}
+		reports = append(reports, batch.Instances...)
+	}
+	if len(reports) != 3 || reports[0].DeploymentID != "a" || reports[1].DeploymentID != "b" || reports[2].DeploymentID != "c" {
+		t.Fatalf("reports missing or out of order: %+v", reports)
+	}
+	if len(reports[0].Logs) != 1 || len(reports[1].Logs) != 1 || reports[2].Logs != nil {
+		t.Fatal("reports lost logs that fit or failed to omit a tail larger than a frame")
+	}
+}
+
+type samplingRuntime struct {
+	onContainers func() error
+	logErr       error
+}
+
+func (samplingRuntime) ready(context.Context) (bool, string) { return true, "" }
+
+func (r samplingRuntime) compose(context.Context, string, string, int64, ...string) ([]byte, error) {
+	return nil, r.logErr
+}
+
+func (r samplingRuntime) containers(context.Context, string, string, int64) ([]container, error) {
+	if r.onContainers != nil {
+		if err := r.onContainers(); err != nil {
+			return nil, err
+		}
+	}
+	return []container{{Service: "web", State: "running"}}, nil
+}
+
+func (samplingRuntime) stats(context.Context, []container) model.Resources { return model.Resources{} }
+
+func monitoredDeployment(id string) deploymentRecord {
+	return deploymentRecord{
+		Deployment: model.Deployment{ID: id, Generation: 1},
+		Operation:  receipt{Result: &model.TaskResult{}},
+		Runtime: &recipe{
+			Generation: 1,
+			Plan:       apppackage.Plan{Compose: apppackage.Composition{Services: map[string]apppackage.Service{"web": {}}}},
+		},
+	}
+}
+
+func TestCollectionResumesAfterLastSampledDeployment(t *testing.T) {
+	m := monitor{}
+	a := &agent{store: &journal{data: make(map[string]deploymentRecord)}}
+	for i := range 8 {
+		id := fmt.Sprintf("dep-%d", i)
+		a.store.data[id] = monitoredDeployment(id)
+	}
+	for round := range 2 {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		entered := make(chan struct{}, 4)
+		a.runtime = samplingRuntime{onContainers: func() error {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return nil
+		}}
+		result := make(chan []model.InstanceReport, 1)
+		go func() { result <- m.collect(ctx, t.Context(), a) }()
+		for range 4 {
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				cancel()
+				t.Fatal("collection did not schedule its first group of deployments")
+			}
+		}
+		cancel()
+		reports := <-result
+		if len(reports) != 4 {
+			t.Fatalf("round %d collected %d deployments", round, len(reports))
+		}
+		for i, report := range reports {
+			if report.DeploymentID != fmt.Sprintf("dep-%d", round*4+i) {
+				t.Fatalf("round %d sampled the wrong deployment: %s", round, report.DeploymentID)
+			}
+		}
+	}
+}
+
+func TestSnapshotsDistinguishUnavailableAndEmptyTelemetry(t *testing.T) {
+	m := monitor{}
+	record := monitoredDeployment("dep-a")
+	a := &agent{runtime: samplingRuntime{onContainers: func() error { return context.DeadlineExceeded }}}
+	if got := m.snapshot(t.Context(), t.Context(), a, record); got != nil {
+		t.Fatalf("failed container sample created a report: %+v", got)
+	}
+	a.runtime = samplingRuntime{logErr: errors.New("runtime logs unavailable")}
+	if got := m.snapshot(t.Context(), t.Context(), a, record); got == nil || got.Logs != nil {
+		t.Fatalf("failed logs were treated as an empty sample: %+v", got)
+	}
+	a.runtime = samplingRuntime{}
+	if got := m.snapshot(t.Context(), t.Context(), a, record); got == nil || got.Logs == nil || len(got.Logs) != 0 {
+		t.Fatalf("successful empty logs were treated as missing: %+v", got)
+	}
+}
+
+func TestHealthProbeOutlivesTelemetryCollection(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			started <- struct{}{}
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := monitoredDeployment("dep-health")
+	record.Runtime.Plan.Health = &apppackage.Probe{Host: host, Port: number, Path: "/", IntervalSeconds: 30, TimeoutSeconds: 5}
+	m := monitor{}
+	a := &agent{runtime: samplingRuntime{}}
+	sample, cancelSample := context.WithCancel(t.Context())
+	defer cancelSample()
+	deadline, cancelProbe := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelProbe()
+	if got := m.snapshot(sample, deadline, a, record); got == nil || got.Health != "starting" {
+		t.Fatalf("initial health = %+v", got)
+	}
+	select {
+	case <-started:
+	case <-deadline.Done():
+		t.Fatal("probe did not start")
+	}
+	cancelSample()
+	if got := m.probe(deadline, record); got != "starting" {
+		t.Fatalf("sampling cancellation changed the active probe to %q", got)
+	}
+	close(release)
+	for {
+		status := m.probe(deadline, record)
+		if status == "healthy" {
+			break
+		}
+		if status != "starting" || !wait(deadline, time.Millisecond) {
+			t.Fatalf("probe did not report its successful response: %s", status)
+		}
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("made %d simultaneous requests for one deployment generation", got)
+	}
+}
+
+func TestMemoryMetricsDistinguishZeroFromMissing(t *testing.T) {
+	total, used := memoryUsage("MemTotal: 64 kB\nMemAvailable: 0 kB\n")
+	if total != 64*1024 || used == nil || *used != total {
+		t.Fatalf("expected all reported memory to be used, total = %d, used = %v", total, used)
+	}
+	_, used = memoryUsage("MemTotal: 64 kB\n")
+	if used != nil {
+		t.Fatalf("missing MemAvailable produced a measurement: %d", *used)
+	}
+	stats := sumContainerStats([]containerStats{{CPUPercent: "0.00%", MemUsage: "0B / 64MiB"}})
+	if stats.CPUPercent == nil || *stats.CPUPercent != 0 || stats.MemoryUsed == nil || *stats.MemoryUsed != 0 {
+		t.Fatalf("measured idle container lost zero readings: %+v", stats)
+	}
+	stats = sumContainerStats([]containerStats{
+		{CPUPercent: "1.00%", MemUsage: "12B / 64MiB"},
+		{CPUPercent: "--", MemUsage: "13B / 64MiB"},
+	})
+	if stats.CPUPercent != nil || stats.MemoryUsed == nil || *stats.MemoryUsed != 25 {
+		t.Fatalf("partial CPU sample replaced prior data or discarded valid memory: %+v", stats)
+	}
+}
+
+func TestDockerStatsIncludePausedContainers(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	const fakeDocker = `#!/bin/sh
+if [ "$5" != stats ]; then exit 1; fi
+shift 8
+for id do
+  case "$id" in
+    paused-id) printf '%s\n' '{"CPUPerc":"0.00%","MemUsage":"24MiB / 64MiB"}' ;;
+    running-id) printf '%s\n' '{"CPUPerc":"1.00%","MemUsage":"12MiB / 64MiB"}' ;;
+    *) exit 1 ;;
+  esac
+done
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDocker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	d := docker{socket: filepath.Join(dir, "unused.sock"), config: dir, lock: lock}
+	paused := container{ID: "paused-id", State: "paused"}
+	running := container{ID: "running-id", State: "running"}
+	exited := container{ID: "exited-id", State: "exited"}
+	for _, test := range []struct {
+		name       string
+		containers []container
+		cpu        float64
+		memory     uint64
+	}{
+		{name: "paused only", containers: []container{paused}, memory: 24 << 20},
+		{name: "running and paused", containers: []container{running, paused, exited}, cpu: 1, memory: 36 << 20},
+		{name: "stopped", containers: []container{exited}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := d.stats(t.Context(), test.containers)
+			if got.CPUPercent == nil || got.MemoryUsed == nil {
+				t.Fatalf("stats missing for %s: %+v", test.name, got)
+			}
+			if *got.CPUPercent != test.cpu || *got.MemoryUsed != test.memory {
+				t.Fatalf("CPU = %g%%, memory = %d B, want %g%% and %d B", *got.CPUPercent, *got.MemoryUsed, test.cpu, test.memory)
+			}
+		})
+	}
+}

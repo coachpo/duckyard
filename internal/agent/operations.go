@@ -1,0 +1,441 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"duckyard/internal/apppackage"
+	"duckyard/internal/model"
+)
+
+var taskIdentifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,99}$`)
+
+var errorDetails = map[string]string{
+	"STALE_TASK":           "This deployment generation was already processed.",
+	"INVALID_TASK":         "The task failed local identity or placement checks.",
+	"INVALID_PACKAGE":      "The deployment definition failed Agent validation.",
+	"DEPLOYMENT_TOO_LARGE": "The rendered deployment exceeds the Agent's supported size.",
+	"AGENT_STORAGE_ERROR":  "The Agent could not prepare private deployment files.",
+	"DOCKER_UNAVAILABLE":   "The local Docker Engine or Compose plugin is unavailable.",
+	"PORT_CONFLICT":        "Docker could not bind the requested host port.",
+	"IMAGE_PULL_FAILED":    "Docker could not pull an image in this release.",
+	"COMPOSE_FAILED":       "Docker Compose could not apply the requested change.",
+	"HEALTH_CHECK_FAILED":  "The application did not become healthy within the verification window.",
+	"RESTART_UNCERTAIN":    "The Agent was interrupted during restart. Inspect the application before retrying.",
+	"ROLLBACK_FAILED":      "The Agent could not recover the deployment after the failed change.",
+}
+
+type agent struct {
+	client   controller
+	hostID   string
+	store    *journal
+	runtime  composeRuntime
+	projects string
+}
+
+type changeResult struct {
+	candidate *recipe
+	report    *model.InstanceReport
+	code      string
+}
+
+func validTask(task model.Task, hostID string) bool {
+	d := task.Deployment
+	if d.HostID != hostID || d.Generation < 1 || !taskIdentifier.MatchString(d.ID) ||
+		!taskIdentifier.MatchString(d.InstanceID) || !taskIdentifier.MatchString(d.ComposeProject) ||
+		!taskIdentifier.MatchString(task.OperationID) {
+		return false
+	}
+	switch task.Type {
+	case "install", "start", "restart":
+		return task.DesiredState == "running"
+	case "stop":
+		return task.DesiredState == "stopped"
+	case "uninstall":
+		return task.DesiredState == "uninstalled"
+	case "apply_config":
+		return task.DesiredState == "running" || task.DesiredState == "stopped"
+	default:
+		return false
+	}
+}
+
+func (a *agent) execute(ctx context.Context, task model.Task) (model.TaskResult, error) {
+	result := model.TaskResult{Generation: task.Deployment.Generation}
+	if !validTask(task, a.hostID) {
+		return failedResult(result, "INVALID_TASK"), nil
+	}
+	record := a.store.load(task.Deployment.ID)
+	switch current := record.Deployment.Generation; {
+	case current == 0:
+		record.Deployment = task.Deployment
+	case current > task.Deployment.Generation || (current == task.Deployment.Generation && record.Operation.ID != task.OperationID):
+		return failedResult(result, "STALE_TASK"), nil
+	case record.Deployment.HostID != task.Deployment.HostID || record.Deployment.InstanceID != task.Deployment.InstanceID || record.Deployment.ComposeProject != task.Deployment.ComposeProject:
+		return failedResult(result, "INVALID_TASK"), nil
+	case current == task.Deployment.Generation && record.Operation.Result != nil:
+		return *record.Operation.Result, nil
+	case current < task.Deployment.Generation && record.Operation.Result == nil:
+		return failedResult(result, "INVALID_TASK"), nil
+	}
+	if record.Operation.ID != task.OperationID {
+		record.Deployment = task.Deployment
+		record.Operation = receipt{ID: task.OperationID, Phase: "preparing"}
+		record.Redact = slices.Clone(record.Redact)
+		for _, value := range task.Secrets {
+			if value != "" && !slices.Contains(record.Redact, value) {
+				record.Redact = append(record.Redact, value)
+			}
+		}
+		if err := a.savePhase(ctx, &record, "preparing"); err != nil {
+			return result, err
+		}
+	}
+
+	dir := filepath.Join(a.projects, record.Deployment.ID)
+	previous := record.Runtime
+	change, err := a.apply(ctx, task, &record, dir)
+	if err != nil {
+		return result, err
+	}
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	result.Report = change.report
+	if change.code == "" {
+		result.Success = true
+		if task.Type == "uninstall" {
+			record.Runtime = nil
+			record.Redact = nil
+			result.Report = &model.InstanceReport{DeploymentID: record.Deployment.ID, Generation: result.Generation, State: "uninstalled", Health: "unknown"}
+		} else {
+			record.Runtime = change.candidate
+		}
+	} else {
+		result = failedResult(result, change.code)
+	}
+	inspectRecipe := record.Runtime
+	if inspectRecipe == nil && change.code == "ROLLBACK_FAILED" {
+		inspectRecipe = change.candidate
+	}
+	if result.Report == nil && inspectRecipe != nil {
+		inspectCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		result.Report, _ = a.inspect(inspectCtx, dir, record, inspectRecipe)
+		cancel()
+	}
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	record.Operation.Phase = "completed"
+	record.Operation.Result = &result
+	if err := a.store.store(record); err != nil {
+		return model.TaskResult{}, err
+	}
+	// Remove only materialized definitions. Deployment storage survives all operations.
+	for _, materialized := range []*recipe{previous, change.candidate} {
+		if materialized != nil && (record.Runtime == nil || materialized.Generation != record.Runtime.Generation) {
+			path := composePath(dir, materialized.Generation)
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("could not remove inactive local Compose definition for deployment %s", record.Deployment.ID)
+			}
+		}
+	}
+	return result, nil
+}
+
+func failedResult(result model.TaskResult, code string) model.TaskResult {
+	result.ErrorCode = code
+	result.Error = errorDetails[code]
+	return result
+}
+
+func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRecord, dir string) (changeResult, error) {
+	work, cancel := context.WithTimeout(ctx, 12*time.Minute)
+	defer cancel()
+	phase := record.Operation.Phase
+	if err := privateDirectory(dir); err != nil {
+		return changeResult{code: "AGENT_STORAGE_ERROR"}, nil
+	}
+	change := changeResult{candidate: record.Runtime}
+	if task.Type == "install" || task.Type == "apply_config" || change.candidate == nil {
+		change.candidate = &recipe{Generation: task.Deployment.Generation, Plan: task.Plan}
+		if phase != "rolling_back" {
+			definition, err := apppackage.Materialize(task.Plan, task.Secrets, dir)
+			if errors.Is(err, apppackage.ErrDeploymentTooLarge) {
+				change.code = "DEPLOYMENT_TOO_LARGE"
+				return change, nil
+			}
+			if errors.Is(err, apppackage.ErrDeploymentStorage) {
+				change.code = "AGENT_STORAGE_ERROR"
+				return change, nil
+			}
+			if err != nil {
+				change.code = "INVALID_PACKAGE"
+				return change, nil
+			}
+			if err := writePrivate(composePath(dir, change.candidate.Generation), definition); err != nil {
+				change.code = "AGENT_STORAGE_ERROR"
+				return change, nil
+			}
+		}
+	}
+	candidate := change.candidate
+	if task.Type != "apply_config" && record.Runtime == nil {
+		// A failed install may have created containers. Keep its recipe for inspection and removal.
+		record.Runtime = candidate
+		if err := a.store.store(*record); err != nil {
+			return change, err
+		}
+	}
+	if phase == "rolling_back" {
+		change.report, change.code = a.rollback(ctx, *record, task, dir, candidate)
+		return change, nil
+	}
+
+	d := task.Deployment
+	command := func(args ...string) error {
+		_, err := a.runtime.compose(work, dir, d.ComposeProject, candidate.Generation, args...)
+		return err
+	}
+	if task.Type == "restart" && phase == "applying" {
+		change.code = "RESTART_UNCERTAIN"
+		return change, nil
+	}
+	if phase == "preparing" || phase == "pulling_images" {
+		if ready, _ := a.ready(work); !ready {
+			change.code = "DOCKER_UNAVAILABLE"
+			return change, nil
+		}
+		if task.Type == "install" || task.Type == "apply_config" {
+			if err := a.savePhase(ctx, record, "pulling_images"); err != nil {
+				return change, err
+			}
+			if err := command("pull", "--policy", "missing"); err != nil {
+				change.code = classifyDockerError(err, "IMAGE_PULL_FAILED")
+				return change, nil
+			}
+		}
+	}
+
+	if phase != "checking_health" {
+		if task.Type == "start" || task.Type == "restart" {
+			if err := candidate.Plan.ValidateStorageDirectories(dir); err != nil {
+				change.code = "AGENT_STORAGE_ERROR"
+				return change, nil
+			}
+		}
+		if err := a.savePhase(ctx, record, "applying"); err != nil {
+			return change, err
+		}
+		var err error
+		switch task.Type {
+		case "install", "start", "apply_config":
+			if task.DesiredState == "stopped" {
+				err = command("stop")
+				if err == nil {
+					err = command("up", "--no-start", "--no-build", "--pull", "never")
+				}
+			} else {
+				// Compose reconciles the project against current container config hashes.
+				err = command("up", "--detach", "--no-build", "--pull", "missing")
+			}
+		case "stop":
+			if phase != "applying" || !a.inactive(work, dir, d, candidate) {
+				err = command("stop")
+			}
+		case "restart":
+			err = command("restart")
+		case "uninstall":
+			err = command("down")
+		}
+		if err != nil {
+			change.code = classifyDockerError(err, "COMPOSE_FAILED")
+			return a.handleChangeFailure(ctx, task, record, dir, change)
+		}
+		if err := a.savePhase(ctx, record, "checking_health"); err != nil {
+			return change, err
+		}
+	}
+	var verified bool
+	change.report, verified = a.verify(ctx, dir, *record, candidate, task.DesiredState)
+	if verified {
+		return change, nil
+	}
+	change.code = "HEALTH_CHECK_FAILED"
+	return a.handleChangeFailure(ctx, task, record, dir, change)
+}
+
+func (a *agent) inactive(ctx context.Context, dir string, d model.Deployment, candidate *recipe) bool {
+	containers, err := a.runtime.containers(ctx, dir, d.ComposeProject, candidate.Generation)
+	if err != nil {
+		return false
+	}
+	state, _ := containerState(candidate.Plan, containers)
+	return state == "stopped"
+}
+
+func (a *agent) handleChangeFailure(ctx context.Context, task model.Task, record *deploymentRecord, dir string, change changeResult) (changeResult, error) {
+	if ctx.Err() != nil {
+		return change, ctx.Err()
+	}
+	if task.Type != "install" && task.Type != "apply_config" {
+		return change, nil
+	}
+	record.Operation.Failure = change.code
+	if err := a.savePhase(ctx, record, "rolling_back"); err != nil {
+		return change, err
+	}
+	change.report, change.code = a.rollback(ctx, *record, task, dir, change.candidate)
+	return change, nil
+}
+
+func (a *agent) rollback(ctx context.Context, record deploymentRecord, task model.Task, dir string, candidate *recipe) (*model.InstanceReport, string) {
+	rollback, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	d := record.Deployment
+	restore := record.Runtime
+	desired := task.DesiredState
+	if task.Type == "install" || restore == nil {
+		// Without an earlier deployment, undo the candidate's Compose changes
+		// and preserve the declared data directories.
+		restore = candidate
+		desired = "uninstalled"
+	}
+	if desired != "uninstalled" {
+		if err := restore.Plan.ValidateStorageDirectories(dir); err != nil {
+			return nil, "ROLLBACK_FAILED"
+		}
+	}
+	command := func(args ...string) error {
+		_, err := a.runtime.compose(rollback, dir, d.ComposeProject, restore.Generation, args...)
+		return err
+	}
+	var err error
+	switch desired {
+	case "uninstalled":
+		err = command("down")
+	case "stopped":
+		err = command("stop")
+		if err == nil {
+			err = command("up", "--no-start", "--no-build", "--pull", "missing")
+		}
+	default:
+		err = command("up", "--detach", "--no-build", "--pull", "missing")
+	}
+	if err != nil {
+		return nil, "ROLLBACK_FAILED"
+	}
+	report, verified := a.verify(ctx, dir, record, restore, desired)
+	if !verified {
+		return report, "ROLLBACK_FAILED"
+	}
+	return report, record.Operation.Failure
+}
+
+func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string) (*model.InstanceReport, bool) {
+	startup, cancel := context.WithTimeout(ctx, 50*time.Second)
+	defer cancel()
+	var observed *model.InstanceReport
+	for startup.Err() == nil {
+		report, present := a.inspect(startup, dir, record, candidate)
+		if report != nil {
+			observed = report
+			switch desired {
+			case "running":
+				if report.State == "running" && report.Health != "starting" {
+					if candidate.Plan.Health == nil {
+						return report, true
+					}
+					// A probe started in the startup window gets its full configured timeout.
+					if probeHealth(ctx, candidate.Plan.Health) {
+						report.Health = "healthy"
+						return report, true
+					}
+					if ctx.Err() == nil {
+						report.Health = "unhealthy"
+					}
+				}
+			case "stopped":
+				if report.State == "stopped" {
+					return report, true
+				}
+			case "uninstalled":
+				if report.State == "stopped" && !present {
+					return report, true
+				}
+			}
+		}
+		if !wait(startup, time.Second) {
+			break
+		}
+	}
+	return observed, false
+}
+
+func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord, candidate *recipe) (*model.InstanceReport, bool) {
+	containers, err := a.runtime.containers(ctx, dir, record.Deployment.ComposeProject, candidate.Generation)
+	if err != nil {
+		return nil, false
+	}
+	state, health := containerState(candidate.Plan, containers)
+	if state == "running" && health != "starting" && candidate.Plan.Health != nil {
+		health = "unknown"
+	}
+	return &model.InstanceReport{
+		DeploymentID: record.Deployment.ID, Generation: record.Deployment.Generation, State: state, Health: health,
+	}, len(containers) != 0
+}
+
+func (a *agent) ready(ctx context.Context) (bool, string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return a.runtime.ready(ctx)
+}
+
+func (a *agent) savePhase(ctx context.Context, record *deploymentRecord, phase string) error {
+	record.Operation.Phase = phase
+	if err := a.store.store(*record); err != nil {
+		return err
+	}
+	if a.client.client == nil {
+		return nil
+	}
+	eventCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	event := model.OperationEvent{Generation: record.Deployment.Generation, Phase: phase, At: time.Now().UTC()}
+	_, _ = a.client.request(eventCtx, http.MethodPost, "/operations/"+record.Operation.ID+"/events", event, nil)
+	return nil
+}
+
+func classifyDockerError(err error, fallback string) string {
+	var dockerErr dockerError
+	if errors.As(err, &dockerErr) {
+		diagnostic := dockerErr.diagnostic
+		if strings.Contains(diagnostic, "port is already allocated") || strings.Contains(diagnostic, "address already in use") {
+			return "PORT_CONFLICT"
+		}
+		if strings.Contains(diagnostic, "cannot connect to the docker daemon") || strings.Contains(diagnostic, "failed to connect to the docker api") {
+			return "DOCKER_UNAVAILABLE"
+		}
+	}
+	return fallback
+}
+
+func wait(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
