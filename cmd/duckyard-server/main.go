@@ -36,6 +36,7 @@ func run() error {
 	listen := flag.String("listen", env("DUCKYARD_LISTEN", "127.0.0.1:8443"), "HTTPS bind address")
 	state := flag.String("state-dir", env("DUCKYARD_STATE_DIR", "var/server"), "private persistent controller state")
 	catalog := flag.String("catalog-dir", env("DUCKYARD_CATALOG_DIR", "catalog"), "local App Package directory")
+	gitConfig := flag.String("marketplace-git-config", env("DUCKYARD_MARKETPLACE_GIT_CONFIG", ""), "optional Git configuration for Marketplace reads")
 	web := flag.String("web-dir", env("DUCKYARD_WEB_DIR", ""), "built Duckyard Web directory")
 	names := flag.String("tls-names", env("DUCKYARD_TLS_NAMES", ""), "additional comma-separated DNS names and IP SANs for the built-in HTTPS certificate")
 	cert := flag.String("tls-cert", env("DUCKYARD_TLS_CERT", ""), "optional HTTPS certificate chain")
@@ -62,7 +63,7 @@ func run() error {
 	}
 	app, err := server.Open(server.Config{
 		StateDir: *state, CatalogDir: *catalog, WebDir: *web, Password: password,
-		TLSNames: tlsNames, TLSCert: *cert, TLSKey: *key, OfflineAfter: threshold,
+		TLSNames: tlsNames, TLSCert: *cert, TLSKey: *key, OfflineAfter: threshold, MarketplaceGitConfig: *gitConfig,
 	})
 	if err != nil {
 		return err

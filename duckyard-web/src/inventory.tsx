@@ -6,6 +6,7 @@ import type { Accepted, AppPackage, Enrollment, Host, Instance } from './api'
 import { ConfigInput, DetailLink, Empty, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest } from './config'
 import type { Config, ConfigValue } from './config'
+import { sourceLabel } from './marketplaces'
 
 const appStates = [
   ['all', 'All'],
@@ -117,10 +118,10 @@ export function CatalogPage({ hostQuery }: { hostQuery: HostQuery }) {
   const [search, setSearch] = useState('')
   const apps = query.data ?? []
   const term = search.trim().toLowerCase()
-  const visible = apps.filter(({ metadata }) => [metadata.name, metadata.id, metadata.category, metadata.description].some((value) => value?.toLowerCase().includes(term)))
+  const visible = apps.filter(({ metadata, source }) => [metadata.name, metadata.id, metadata.category, metadata.description, sourceLabel(source)].some((value) => value?.toLowerCase().includes(term)))
   return (
     <>
-      <Header heading="Catalog" sub="Application packages available from the local Catalog." />
+      <Header heading="Catalog" action={<a className="button" href="#/catalog/marketplaces">Marketplaces</a>} />
       <div className="toolbar">
         <label className="search-field"><Search size={16} /><input type="search" aria-label="Find a package" placeholder="Find a package…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
         <span>{query.data !== undefined && `${visible.length} ${visible.length === 1 ? 'package' : 'packages'}`}</span>
@@ -129,19 +130,20 @@ export function CatalogPage({ hostQuery }: { hostQuery: HostQuery }) {
       {query.data === undefined && !query.error && <Loading label="Loading packages…" />}
       {query.data !== undefined && (visible.length ? (
         <div className="package-list">
-          {visible.map((app) => <article className="package-row" key={`${app.metadata.id}@${app.metadata.version}`}>
+          {visible.map((app) => <article className="package-row" key={`${app.source.id}/${app.metadata.id}@${app.metadata.version}`}>
             <Package className="row-icon" size={20} />
             <div>
               <h2>{app.metadata.name}</h2>
               {app.metadata.description && <p>{app.metadata.description}</p>}
               <small>{[app.metadata.category && title(app.metadata.category), app.metadata.version, app.spec.runtime.type === 'docker-compose' ? 'Docker Compose' : title(app.spec.runtime.type)].filter(Boolean).join(' · ')}</small>
+              <small>{sourceLabel(app.source)}</small>
             </div>
-            <button type="button" className="button" onClick={() => setSelected(app)}>Install<span className="sr-only"> {app.metadata.name}</span></button>
+            <button type="button" className="button" onClick={() => setSelected(app)}>Install<span className="sr-only"> {app.metadata.name} {app.metadata.version} from {sourceLabel(app.source)}</span></button>
           </article>)}
         </div>
       ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={apps.length ? 'No matching packages' : 'No packages available'}>{apps.length
           ? <button className="button" onClick={() => setSearch('')}>Clear search</button>
-          : <p>Add an App Package to the Server’s Catalog directory.</p>}</Empty>)}
+          : <p>Add a Marketplace to browse its packages.</p>}</Empty>)}
       {selected && <InstallDialog app={selected} hostQuery={hostQuery} onClose={() => setSelected(undefined)} />}
     </>
   )
@@ -167,7 +169,7 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
     setWorking(true)
     setError(undefined)
     try {
-      const body = encodeConfigRequest({ appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config }, fields)
+      const body = encodeConfigRequest({ sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config }, fields)
       if (request.current?.signature !== body) request.current = { signature: body, token: crypto.randomUUID() }
       const accepted = await api<Accepted>('/instances', { method: 'POST', body, headers: { 'Idempotency-Key': request.current.token } })
       onClose()
@@ -182,6 +184,7 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
   return (
     <Modal heading={`Install ${app.metadata.name}`} onClose={onClose} busy={working}>
       <Form onSubmit={install} error={error}>
+        <p className="dialog-copy package-origin">{app.metadata.version} · {sourceLabel(app.source)}</p>
         <fieldset disabled={working}>
           <legend className="sr-only">Installation settings</legend>
           <div className="field">

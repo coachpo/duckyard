@@ -24,6 +24,14 @@ import (
 )
 
 const schema = `
+CREATE TABLE IF NOT EXISTS marketplaces (
+ id TEXT PRIMARY KEY, body BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS marketplace_packages (
+ source_id TEXT NOT NULL REFERENCES marketplaces(id) ON DELETE CASCADE,
+ app_id TEXT NOT NULL, version TEXT NOT NULL, app BLOB NOT NULL, compose BLOB NOT NULL,
+ PRIMARY KEY (source_id,app_id,version)
+);
 CREATE TABLE IF NOT EXISTS hosts (
  id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, body BLOB NOT NULL
 );
@@ -67,6 +75,7 @@ CREATE TABLE IF NOT EXISTS reports (
 
 type release struct {
 	ID          string          `json:"id"`
+	Source      *packageSource  `json:"source,omitempty"`
 	AppYAML     []byte          `json:"appYaml"`
 	ComposeYAML []byte          `json:"composeYaml"`
 	Plan        apppackage.Plan `json:"plan"`

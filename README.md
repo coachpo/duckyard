@@ -1,10 +1,10 @@
 # Duckyard
 
-Duckyard 是面向个人 Homelab 单管理员的自托管应用管理器。管理员从本地 Catalog 选择应用包和目标 Linux Host，在 Applications 页面管理实例，在 Hosts 页面查看连接、Docker 就绪和维护状态。
+Duckyard 是面向个人 Homelab 单管理员的自托管应用管理器。管理员从 Catalog 选择应用包和目标 Linux Host，在 Applications 页面管理实例，在 Hosts 页面查看连接、Docker 就绪和维护状态。
 
 ## 项目现状
 
-v1 支持安装、修改配置、启动、停止、重启和卸载。实例由管理员手动放置。v1 不提供内置备份与恢复、应用升级、自动 ingress、跨 Host 迁移、远程 Catalog 和独立 CLI，也没有证书轮换或接管已有部署的操作入口。
+v1 支持安装、修改配置、启动、停止、重启和卸载。实例由管理员手动放置。Catalog 同时提供内置包和由管理员添加的 Git Marketplace。v1 不提供内置备份与恢复、应用升级、自动 ingress、跨 Host 迁移和独立 CLI，也没有证书轮换或接管已有部署的操作入口。
 
 ## 同机启动
 
@@ -41,6 +41,12 @@ DUCKYARD_ENROLLMENT_TOKEN='<enrollment-token>' ./bin/duckyard-agent \
 ```
 
 Host 显示 **Online** 和 **Ready** 后，在 Catalog 选择 **Whoami**，选择这台 Host 并填写实例 ID。实例详情会显示任务和健康状态。安装成功后，在所选 Host 上执行 `curl -fsS http://127.0.0.1:8081/`。
+
+## 添加 Marketplace
+
+管理员在 **Catalog → Marketplaces → Add Marketplace** 输入 Git 仓库 URL，可选填分支、标签或 commit。返回 **Catalog** 即可看到新来源的包，选择包和目标 Host 后提交安装。Server 需要 `git` 命令来拉取 Marketplace。
+
+Marketplace 可手动同步或移除。仓库需要根目录索引，私有来源使用单独配置的 Server 只读凭据。[包作者指南](docs/app-package.md#发布到-git-marketplace) · [Marketplace 运维](docs/operations.md#marketplace-来源)
 
 ## 文档
 

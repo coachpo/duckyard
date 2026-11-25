@@ -34,21 +34,24 @@ type Config struct {
 	TLSNames                               []string
 	TLSCert, TLSKey                        string
 	OfflineAfter                           time.Duration
+	MarketplaceGitConfig                   string
 }
 
 type Server struct {
-	store     *store
-	ca        *authority
-	tls       *tls.Config
-	lock      *os.File
-	password  [32]byte
-	offline   time.Duration
-	apps      []*apppackage.Package
-	webDir    string
-	mux       *http.ServeMux
-	mu        sync.Mutex
-	sessions  map[string]adminSession
-	terminals terminalBroker
+	store                *store
+	ca                   *authority
+	tls                  *tls.Config
+	lock                 *os.File
+	password             [32]byte
+	offline              time.Duration
+	apps                 []*apppackage.Package
+	marketplaceGitConfig string
+	marketplaceSyncs     sync.Map
+	webDir               string
+	mux                  *http.ServeMux
+	mu                   sync.Mutex
+	sessions             map[string]adminSession
+	terminals            terminalBroker
 }
 
 func Open(c Config) (*Server, error) {
@@ -88,6 +91,12 @@ func Open(c Config) (*Server, error) {
 		}
 		return a.ID < b.ID
 	})
+	if c.MarketplaceGitConfig != "" {
+		c.MarketplaceGitConfig, err = filepath.Abs(c.MarketplaceGitConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
 	lock, err := os.OpenFile(filepath.Join(dir, "server.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -96,7 +105,7 @@ func Open(c Config) (*Server, error) {
 		lock.Close()
 		return nil, errors.New("server state is already in use")
 	}
-	s := &Server{lock: lock, password: sha256.Sum256([]byte(c.Password)), offline: c.OfflineAfter, apps: apps, webDir: c.WebDir, sessions: map[string]adminSession{}, terminals: newTerminalBroker()}
+	s := &Server{lock: lock, password: sha256.Sum256([]byte(c.Password)), offline: c.OfflineAfter, apps: apps, marketplaceGitConfig: c.MarketplaceGitConfig, webDir: c.WebDir, sessions: map[string]adminSession{}, terminals: newTerminalBroker()}
 	defer func() {
 		if s.mux == nil {
 			s.Close()
@@ -221,6 +230,10 @@ func (s *Server) routes() {
 	admin("GET "+api+"/apps", s.listApps)
 	admin("GET "+api+"/apps/{id}", s.app)
 	admin("POST "+api+"/apps/validate", s.validateApp)
+	admin("GET "+api+"/marketplaces", s.listMarketplaces)
+	admin("POST "+api+"/marketplaces", s.addMarketplace)
+	admin("POST "+api+"/marketplaces/{id}/sync", s.syncMarketplace)
+	admin("DELETE "+api+"/marketplaces/{id}", s.removeMarketplace)
 	admin("GET "+api+"/hosts", s.listHosts)
 	admin("GET "+api+"/hosts/{id}", s.getHost)
 	admin("GET "+api+"/hosts/{id}/stats", s.hostStats)
@@ -369,40 +382,6 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	w.WriteHeader(204)
-	return nil
-}
-
-func (s *Server) listApps(w http.ResponseWriter, _ *http.Request) error {
-	out := []apppackage.Manifest{}
-	for _, p := range s.apps {
-		out = append(out, p.Manifest)
-	}
-	reply(w, 200, out)
-	return nil
-}
-
-func (s *Server) findApp(id, version string) (*apppackage.Package, error) {
-	var found *apppackage.Package
-	for _, p := range s.apps {
-		if p.Manifest.Metadata.ID == id && (version == "" || p.Manifest.Metadata.Version == version) {
-			if found != nil {
-				return nil, issue(400, "VERSION_REQUIRED", "Choose a package version.")
-			}
-			found = p
-		}
-	}
-	if found == nil {
-		return nil, issue(404, "APP_NOT_FOUND", "The requested package version is not in the Catalog.")
-	}
-	return found, nil
-}
-
-func (s *Server) app(w http.ResponseWriter, r *http.Request) error {
-	p, err := s.findApp(r.PathValue("id"), r.URL.Query().Get("version"))
-	if err != nil {
-		return err
-	}
-	reply(w, 200, p.Manifest)
 	return nil
 }
 

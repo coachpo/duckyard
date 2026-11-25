@@ -18,6 +18,16 @@ DUCKYARD_ENROLLMENT_TOKEN_FILE=/path/to/enrollment-token \
 
 注册响应丢失时，在令牌有效期内用原状态目录和其中的私钥重试，可取回原 Host ID 和证书。成功后可移除令牌文件。重启时沿用原目录，空目录配合新令牌会注册为另一台 Host，原部署仍与旧 ID 绑定。
 
+## Marketplace 来源
+
+在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。来源接受 `https://`、`ssh://` 和 Server 可读取的绝对 `file:///` Git URL。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
+
+私有仓库通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。为 Server 配置只读凭据并限制凭据文件的读取权限。HTTPS 使用限定到仓库 URL 的 `credential` helper，可用 `useHttpPath = true` 区分同一站点的仓库。SSH 在该文件的 `[core]` 中设置 `sshCommand`，用专用 SSH 配置指定仓库的只读密钥、`IdentitiesOnly yes`、`BatchMode yes` 及可信的 `known_hosts`。Git 拉取使用独立的配置和工作目录。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
+
+`systemd` 安装时，在 Server 的 `server.env` 指定配置文件路径。配置和所引用的凭据须可由服务用户访问，并放在 `ProtectHome=true` 可访问的位置，例如 `/etc/duckyard/`。修改 Server 启动选项后重启服务。此后添加、同步或移除 Marketplace 通过 Web 即时生效。
+
+同步失败时查看该来源的错误，核实 Git URL、ref、凭据或错误指出的索引和包文件，修复后重新同步。Server 数据库保留最后成功的 commit 和包。恢复控制端状态时使用原状态目录，其中包含 Marketplace 快照、实例 Release 和其他持久状态。
+
 ## systemd
 
 在各组件所在的 Linux Host 上安装对应的[单元文件](../deploy/systemd/)。在 Server Host 上运行以下命令，`var/admin-password` 来自同机启动步骤。

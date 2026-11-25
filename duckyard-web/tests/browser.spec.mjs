@@ -25,6 +25,7 @@ const operation = {
   createdAt: instance.updatedAt,
 }
 const app = {
+  source: { id: 'builtin', name: 'Built-in' },
   apiVersion: 'homelab.dev/v1', kind: 'App',
   metadata: { id: 'fixture', name: 'W'.repeat(90), version: '1.0.0' },
   spec: { runtime: { type: 'docker-compose', file: 'compose.yaml' }, config: instance.configFields },
@@ -691,4 +692,148 @@ browserTest('a failed copy replaces earlier enrollment token success feedback', 
   await copy.press('Enter')
   await page.getByRole('alert').filter({ hasText: 'Clipboard unavailable' }).waitFor()
   assert.equal(await copied.count(), 0)
+})
+
+browserTest('Marketplaces add, sync and remove packages and install the selected source', async ({ page, open, handlers }) => {
+  const primary = {
+    id: 'mkt_primary', name: 'Duckyard Apps', repositoryUrl: 'file:///fixtures/primary', commit: 'a'.repeat(40),
+    syncedAt: '2026-11-25T10:00:00Z',
+  }
+  const secondary = { ...primary, id: 'mkt_secondary', repositoryUrl: 'file:///fixtures/secondary', ref: 'release' }
+  let sources = [primary]
+  const bark = (source) => ({ ...app, source, metadata: { id: 'bark', name: 'Bark', version: '2.3.9' } })
+  handlers.set('GET /marketplaces', (route) => route.fulfill({ json: sources }))
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [app, ...sources.map(bark)] }))
+  handlers.set('POST /marketplaces', (route) => {
+    assert.deepEqual(route.request().postDataJSON(), { repositoryUrl: secondary.repositoryUrl, ref: 'release' })
+    sources = [...sources, secondary]
+    return route.fulfill({ status: 201, json: secondary })
+  })
+  handlers.set('POST /marketplaces/mkt_secondary/sync', (route) => {
+    const syncError = 'package packages/bark: compose.yaml: invalid image'
+    sources = [primary, { ...secondary, syncError }]
+    return route.fulfill({ status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: syncError } })
+  })
+  handlers.set('DELETE /marketplaces/mkt_secondary', (route) => {
+    sources = [primary]
+    return route.fulfill({ status: 204 })
+  })
+  await open('catalog')
+  await page.getByRole('link', { name: 'Marketplaces' }).click()
+  await page.getByRole('button', { name: 'Add Marketplace' }).press('Enter')
+  const add = page.getByRole('dialog', { name: 'Add Marketplace' })
+  const url = add.getByLabel('Git repository URL')
+  await url.waitFor()
+  assert.equal(await isFocused(url), true)
+  await url.fill(secondary.repositoryUrl)
+  await add.getByLabel('Branch, tag, or commit (optional)').fill('release')
+  await add.getByRole('button', { name: 'Add Marketplace' }).press('Enter')
+  await page.getByText(secondary.repositoryUrl, { exact: true }).waitFor()
+  await page.getByRole('button', { name: /Sync Duckyard Apps .*secondary/ }).click()
+  await page.getByRole('alert').filter({ hasText: 'compose.yaml: invalid image' }).waitFor()
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+
+  const posted = deferred()
+  handlers.set('POST /instances', (route) => {
+    posted.resolve(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: 'op_1' } })
+  })
+  await page.getByRole('link', { name: 'Catalog', exact: true }).last().click()
+  const pick = page.getByRole('button', { name: /Install Bark 2\.3\.9 from Duckyard Apps .*secondary/ })
+  await pick.press('Enter')
+  const install = page.getByRole('dialog', { name: 'Install Bark' })
+  await install.getByText(/2\.3\.9 .*secondary/).waitFor()
+  await install.getByLabel('Target host').selectOption(host.id)
+  await install.getByRole('button', { name: 'Install application' }).click()
+  assert.deepEqual(await posted.promise, { sourceId: secondary.id, appId: 'bark', version: '2.3.9', instanceId: 'bark', hostId: host.id, config: {} })
+  await page.waitForURL(`**/#/instances/${instance.id}`)
+
+  await open('catalog/marketplaces')
+  await page.getByRole('button', { name: /Remove Duckyard Apps .*secondary/ }).click()
+  const remove = page.getByRole('dialog', { name: 'Remove Duckyard Apps?' })
+  await remove.getByRole('button', { name: 'Remove Marketplace' }).press('Enter')
+  await page.getByText(secondary.repositoryUrl, { exact: true }).waitFor({ state: 'detached' })
+  await page.getByRole('link', { name: 'Catalog', exact: true }).last().click()
+  await page.getByRole('button', { name: /Install Bark 2\.3\.9 .*primary/ }).waitFor()
+  assert.equal(await pick.count(), 0)
+})
+
+
+browserTest('Marketplaces preserve keyboard focus and report the current sync result', async ({ page, open, handlers }) => {
+  const oldError = 'Previous sync error'
+  const source = {
+    id: 'mkt_main', name: 'Duckyard Apps', repositoryUrl: 'file:///fixtures/shared', ref: 'refs/heads/main',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncError: oldError,
+  }
+  const other = { ...source, id: 'mkt_tag', ref: 'refs/tags/main', syncError: undefined }
+  const finishSync = deferred()
+  const releaseRefresh = deferred()
+  const updated = { ...source, syncedAt: '2026-11-25T10:01:00Z', commit: 'b'.repeat(40), syncError: undefined }
+  let syncing = false
+  handlers.set('GET /marketplaces', async (route) => {
+    if (syncing) await releaseRefresh.promise
+    return route.fulfill({ json: [syncing ? updated : source, other] })
+  })
+  handlers.set('POST /marketplaces/mkt_main/sync', async (route) => {
+    syncing = true
+    await finishSync.promise
+    return route.fulfill({ json: updated })
+  })
+
+  await open('catalog/marketplaces')
+  const rows = page.getByRole('listitem').filter({ hasText: source.repositoryUrl })
+  const row = rows.filter({ hasText: source.ref })
+  const sync = row.getByRole('button', { name: /^Sync/ })
+  await sync.press('Enter')
+  await row.getByText(/^Syncing/).first().waitFor()
+  assert.equal(await isFocused(sync), true, 'Sync must remain the keyboard focus while the request runs')
+  finishSync.resolve()
+  const syncStatus = page.getByRole('status').filter({ hasText: 'Marketplace synced' })
+  await syncStatus.waitFor()
+  assert.match(await syncStatus.textContent(), /refs\/heads\/main/)
+  assert.equal(await page.getByRole('status').count(), 1)
+  assert.equal(await page.getByText(oldError).count(), 0, 'A successful reply supersedes the old error before the list refresh')
+  await row.getByText(updated.commit.slice(0, 12), { exact: true }).waitFor()
+  releaseRefresh.resolve()
+
+  const deletes = rows.getByRole('button', { name: /^Remove/ })
+  const labels = await deletes.evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label') ?? button.textContent))
+  assert.equal(new Set(labels).size, 2, 'The remove controls identify distinct refs in the same repository')
+  await row.getByRole('button', { name: /^Remove/ }).press('Enter')
+  const dialog = page.getByRole('dialog')
+  await dialog.getByText(source.ref, { exact: false }).waitFor()
+  await page.keyboard.press('Escape')
+
+  const heading = page.getByRole('heading', { name: 'Marketplaces', exact: true })
+  const fits = await heading.evaluate((element) => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    return range.getClientRects().length === 1
+  })
+  assert.equal(fits, true, 'The page heading must fit without splitting its word at 320px')
+})
+
+browserTest('Marketplaces show a persisted sync error after a concurrent attempt finishes', async ({ page, open, handlers }) => {
+  const main = {
+    id: 'mkt_main', name: 'Main', repositoryUrl: 'file:///fixtures/main',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z',
+  }
+  const other = { ...main, id: 'mkt_other', name: 'Other', repositoryUrl: 'file:///fixtures/other' }
+  const conflict = 'This Marketplace is already syncing.'
+  const failedSync = 'The repository does not have the requested ref.'
+  let storedMain = main
+  handlers.set('GET /marketplaces', (route) => route.fulfill({ json: [storedMain, other] }))
+  handlers.set('POST /marketplaces/mkt_main/sync', (route) => route.fulfill({
+    status: 409, json: { code: 'MARKETPLACE_SYNC_IN_PROGRESS', detail: conflict },
+  }))
+  handlers.set('POST /marketplaces/mkt_other/sync', (route) => {
+    storedMain = { ...main, syncError: failedSync }
+    return route.fulfill({ json: other })
+  })
+  await open('catalog/marketplaces')
+  const row = page.getByRole('listitem').filter({ hasText: main.repositoryUrl })
+  await row.getByRole('button', { name: /^Sync / }).press('Enter')
+  await row.getByRole('alert').filter({ hasText: conflict }).waitFor()
+  await page.getByRole('button', { name: /^Sync Other / }).press('Enter')
+  await row.getByRole('alert').filter({ hasText: failedSync }).waitFor()
 })

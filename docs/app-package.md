@@ -4,7 +4,19 @@
 
 ## 目录和清单
 
-每个包占用本地 Catalog 的一个直属非隐藏子目录。两份源文件须为常规文件，各自只含一个 YAML 对象，不使用重复键、锚点或别名。大小限制分别适用于每份源文件及其规范化表示。同一包 ID 和版本只能出现一次。任何包无效都会阻止 Server 加载 Catalog。[包加载、解析及大小限制](../internal/apppackage/package.go)
+每个包占用一个目录。内置 Catalog 从启动配置指定的目录加载直属非隐藏子目录。两份源文件须为常规文件，各自只含一个 YAML 对象，不使用重复键、锚点或别名。大小限制分别适用于每份源文件及其规范化表示。同一来源内的包 ID 和版本只能出现一次。无效的内置包会阻止 Server 启动。[包加载、解析及大小限制](../internal/apppackage/package.go)
+
+## 发布到 Git Marketplace
+
+在仓库根目录提交 `marketplace.yaml`，声明来源显示名称和可安装包目录。
+
+```yaml
+name: Duckyard Apps
+packages:
+  - packages/bark
+```
+
+每项路径从仓库根目录开始，使用 `/` 分隔。索引与包文件须为同一 Git commit 中的普通文件。索引仅接受一个 YAML 对象，`name` 最多 128 字节，`packages` 明确列出目录（允许空列表）。Server 校验索引中每个目录内的 `app.yaml` 和 `compose.yaml`。任一包无效时整次同步失败，管理员仍可安装上一份快照中的包。要同时发布同一包的多个版本，请为每个版本声明一个目录。
 
 ## 受控 Compose
 
@@ -26,7 +38,7 @@ CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Ho
 
 ## 验证包
 
-在仓库根目录，先按 [API 示例准备](operations.md#api-示例准备) 定义 `api`。以下请求只校验包。要将包加入或更新到 Catalog，还需放好本地文件并重启 Server。
+在仓库根目录，先按 [API 示例准备](operations.md#api-示例准备) 定义 `api`。以下请求只校验包。Git Marketplace 的包通过添加来源或手动同步进入 Catalog。内置目录由 Server 启动时加载。
 
 ```sh
 jq -n --rawfile app catalog/whoami/app.yaml --rawfile compose catalog/whoami/compose.yaml \

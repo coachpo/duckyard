@@ -165,6 +165,21 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .package-row > div { overflow-wrap: anywhere; }
 .package-row p { color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
 .package-row small { margin-top: 5px; }
+.package-origin { overflow-wrap: anywhere; }
+.marketplace-list { list-style: none; margin: 0; padding: 0; }
+.marketplace-row { align-items: start; }
+.marketplace-row .row-icon { margin-top: 3px; }
+.marketplace-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.marketplace-row .notice { grid-column: 2 / -1; margin: 0; }
+.marketplace-actions .button[aria-disabled="true"] { opacity: .55; cursor: default; }
+@media (pointer: coarse), (max-width: 40em) {
+  .marketplace-add, .marketplace-actions .button { min-height: 44px; }
+}
+@media (max-width: 40em) {
+  .page-heading:has(.marketplace-add) { flex-wrap: wrap; }
+  .marketplace-row { grid-template-columns: auto minmax(0, 1fr); }
+  .marketplace-actions { grid-column: 2; justify-content: flex-start; }
+}
 .empty {
   display: grid; justify-items: center; gap: 9px; padding: 34px 16px; text-align: center;
   border: 1px dashed var(--control); border-radius: var(--card-radius); color: var(--muted); margin-top: 12px;

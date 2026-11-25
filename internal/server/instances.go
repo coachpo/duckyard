@@ -14,6 +14,7 @@ import (
 )
 
 type installRequest struct {
+	SourceID   string         `json:"sourceId,omitempty"`
 	AppID      string         `json:"appId"`
 	Version    string         `json:"version"`
 	InstanceID string         `json:"instanceId"`
@@ -60,7 +61,7 @@ func (s *Server) install(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		p, err := s.findApp(body.AppID, body.Version)
+		p, source, err := s.findApp(r.Context(), tx, body.SourceID, body.AppID, body.Version)
 		if err != nil {
 			return err
 		}
@@ -93,7 +94,7 @@ func (s *Server) install(w http.ResponseWriter, r *http.Request) error {
 		if _, err := tx.Exec("INSERT INTO deployments VALUES(?,?,?,?,?)", dep.ID, instance.ID, dep.HostID, dep.Generation, dep.ComposeProject); err != nil {
 			return err
 		}
-		rel, err := s.prepareRelease(tx, p, instance.ID, 1, body.Config, nil)
+		rel, err := s.prepareRelease(tx, p, &source, instance.ID, 1, body.Config, nil)
 		if err != nil {
 			return err
 		}
@@ -134,7 +135,7 @@ func configError() error {
 	return issue(422, "CONFIG_VALIDATION_FAILED", "Check the package configuration field types, required values, and allowed options.")
 }
 
-func (s *Server) prepareRelease(tx *sql.Tx, p *apppackage.Package, instanceID string, revision int64, input map[string]any, prior *release) (release, error) {
+func (s *Server) prepareRelease(tx *sql.Tx, p *apppackage.Package, source *packageSource, instanceID string, revision int64, input map[string]any, prior *release) (release, error) {
 	cfg, err := p.Normalize(input)
 	if err != nil {
 		return release{}, configError()
@@ -190,7 +191,7 @@ func (s *Server) prepareRelease(tx *sql.Tx, p *apppackage.Package, instanceID st
 		return release{}, configError()
 	}
 	appYAML, composeYAML := p.Source()
-	rel := release{ID: randomID("rel_"), Plan: plan, Config: plain, AppYAML: appYAML, ComposeYAML: composeYAML, Revision: revision, CreatedAt: time.Now().UTC()}
+	rel := release{Source: source, ID: randomID("rel_"), Plan: plan, Config: plain, AppYAML: appYAML, ComposeYAML: composeYAML, Revision: revision, CreatedAt: time.Now().UTC()}
 	_, err = tx.Exec("INSERT INTO releases VALUES(?,?,?)", rel.ID, instanceID, encode(rel))
 	return rel, err
 }
@@ -401,7 +402,7 @@ func (s *Server) changedConfig(tx *sql.Tx, i model.Instance, patch map[string]an
 	for key, value := range patch {
 		values[key] = value
 	}
-	return s.prepareRelease(tx, p, i.ID, i.Revision+1, values, &prior)
+	return s.prepareRelease(tx, p, prior.Source, i.ID, i.Revision+1, values, &prior)
 }
 
 func (s *Server) listOperations(w http.ResponseWriter, r *http.Request) error {

@@ -11,6 +11,7 @@ import type { Host } from './api'
 import { DuckMark, Form, FormActions, Loading, Notice } from './components'
 import { AppsPage, CatalogPage, HostPage, HostsPage } from './inventory'
 import { InstancePage, OperationPage } from './instances'
+import { MarketplacesPage } from './marketplaces'
 
 const navigation = [
   { route: 'apps', label: 'Applications', Icon: Boxes },
@@ -150,6 +151,7 @@ function Workspace({ focusOnEntry, onSignOut }: { focusOnEntry?: boolean; onSign
   }
 
   function view() {
+    if (route.section === 'catalog' && route.id === 'marketplaces') return <MarketplacesPage />
     if (route.section === 'catalog') return <CatalogPage hostQuery={hostQuery} />
     if (route.section === 'hosts' && route.id) return <HostPage key={route.id} id={route.id} />
     if (route.section === 'hosts') return <HostsPage hosts={hosts} loaded={hostQuery.data !== undefined} error={hostQuery.error} retry={hostQuery.retry} />

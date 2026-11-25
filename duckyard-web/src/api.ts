@@ -1,7 +1,23 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Config, ConfigField } from './config'
 
+export interface PackageSource {
+  id: string
+  name: string
+  repositoryUrl?: string
+  ref?: string
+  commit?: string
+}
+
+export interface Marketplace extends PackageSource {
+  repositoryUrl: string
+  commit: string
+  syncedAt: string
+  syncError?: string
+}
+
 export interface AppPackage {
+  source: PackageSource
   apiVersion: string
   kind: 'App'
   metadata: {

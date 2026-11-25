@@ -1,6 +1,6 @@
 # HTTP API
 
-管理员与 Agent 均通过 HTTPS 访问 Server。方法和路径以 [Server 路由](../internal/server/server.go) 为准，Host、实例、任务和 Agent 报告的字段见[共享模型](../internal/model/model.go)。Catalog 返回的清单以 [App Schema](../schemas/app.schema.json) 为准。
+管理员与 Agent 均通过 HTTPS 访问 Server。方法和路径以 [Server 路由](../internal/server/server.go) 为准，Host、实例、任务和 Agent 报告的字段见[共享模型](../internal/model/model.go)。Catalog 返回的包清单字段以 [App Schema](../schemas/app.schema.json) 为准。
 
 ## 管理员会话
 
@@ -10,7 +10,16 @@ JSON 请求使用 `Content-Type: application/json`。业务失败以 `applicatio
 
 ## Catalog 和 Host
 
-查询或安装包时，只有同一包 ID 对应唯一版本才可以省略版本。校验包不改变 Catalog，发布方法见 [App Package](app-package.md#验证包)。
+`GET /api/v1/apps` 返回内置包和各 Git 来源的包。清单附带 `source`，包含 `id` 和 `name`。Git 来源还提供 `repositoryUrl`、`commit` 和指定的 `ref`。短分支名或标签名保存为完整 ref。用 `GET /api/v1/apps/{appId}?sourceId={sourceId}&version={version}` 查询指定包。安装将同一组标识作为 JSON 字段提交。省略 `sourceId` 会选择 `builtin`。内置来源的包 ID 只有一个可用版本时可省略 `version`。Git 来源必须指定版本。
+
+| Marketplace API（相对 `/api/v1`） | 成功响应 |
+| --- | --- |
+| `GET /marketplaces` | `200`，列出已注册的 Git 来源，含来源字段、`syncedAt` 和最近一次失败的 `syncError`（如有）。 |
+| `POST /marketplaces` | 接收 `repositoryUrl` 和可选的 `ref`。验证首份快照后返回 `201` 和来源。 |
+| `POST /marketplaces/{id}/sync` | 拉取并验证配置指向的 ref，原子替换快照，返回 `200` 和新来源。 |
+| `DELETE /marketplaces/{id}` | `204`，移除该来源及其可安装包。 |
+
+添加失败返回 `422 MARKETPLACE_IMPORT_FAILED`，此时来源尚未注册。同步失败返回 `422 MARKETPLACE_SYNC_FAILED`，`detail` 给出失败原因，`commit` 和 `syncedAt` 保持为上次成功值。对同一来源重复发起正在执行的同步会返回 `409 MARKETPLACE_SYNC_IN_PROGRESS`。已提交的安装和后续实例操作使用 Release 中保存的包。包的校验和发布方法见 [App Package](app-package.md#验证包)。
 
 Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 Agent 最后一次报告的 Docker 就绪情况，首个心跳前为未知。维护状态由管理员设置，决定是否接受新安装。处于 Active 的 Host 即使暂时离线或 Docker 未就绪也可以排队，任务等待原 Host 执行。
 

@@ -205,8 +205,10 @@ func decodeYAML(data []byte, output any, validate func(any) error) error {
 	if err != nil {
 		return err
 	}
-	if err := validate(value); err != nil {
-		return err
+	if validate != nil {
+		if err := validate(value); err != nil {
+			return err
+		}
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {

@@ -262,7 +262,7 @@ export function Form({ children, onSubmit, error }: {
     event.preventDefault()
     onSubmit()
   }
-  return <form className="form-grid" onSubmit={submit}>{children}{error && <Notice>{error}</Notice>}</form>
+  return <form method="post" className="form-grid" onSubmit={submit}>{children}{error && <Notice>{error}</Notice>}</form>
 }
 
 export function ResourceView({ resources, host = false }: { resources: Resources; host?: boolean }) {

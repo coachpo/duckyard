@@ -5,7 +5,7 @@
 ```mermaid
 flowchart LR
     Web["Web / 管理 API 客户端"] -->|HTTPS| Server["Server"]
-    Catalog["本地 Catalog"] --> Server
+    Server -->|只读 Git 拉取| Marketplace["Git Marketplace"]
     Server --> DB["控制端状态"]
     Agent["目标 Host 的 Agent"] -->|mTLS 领取任务、上报结果与遥测| Server
     Agent -->|本机 Compose| Docker["Docker Engine"]
@@ -16,10 +16,16 @@ flowchart LR
 
 | 组件 | 职责与入口 |
 | --- | --- |
-| [Server](internal/server/server.go) | 托管 Web，向管理员提供 API，持久保存 Host 身份、期望状态和任务，接收 Agent 的结果和观测。 |
+| [Server](internal/server/server.go) | 托管 Web，向管理员提供 API，验证并保存 Marketplace 快照，持久保存 Host 身份、期望状态和任务，接收 Agent 的结果和观测。 |
 | [Agent](internal/agent/agent.go) | 维护本机身份，向 Server 领取任务，通过本机 Docker 执行部署，报告健康、日志和资源。 |
 | [App Package](internal/apppackage/package.go) | 为 Server 和 Agent 提供从清单及受控 Compose 到可执行部署的共同契约。 |
 | [Web](duckyard-web/src/main.tsx) | 通过同源管理 API 提供实例、Catalog 和 Host 的操作界面。 |
+
+## Catalog 和 Release
+
+Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Git commit 读取索引与包文件。完整验证成功后，通过一个 SQLite 事务替换该来源的包与 commit。拉取和校验期间，安装仍可读取当前快照。Server 重启时，已注册的来源和上一份可用快照从持久存储恢复。
+
+安装事务从选定的来源、包 ID 和版本解析包，将归一化包文件、来源和实际 commit 保存到 Release，再为指定 Host 写入任务。实例后续操作读取自己的 Release，配置更新沿用其包快照和来源。Agent 只接收部署任务及所需配置。
 
 ## 部署数据流
 
