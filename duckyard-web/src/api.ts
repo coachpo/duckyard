@@ -1,0 +1,214 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { Config, ConfigField } from './config'
+
+export interface AppPackage {
+  apiVersion: string
+  kind: 'App'
+  metadata: {
+    id: string
+    version: string
+    name: string
+    description?: string
+    category?: string
+  }
+  spec: {
+    config?: ConfigField[] | null
+    runtime: { type: string; file: string }
+  }
+}
+
+export interface Resources {
+  cpuCores?: number
+  cpuPercent?: number
+  memoryTotal?: number
+  memoryUsed?: number
+  diskTotal?: number
+  diskAvailable?: number
+}
+
+export interface Host {
+  id: string
+  name: string
+  connectionStatus: string
+  runtimeStatus: string
+  managementStatus: string
+  runtimeDetail?: string
+  lastSeen?: string
+  agentVersion?: string
+  architecture?: string
+  os?: string
+  resources: Resources
+  labels: Record<string, string> | null
+}
+
+export interface Instance {
+  id: string
+  packageId: string
+  packageVersion: string
+  hostId: string
+  deploymentId: string
+  composeProject: string
+  deploymentGeneration: number
+  desiredState: string
+  observedState: string
+  health: string
+  currentReleaseId: string
+  revision: number
+  config: Config | null
+  configFields: ConfigField[] | null
+  configuredSecrets: string[] | null
+  operationId?: string
+  operationStatus?: string
+  endpointPort?: number
+  updatedAt: string
+}
+
+export interface Operation {
+  id: string
+  type: string
+  instanceId: string
+  hostId: string
+  deploymentGeneration: number
+  status: string
+  phase: string
+  errorCode?: string
+  error?: string
+  createdAt: string
+  startedAt?: string
+  finishedAt?: string
+}
+
+export interface OperationEvent {
+  deploymentGeneration: number
+  phase: string
+  message?: string
+  at: string
+}
+
+export interface LogLine {
+  service: string
+  line: string
+}
+
+export interface Accepted {
+  operationId: string
+  instanceId: string
+  status: string
+}
+
+export interface Enrollment {
+  token: string
+  expiresAt: string
+}
+
+export class APIError extends Error {
+  constructor(readonly status: number, readonly code: string | undefined, message: string) {
+    super(message)
+    this.name = 'APIError'
+  }
+}
+
+type ResponseDecoder = (text: string) => unknown
+let sessionRevision = 0
+
+export async function api<T>(path: string, options: RequestInit = {}, decode?: ResponseDecoder): Promise<T> {
+  const requestSession = sessionRevision
+  const headers = new Headers(options.headers)
+  headers.set('Accept', 'application/json')
+  if (options.body) headers.set('Content-Type', 'application/json')
+
+  const response = await fetch(`/api/v1${path}`, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}))
+    if (response.status === 401 && path !== '/session'
+      && requestSession === sessionRevision && !options.signal?.aborted) {
+      window.dispatchEvent(new Event('duckyard:sign-in-required'))
+    }
+    throw new APIError(response.status, problem.code, problem.detail || problem.title || response.statusText)
+  }
+  // A reply to a request sent with the previous session cannot invalidate a new sign-in.
+  if (path === '/session' && options.method === 'POST') sessionRevision++
+  if (response.status === 204 || response.headers.get('content-length') === '0') return undefined as T
+  return decode ? decode(await response.text()) as T : response.json()
+}
+
+export function write<T>(path: string, method: 'POST' | 'PATCH' | 'DELETE', body?: unknown, headers?: HeadersInit) {
+  return api<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers })
+}
+
+interface QueryState<T> {
+  path: string
+  data?: T
+  error?: string
+}
+
+export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder) {
+  const [request, setRequest] = useState(0)
+  const [state, setState] = useState<QueryState<T>>({ path })
+  const retry = useCallback(() => setRequest((value) => value + 1), [])
+  useEffect(() => {
+    if (!path) return
+    const controller = new AbortController()
+    let timer: number | undefined
+
+    async function refresh() {
+      try {
+        const data = await api<T>(path, { signal: controller.signal }, decode)
+        if (!controller.signal.aborted) setState({ path, data })
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setState((prior) => ({
+            ...(prior.path === path ? prior : {}),
+            path,
+            error: error instanceof Error ? error.message : 'The request failed.',
+          }))
+        }
+      } finally {
+        if (interval && !controller.signal.aborted) timer = window.setTimeout(refresh, interval)
+      }
+    }
+
+    void refresh()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [path, interval, request, decode])
+
+  return {
+    ...(state.path === path ? state : { path }),
+    retry,
+  }
+}
+
+export const key = encodeURIComponent
+export const pending = (state?: string) => state === 'queued' || state === 'running'
+export const missing = '—'
+
+export function title(value?: string) {
+  if (!value) return 'Unknown'
+  const text = value.replace(/[_-]/g, ' ')
+  if (text.toLowerCase() === 'notready') return 'Not ready'
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+export function dateTime(value?: string) {
+  if (!value) return missing
+  const time = new Date(value)
+  return Number.isNaN(time.valueOf()) ? missing : time.toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  })
+}
+
+export function bytes(value?: number) {
+  if (value === undefined) return missing
+  if (value === 0) return '0 B'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  const unit = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1)
+  return `${(value / 1024 ** unit).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${units[unit]}`
+}
