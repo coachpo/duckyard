@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	dockerOutputLimit = 256 << 10
-	maxLogLines       = 200
+	dockerOutputLimit  = 256 << 10
+	maxLogLines        = 200
+	composeOneOffLabel = "com.docker.compose.oneoff"
 )
 
 type docker struct {
@@ -205,6 +206,7 @@ type container struct {
 	Service string `json:"Service"`
 	State   string `json:"State"`
 	Health  string `json:"Health"`
+	Labels  string `json:"Labels"`
 }
 
 type composeRuntime interface {
@@ -215,7 +217,7 @@ type composeRuntime interface {
 }
 
 func (d docker) containers(ctx context.Context, dir, project string, generation int64) ([]container, error) {
-	output, err := d.compose(ctx, dir, project, generation, "ps", "--all", "--format", "json")
+	output, err := d.compose(ctx, dir, project, generation, "ps", "--all", "--no-trunc", "--format", "json")
 	if err != nil {
 		return nil, err
 	}

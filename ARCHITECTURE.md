@@ -27,6 +27,8 @@ Server 持久记录安装任务后返回 Operation ID。目标 Agent 主动领�
 
 Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有结果。控制端断连期间，Docker 继续管理已部署的容器，Server 上的观测可能过时。Docker 不可用时，连接正常的 Agent 仍能报告故障。
 
+实例终端使用短时长轮询派发，再由同源 Web 和目标 Agent 分别连到 Server。Server 中继终端字节，会话绑定到当前管理员登录、Host 和部署代次。Agent 在启动 shell 前复核容器，部署操作先结束该部署的旧终端。[终端接口](docs/api.md#实例终端)
+
 ## 契约与决策
 
 - [部署术语](docs/glossary.md) 界定 App Package、Instance、Deployment、Release 和 Operation 的关系。

@@ -48,7 +48,7 @@ func (a *agent) heartbeats(ctx context.Context, config Config) {
 	for ctx.Err() == nil {
 		heartbeat := model.Heartbeat{
 			RuntimeStatus: "not_ready", AgentVersion: version, Architecture: runtime.GOARCH, OS: runtime.GOOS,
-			Resources: monitor.resources(config.StateDir),
+			Resources: monitor.resources(config.StateDir), TerminalSupported: true,
 		}
 		if ready, detail := a.ready(ctx); ready {
 			heartbeat.RuntimeStatus = "ready"
@@ -187,6 +187,7 @@ func (m *monitor) snapshot(ctx, probeContext context.Context, a *agent, record d
 		return nil
 	}
 	report.State, report.Health = containerState(definition.Plan, containers)
+	report.TerminalTargets = runningTerminalTargets(definition.Plan, containers)
 	if report.State == "running" && report.Health != "starting" && definition.Plan.Health != nil {
 		report.Health = m.probe(probeContext, record)
 	} else {

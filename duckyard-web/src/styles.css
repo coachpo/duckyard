@@ -242,6 +242,20 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .log-service { color: #efca6d; }
 .log-empty { color: #d0d3cb; }
 
+.terminal-controls {
+  display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-bottom: 10px;
+}
+.terminal-controls .field { flex: 1 1 14rem; max-width: 32rem; }
+.terminal-controls .terminal-shell { flex: 0 1 6rem; }
+.terminal-status { color: var(--muted); }
+.terminal-status:not(:empty) { margin-bottom: 8px; }
+.terminal-screen {
+  color: #f2f4ee; background: #222420; padding: 10px; border-radius: var(--control-radius);
+}
+.terminal-screen:focus-within { outline: 2px solid var(--amber); outline-offset: 2px; }
+.terminal-viewport { height: clamp(13rem, 52dvh, 36rem); overflow: hidden; }
+.terminal-viewport .xterm-helper-textarea { min-height: 0; resize: none; }
+
 dialog {
   width: min(485px, calc(100% - 28px)); max-height: calc(100dvh - 28px); overflow: auto;
   border: 1px solid var(--control); border-radius: var(--sheet-radius); padding: 20px; color: var(--text); background: var(--surface);

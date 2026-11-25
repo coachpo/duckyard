@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -62,6 +63,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, hostID string
 			}
 		}
 		h.AgentVersion = body.AgentVersion
+		h.TerminalSupported = body.TerminalSupported
 		h.Architecture = body.Architecture
 		h.OS = body.OS
 		h.Resources = normalizeHostResources(body.Resources)
@@ -417,6 +419,9 @@ func (s *Server) saveReport(tx *sql.Tx, hostID string, body model.InstanceReport
 	if len(body.Logs) > 250 {
 		body.Logs = body.Logs[len(body.Logs)-250:]
 	}
+	body.TerminalTargets = slices.DeleteFunc(body.TerminalTargets, func(target model.TerminalTarget) bool {
+		return !model.ValidTerminalContainer(target.ID) || target.Name == "" || target.Service == ""
+	})
 	if len(body.Logs) > 0 {
 		redact, err := s.logRedactor(tx, instanceID)
 		if err != nil {

@@ -21,18 +21,19 @@ type Resources struct {
 }
 
 type Host struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	ConnectionStatus string            `json:"connectionStatus"`
-	RuntimeStatus    string            `json:"runtimeStatus"`
-	ManagementStatus string            `json:"managementStatus"`
-	RuntimeDetail    string            `json:"runtimeDetail,omitempty"`
-	LastSeen         *time.Time        `json:"lastSeen,omitempty"`
-	AgentVersion     string            `json:"agentVersion,omitempty"`
-	Architecture     string            `json:"architecture,omitempty"`
-	OS               string            `json:"os,omitempty"`
-	Resources        Resources         `json:"resources"`
-	Labels           map[string]string `json:"labels"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	ConnectionStatus  string            `json:"connectionStatus"`
+	RuntimeStatus     string            `json:"runtimeStatus"`
+	ManagementStatus  string            `json:"managementStatus"`
+	RuntimeDetail     string            `json:"runtimeDetail,omitempty"`
+	LastSeen          *time.Time        `json:"lastSeen,omitempty"`
+	AgentVersion      string            `json:"agentVersion,omitempty"`
+	Architecture      string            `json:"architecture,omitempty"`
+	OS                string            `json:"os,omitempty"`
+	TerminalSupported bool              `json:"terminalSupported,omitempty"`
+	Resources         Resources         `json:"resources"`
+	Labels            map[string]string `json:"labels"`
 }
 
 type Instance struct {
@@ -103,22 +104,24 @@ type LogLine struct {
 }
 
 type InstanceReport struct {
-	DeploymentID string    `json:"deploymentId"`
-	Generation   int64     `json:"deploymentGeneration"`
-	State        string    `json:"observedState"`
-	Health       string    `json:"health"`
-	Resources    Resources `json:"resources"`
-	Logs         []LogLine `json:"logs"`
+	DeploymentID    string           `json:"deploymentId"`
+	Generation      int64            `json:"deploymentGeneration"`
+	State           string           `json:"observedState"`
+	Health          string           `json:"health"`
+	Resources       Resources        `json:"resources"`
+	Logs            []LogLine        `json:"logs"`
+	TerminalTargets []TerminalTarget `json:"terminalTargets,omitempty"`
 }
 
 type Heartbeat struct {
-	RuntimeStatus string           `json:"runtimeStatus"`
-	RuntimeDetail string           `json:"runtimeDetail,omitempty"`
-	AgentVersion  string           `json:"agentVersion"`
-	Architecture  string           `json:"architecture"`
-	OS            string           `json:"os"`
-	Resources     Resources        `json:"resources"`
-	Instances     []InstanceReport `json:"instances"`
+	RuntimeStatus     string           `json:"runtimeStatus"`
+	RuntimeDetail     string           `json:"runtimeDetail,omitempty"`
+	AgentVersion      string           `json:"agentVersion"`
+	Architecture      string           `json:"architecture"`
+	OS                string           `json:"os"`
+	TerminalSupported bool             `json:"terminalSupported,omitempty"`
+	Resources         Resources        `json:"resources"`
+	Instances         []InstanceReport `json:"instances"`
 }
 
 type TaskResult struct {

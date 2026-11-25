@@ -89,16 +89,21 @@ func Run(ctx context.Context, config Config) error {
 	mutualTLS.TLSClientConfig.Certificates = []tls.Certificate{certificate}
 	defer mutualTLS.CloseIdleConnections()
 	client.client.Transport = mutualTLS
+	runtime := docker{socket: config.DockerSocket, config: dockerConfig, lock: lock}
 	a := &agent{
 		client: client, hostID: id.HostID, store: journal,
-		runtime: docker{socket: config.DockerSocket, config: dockerConfig, lock: lock}, projects: projects,
+		runtime: runtime, projects: projects,
 	}
 	log.Printf("Agent registered as %s", a.hostID)
 	var workers sync.WaitGroup
-	workers.Add(1)
+	workers.Add(2)
 	go func() {
 		defer workers.Done()
 		a.heartbeats(ctx, config)
+	}()
+	go func() {
+		defer workers.Done()
+		a.pollTerminals(ctx, runtime.openTerminal)
 	}()
 	a.operations(ctx)
 	workers.Wait()

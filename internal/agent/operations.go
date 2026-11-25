@@ -34,11 +34,12 @@ var errorDetails = map[string]string{
 }
 
 type agent struct {
-	client   controller
-	hostID   string
-	store    *journal
-	runtime  composeRuntime
-	projects string
+	client    controller
+	hostID    string
+	store     *journal
+	runtime   composeRuntime
+	projects  string
+	terminals terminalSessions
 }
 
 type changeResult struct {
@@ -86,6 +87,11 @@ func (a *agent) execute(ctx context.Context, task model.Task) (model.TaskResult,
 	case current < task.Deployment.Generation && record.Operation.Result == nil:
 		return failedResult(result, "INVALID_TASK"), nil
 	}
+	resumeTerminals, err := a.terminals.pause(ctx, task.Deployment.ID)
+	if err != nil {
+		return result, err
+	}
+	defer resumeTerminals()
 	if record.Operation.ID != task.OperationID {
 		record.Deployment = task.Deployment
 		record.Operation = receipt{ID: task.OperationID, Phase: "preparing"}
@@ -391,6 +397,7 @@ func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord
 	}
 	return &model.InstanceReport{
 		DeploymentID: record.Deployment.ID, Generation: record.Deployment.Generation, State: state, Health: health,
+		TerminalTargets: runningTerminalTargets(candidate.Plan, containers),
 	}, len(containers) != 0
 }
 

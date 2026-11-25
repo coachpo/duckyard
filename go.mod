@@ -3,6 +3,7 @@ module duckyard
 go 1.24.0
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/distribution/reference v0.6.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	golang.org/x/sys v0.36.0

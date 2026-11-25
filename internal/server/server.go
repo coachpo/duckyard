@@ -37,17 +37,18 @@ type Config struct {
 }
 
 type Server struct {
-	store    *store
-	ca       *authority
-	tls      *tls.Config
-	lock     *os.File
-	password [32]byte
-	offline  time.Duration
-	apps     []*apppackage.Package
-	webDir   string
-	mux      *http.ServeMux
-	mu       sync.Mutex
-	sessions map[string]adminSession
+	store     *store
+	ca        *authority
+	tls       *tls.Config
+	lock      *os.File
+	password  [32]byte
+	offline   time.Duration
+	apps      []*apppackage.Package
+	webDir    string
+	mux       *http.ServeMux
+	mu        sync.Mutex
+	sessions  map[string]adminSession
+	terminals terminalBroker
 }
 
 func Open(c Config) (*Server, error) {
@@ -95,7 +96,7 @@ func Open(c Config) (*Server, error) {
 		lock.Close()
 		return nil, errors.New("server state is already in use")
 	}
-	s := &Server{lock: lock, password: sha256.Sum256([]byte(c.Password)), offline: c.OfflineAfter, apps: apps, webDir: c.WebDir, sessions: map[string]adminSession{}}
+	s := &Server{lock: lock, password: sha256.Sum256([]byte(c.Password)), offline: c.OfflineAfter, apps: apps, webDir: c.WebDir, sessions: map[string]adminSession{}, terminals: newTerminalBroker()}
 	defer func() {
 		if s.mux == nil {
 			s.Close()
@@ -124,6 +125,7 @@ func Open(c Config) (*Server, error) {
 func (s *Server) TLSConfig() *tls.Config { return s.tls }
 
 func (s *Server) Close() {
+	s.terminals.close()
 	s.mu.Lock()
 	for _, session := range s.sessions {
 		session.cancel()
@@ -230,6 +232,9 @@ func (s *Server) routes() {
 	admin("GET "+api+"/instances/{id}", s.getInstance)
 	admin("GET "+api+"/instances/{id}/stats", s.stats)
 	admin("GET "+api+"/instances/{id}/logs", s.logs)
+	admin("GET "+api+"/instances/{id}/terminal", s.getTerminalTargets)
+	mux.HandleFunc("POST "+api+"/instances/{id}/terminal", handle(s.createTerminal))
+	mux.HandleFunc("GET "+api+"/instances/{id}/terminal/{session}/stream", handle(s.browserTerminal))
 	admin("POST "+api+"/instances/{id}/actions", s.action)
 	admin("PATCH "+api+"/instances/{id}/config", s.configure)
 	admin("DELETE "+api+"/instances/{id}", s.uninstall)
@@ -241,6 +246,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+api+"/agent/enroll", handle(s.enroll))
 	agent("POST "+api+"/agent/heartbeat", s.heartbeat)
 	agent("GET "+api+"/agent/operations/next", s.next)
+	agent("GET "+api+"/agent/terminal/next", s.nextTerminal)
+	agent("GET "+api+"/agent/terminal/{session}/stream", s.agentTerminal)
 	agent("POST "+api+"/agent/operations/{id}/events", s.recordEvent)
 	agent("POST "+api+"/agent/operations/{id}/complete", s.complete)
 	mux.HandleFunc("GET /", handle(s.web))
@@ -299,17 +306,26 @@ func (s *Server) admin(f endpoint) endpoint {
 		if user, password, ok := r.BasicAuth(); ok && user == "admin" && s.checkPassword(password) {
 			return f(w, r)
 		}
-		if cookie, err := r.Cookie(sessionCookie); err == nil {
-			s.mu.Lock()
-			session, ok := s.sessions[fingerprint([]byte(cookie.Value))]
-			s.mu.Unlock()
-			if ok && session.ctx.Err() == nil {
-				ctx := context.WithValue(r.Context(), sessionContextKey{}, session.ctx)
-				return f(w, r.WithContext(ctx))
-			}
+		if login := s.cookieLogin(r); login != nil {
+			ctx := context.WithValue(r.Context(), sessionContextKey{}, login)
+			return f(w, r.WithContext(ctx))
 		}
 		return issue(401, "AUTH_REQUIRED", "Sign in as the administrator.")
 	}
+}
+
+func (s *Server) cookieLogin(r *http.Request) context.Context {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	session, ok := s.sessions[fingerprint([]byte(cookie.Value))]
+	s.mu.Unlock()
+	if !ok || session.ctx.Err() != nil {
+		return nil
+	}
+	return session.ctx
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) error {

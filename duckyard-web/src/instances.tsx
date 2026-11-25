@@ -5,11 +5,13 @@ import type { Accepted, Host, Instance, LogLine, Operation, OperationEvent, Reso
 import { ConfigInput, DetailLink, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest, isSecret } from './config'
 import type { Config, ConfigField, ConfigValue } from './config'
+import { ContainerTerminal } from './terminal'
 
 const sections = [
   ['overview', 'Overview'],
   ['configuration', 'Configuration'],
   ['logs', 'Logs'],
+  ['terminal', 'Terminal'],
 ] as const
 type Section = (typeof sections)[number][0]
 
@@ -40,7 +42,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable }: {
 
   function queued(accepted: Accepted) {
     setSubmitted({ id: accepted.operationId, previousID: instance?.operationId })
-    setSection('overview')
+    setSection((current) => current === 'terminal' ? current : 'overview')
     query.retry()
   }
 
@@ -114,6 +116,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable }: {
         }} />
       </div>}
       {section === 'logs' && <Logs path={path} stale={stale} />}
+      {section === 'terminal' && <ContainerTerminal path={path} />}
     </>}
     {confirmRemoval && <Modal heading={`Uninstall ${id}?`} onClose={() => setConfirmRemoval(false)} busy={working}>
       <Form onSubmit={() => void action('uninstall')} error={actionError}>

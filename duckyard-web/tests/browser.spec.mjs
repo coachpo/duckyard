@@ -30,6 +30,9 @@ const app = {
   spec: { runtime: { type: 'docker-compose', file: 'compose.yaml' }, config: instance.configFields },
 }
 const token = { token: 'enroll_browser_test', expiresAt: '2026-11-25T10:15:00Z' }
+const terminalPath = `/instances/${instance.id}/terminal`
+const shellTarget = { id: 'e'.repeat(64), service: 'worker', name: 'dy-1-worker-1' }
+const webTarget = { id: 'f'.repeat(64), service: 'web', name: 'dy-1-web-1' }
 const responses = {
   '/session': { user: 'admin' },
   '/hosts': [host],
@@ -91,6 +94,249 @@ function deferred() {
 }
 
 const isFocused = (locator) => locator.evaluate((element) => element === document.activeElement)
+
+browserTest('terminal uses the selected running service in a degraded instance and starts a fresh shell on reconnect', async ({ page, open, handlers }) => {
+  if (browser.browserType() === chromium) await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, observedState: 'degraded' } }))
+  handlers.set(`GET ${terminalPath}`, (route) => route.fulfill({ json: {
+    generation: 1, status: 'ready', targets: [webTarget, shellTarget],
+  } }))
+  const requests = []
+  handlers.set(`POST ${terminalPath}`, (route) => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ status: 201, json: { id: `term_${requests.length}` } })
+  })
+
+  const closed = deferred()
+  const received = deferred()
+  const resized = deferred()
+  const firstStream = deferred()
+  const attached = []
+  await page.routeWebSocket(`**/api/v1${terminalPath}/*/stream`, (stream) => {
+    attached.push(new URL(stream.url()).pathname)
+    const input = []
+    const first = attached.length === 1
+    stream.onMessage((message) => {
+      if (typeof message === 'string') {
+        const data = JSON.parse(message)
+        if (first && data.type === 'resize' && data.cols > requests[0].cols) resized.resolve(data)
+      } else {
+        input.push(message)
+        const text = Buffer.concat(input).toString('utf8')
+        if (text.includes('x') && text.includes('paste-ä') && text.includes('\x03')) received.resolve(text)
+      }
+    })
+    stream.onClose(() => { if (first) closed.resolve() })
+    if (first) {
+      firstStream.resolve(stream)
+    } else {
+      stream.send(JSON.stringify({ type: 'ready', shellPath: '/usr/bin/bash' }))
+      stream.send(Buffer.from('fresh-shell'))
+    }
+  })
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  const connect = page.getByRole('button', { name: 'Connect', exact: true })
+  const select = page.getByLabel('Container', { exact: true })
+  const shell = page.getByLabel('Shell', { exact: true })
+  assert.equal(await connect.isEnabled(), false)
+  assert.equal(await shell.inputValue(), 'auto')
+  assert.deepEqual(await shell.locator('option').allTextContents(), ['Auto', 'sh', 'bash', 'ash'])
+  await select.selectOption({ label: 'worker · dy-1-worker-1' })
+  await connect.click()
+  const stream = await firstStream.promise
+  await page.getByText('Connecting…', { exact: true }).waitFor()
+  assert.equal(await select.isDisabled(), true)
+  assert.equal(await shell.isDisabled(), true)
+  stream.send(JSON.stringify({ type: 'ready', shellPath: '/bin/sh' }))
+  stream.send(Buffer.from('ready-ä'))
+  await page.getByText('Connected · /bin/sh', { exact: true }).waitFor()
+  assert.equal(await shell.isDisabled(), true)
+  await page.locator('.xterm-rows').getByText('ready-ä', { exact: true }).waitFor()
+  const first = requests[0]
+  assert.equal(first.containerId, shellTarget.id)
+  assert.equal(first.generation, 1)
+  assert.equal(first.shell, 'auto')
+  assert.ok(first.rows > 1 && first.cols > 1)
+
+  const input = page.locator('.xterm-helper-textarea')
+  assert.equal(await isFocused(input), true)
+  await page.keyboard.press('x')
+  await page.evaluate(() => {
+    window.addEventListener('keydown', (event) => {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      window.clipboardWritten = navigator.clipboard.writeText('paste-ä')
+    }, { capture: true, once: true })
+  })
+  await page.keyboard.press('F2')
+  await page.evaluate(() => window.clipboardWritten)
+  await page.keyboard.press('ControlOrMeta+v')
+  await page.keyboard.press('Control+c')
+  assert.equal(await received.promise, 'xpaste-ä\x03')
+  await page.setViewportSize({ width: 750, height: 840 })
+  assert.ok((await resized.promise).cols > first.cols)
+
+  await page.getByRole('button', { name: 'Disconnect', exact: true }).click()
+  await closed.promise
+  await page.getByRole('status').filter({ hasText: /^Disconnected\.$/ }).waitFor()
+  await shell.selectOption('bash')
+  await connect.click()
+  await page.getByText('Connected · /usr/bin/bash', { exact: true }).waitFor()
+  await page.locator('.xterm-rows').getByText('fresh-shell', { exact: true }).waitFor()
+  assert.equal(requests[1].containerId, shellTarget.id)
+  assert.equal(requests[1].shell, 'bash')
+  assert.deepEqual(attached, [`/api/v1${terminalPath}/term_1/stream`, `/api/v1${terminalPath}/term_2/stream`])
+})
+
+browserTest('terminal describes unavailable hosts and requires a fresh selection after container replacement', async ({ page, open, handlers }) => {
+  let status = 'host_offline'
+  const replacement = { ...shellTarget, id: 'd'.repeat(64) }
+  let target = shellTarget
+  let stopped = false
+  handlers.set(`GET ${terminalPath}`, (route) => route.fulfill({ json: {
+    generation: 1, status, targets: status === 'ready' ? [target] : [],
+  } }))
+  const requests = []
+  handlers.set(`POST ${terminalPath}`, (route) => {
+    requests.push(route.request().postDataJSON())
+    if (requests.length === 1) {
+      target = replacement
+      return route.fulfill({ status: 409, json: { code: 'CONTAINER_REPLACED', detail: 'Refresh the container list.' } })
+    }
+    return route.fulfill({ status: 201, json: { id: 'term_whoami' } })
+  })
+  await page.routeWebSocket(`**/api/v1${terminalPath}/term_whoami/stream`, (stream) => {
+    if (stopped) target = webTarget
+    const reason = stopped ? 'container_stopped' : requests.at(-1).shell === 'auto' ? 'no_shell' : 'shell_unavailable'
+    stream.send(JSON.stringify({ type: 'exit', reason }))
+  })
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  await page.getByText('The Host is offline.', { exact: true }).waitFor()
+  const refresh = page.getByRole('button', { name: 'Refresh containers' })
+  status = 'agent_unsupported'
+  await refresh.click()
+  await page.getByText('The Host’s Agent does not support the terminal.', { exact: true }).waitFor()
+  status = 'no_running_containers'
+  await refresh.click()
+  await page.getByText('The instance has no running containers.', { exact: true }).waitFor()
+  status = 'ready'
+  await refresh.click()
+  const select = page.getByLabel('Container', { exact: true })
+  const connect = page.getByRole('button', { name: 'Connect', exact: true })
+  await select.selectOption(shellTarget.id)
+  await connect.click()
+  await page.getByText('The container was replaced. Refresh the list and select a running container.', { exact: true }).waitFor()
+  assert.equal(await select.inputValue(), '')
+  assert.equal(await connect.isEnabled(), false)
+  await select.selectOption(replacement.id)
+  await connect.click()
+  await page.getByText('No supported shell was found in this container.', { exact: true }).waitFor()
+  await page.getByLabel('Shell', { exact: true }).selectOption('ash')
+  await connect.click()
+  await page.getByText('The selected shell (ash) is unavailable in this container.', { exact: true }).waitFor()
+  assert.deepEqual(requests.map(({ containerId }) => containerId), [shellTarget.id, replacement.id, replacement.id])
+  stopped = true
+  await connect.click()
+  await page.getByText('The target container stopped.', { exact: true }).waitFor()
+  await select.locator('option', { hasText: 'web · dy-1-web-1' }).waitFor({ state: 'attached' })
+  assert.equal(await select.inputValue(), '')
+  await page.getByText('The target container stopped.', { exact: true }).waitFor()
+})
+
+browserTest('terminal preserves shell Tab input and provides a keyboard path to disconnect', async ({ page, open, handlers }) => {
+  handlers.set(`GET ${terminalPath}`, (route) => route.fulfill({ json: {
+    generation: 1, status: 'ready', targets: [shellTarget],
+  } }))
+  handlers.set(`POST ${terminalPath}`, (route) => route.fulfill({ status: 201, json: { id: 'term_keyboard' } }))
+  const tabReceived = deferred()
+  const closed = deferred()
+  await page.routeWebSocket(`**/api/v1${terminalPath}/term_keyboard/stream`, (stream) => {
+    stream.onMessage((message) => {
+      if (Buffer.isBuffer(message) && message.equals(Buffer.from([9]))) tabReceived.resolve()
+    })
+    stream.onClose(() => closed.resolve())
+    stream.send(JSON.stringify({ type: 'ready', shellPath: '/bin/sh' }))
+  })
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  await page.getByLabel('Container', { exact: true }).selectOption(shellTarget.id)
+  await page.getByRole('button', { name: 'Connect', exact: true }).press('Enter')
+  await page.getByText('Connected · /bin/sh', { exact: true }).waitFor()
+  const input = page.locator('.xterm-helper-textarea')
+  const disconnectButton = page.getByRole('button', { name: 'Disconnect', exact: true })
+  await input.press('Tab')
+  await tabReceived.promise
+  assert.equal(await isFocused(input), true)
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Tab')
+  assert.equal(await isFocused(disconnectButton), true)
+  await page.keyboard.press('Enter')
+  await closed.promise
+})
+
+browserTest('terminal ready preserves focus when the administrator moves away while connecting', async ({ page, open, handlers }) => {
+  handlers.set(`GET ${terminalPath}`, (route) => route.fulfill({ json: {
+    generation: 1, status: 'ready', targets: [shellTarget],
+  } }))
+  handlers.set(`POST ${terminalPath}`, (route) => route.fulfill({ status: 201, json: { id: 'term_focus' } }))
+  const attached = deferred()
+  await page.routeWebSocket(`**/api/v1${terminalPath}/term_focus/stream`, (stream) => attached.resolve(stream))
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  await page.getByLabel('Container', { exact: true }).selectOption(shellTarget.id)
+  await page.getByRole('button', { name: 'Connect', exact: true }).press('Enter')
+  const stream = await attached.promise
+  const refresh = page.getByRole('button', { name: 'Refresh containers' })
+  await refresh.focus()
+  stream.send(JSON.stringify({ type: 'ready', shellPath: '/bin/sh' }))
+  await page.getByText('Connected · /bin/sh', { exact: true }).waitFor()
+  assert.equal(await isFocused(refresh), true)
+})
+
+browserTest('shell controls fit a narrow screen and return keyboard focus after shell exit', async ({ page, open, handlers }) => {
+  const longTarget = { ...shellTarget, name: 'dy-' + 'service'.repeat(30) }
+  handlers.set(`GET ${terminalPath}`, (route) => route.fulfill({ json: {
+    generation: 1, status: 'ready', targets: [longTarget],
+  } }))
+  handlers.set(`POST ${terminalPath}`, (route) => route.fulfill({ status: 201, json: { id: 'term_shell_controls' } }))
+  const attached = deferred()
+  await page.routeWebSocket(`**/api/v1${terminalPath}/term_shell_controls/stream`, (stream) => {
+    attached.resolve(stream)
+    stream.send(JSON.stringify({ type: 'ready', shellPath: '/busybox/sh' }))
+  })
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  const container = page.getByLabel('Container', { exact: true })
+  const shell = page.getByLabel('Shell', { exact: true })
+  const connect = page.getByRole('button', { name: 'Connect', exact: true })
+  await container.selectOption(longTarget.id)
+  await container.focus()
+  await page.keyboard.press('Tab')
+  assert.equal(await isFocused(shell), true)
+  await shell.selectOption('ash')
+  await page.keyboard.press('Tab')
+  assert.equal(await isFocused(connect), true)
+  await page.evaluate(() => document.fonts.ready)
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  for (const control of [container, shell, connect]) {
+    const bounds = await control.boundingBox()
+    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 320 && bounds.height >= 44, JSON.stringify(bounds))
+  }
+  await page.keyboard.press('Enter')
+  await page.getByText('Connected · /busybox/sh', { exact: true }).waitFor()
+  assert.equal(await isFocused(page.locator('.xterm-helper-textarea')), true)
+  const stream = await attached.promise
+  stream.send(JSON.stringify({ type: 'exit', reason: 'exited', exitCode: 7 }))
+  await page.getByRole('status').filter({ hasText: 'Shell exited with code 7.' }).waitFor()
+  assert.equal(await isFocused(connect), true)
+})
 
 browserTest('Escape and Cancel restore focus to the dialog opener', async ({ page, open }) => {
   await open('hosts')

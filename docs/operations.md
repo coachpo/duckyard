@@ -135,6 +135,24 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 - **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，按当前修订号重提配置。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
 - **卸载失败。** 可再次向原实例发送 DELETE。成功后可按原 ID 查详情和历史。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
 
+## 实例终端排障
+
+在 **Applications** 打开实例详情，进入 **Terminal**，按服务名和容器名选择运行中的容器，再点击 **Connect**。**Shell** 默认为 **Auto**，也可指定 `sh`、`bash` 或 `ash`。会话以容器配置的用户运行交互式 shell，连接后显示实际路径。**Disconnect** 会结束会话。在终端内先按 Escape，再按 Tab，可将焦点移到 **Disconnect**。重新连接时会启动新 shell。
+
+| 现象 | 检查 |
+| --- | --- |
+| Host 离线或 Docker 不可用 | 查看实例所属 Host 的连接和运行时状态。 |
+| Agent 不支持终端 | 查看 Host 的 `terminalSupported`。该字段缺失或为 `false` 时，需要支持终端的 Agent。 |
+| 没有运行中的容器 | 查看实例状态、任务和服务容器。在 Degraded 实例上可选择仍在运行的容器。 |
+| 容器已停止或被替换 | 等待容器运行，刷新目标列表并重新选择。 |
+| Auto 找不到支持的 shell | 核对镜像是否包含[支持的候选路径](api.md#实例终端)，也可使用实例日志。 |
+| 手选的 shell 不可用 | 选择 **Auto** 或镜像中已有的其他 shell，重新连接。 |
+| 终端无法启动 | 确认该容器允许配置用户访问同容器进程的 `/proc` 文件描述符，且 Docker 支持 exec 流升级。 |
+
+如果在 Server 前使用 HTTPS 反向代理，保留浏览器使用的 Host 和 Origin，转发终端路径的 WebSocket 升级。Agent 需要经由现有 mTLS 入口请求主机专属终端连接。[终端接口](api.md#实例终端)
+
+注销、登录过期、连接中断和实例生命周期变更都会结束会话。Agent 在同一容器用独立的 Docker exec 连接监护 shell，其断开会触发 shell 回收。终端流量不进入 Duckyard 的日志或持久化存储。终端忽略镜像提供的 `BASH_ENV`、`ENV`、`HISTFILE`、`PROMPT_COMMAND` 和 `SHELLOPTS`。Bash 交互会话跳过 profile 和 Bash rc 文件。Server、Web 和 Agent 需使用同一终端协议版本。
+
 ## 状态与重启
 
 - **Server。** 使用原状态目录，保留 `duckyard.db` 及其 WAL、`secrets.key` 和含 CA 私钥的 `authority.pem`。只分发公开的 `ca.crt`。已有数据库缺少原加密密钥时，先恢复原密钥再启动。已登记 Host 却缺少原 CA 私钥时，Server 会拒绝启动并保留公开证书，须先恢复原 `authority.pem`。
@@ -149,3 +167,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 - 运行 `sudo systemctl stop duckyard-agent`，超过离线阈值后检查 Host，再运行 `sudo systemctl start duckyard-agent` 确认恢复。
 - 停止测试 Host 的 Docker 服务及其 socket 激活单元（如有），例如 `sudo systemctl stop docker.service docker.socket`。确认 Agent 仍为 Online 且 Docker 为 NotReady，再启动测试环境原有 Docker 单元。
 - 用相同安装键重发安装，核对 Operation ID。用另一 Host 的客户端证书轮询任务和提交结果，核对该任务无法领取，结果接口返回 `404`。
+- 用带 `/bin/sh` 且默认非 root 的镜像部署多服务实例。浏览器连接指定服务，用 `id` 核对身份，用 `stty size` 对照窗口尺寸，验证输入、粘贴和 Ctrl+C。
+- 分别验证正常退出、主动断开、关闭浏览器连接、注销、重启 Agent 或 Server，以及打开终端时重启实例。用 Docker 的 `exec_create` 事件取得 exec ID，通过 Unix socket 查询 `GET /exec/{id}/json` 的 `Running` 和 `ExitCode`，并用 `docker inspect` 核对容器主进程。断开终端时应用主进程应继续运行，实例重启时应恢复运行。
+- 用同时提供 `/bin/sh` 和 Bash 的容器验证 **Auto** 选择 `/bin/sh`、手选 `bash` 进入 Bash。再用仅提供 Bash、`/bin/ash` 或 `/busybox/sh` 的容器分别验证 **Auto** 和对应手选项。核对状态显示实际路径，并检查 Bash 启动文件未执行、退出后未生成历史文件。
+- 在 Whoami 的 **Terminal** 连接 `web` 容器。确认 **Auto** 提示找不到受支持的 shell，手选提示所选 shell 不可用。

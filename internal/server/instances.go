@@ -303,6 +303,8 @@ func (s *Server) configure(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) mutate(w http.ResponseWriter, r *http.Request, kind string, revision int64, patch map[string]any) error {
 	var op model.Operation
+	// Serialize generation changes with terminal registration and attachment.
+	s.terminals.mu.Lock()
 	err := s.store.transaction(r.Context(), func(tx *sql.Tx) error {
 		var retired bool
 		var raw []byte
@@ -356,6 +358,14 @@ func (s *Server) mutate(w http.ResponseWriter, r *http.Request, kind string, rev
 		op, err = s.enqueue(tx, &i, releaseID, kind, desired)
 		return err
 	})
+	if err == nil {
+		for _, session := range s.terminals.sessions {
+			if session.request.Deployment.InstanceID == op.InstanceID {
+				session.cancel(terminalReason("deployment_changed"))
+			}
+		}
+	}
+	s.terminals.mu.Unlock()
 	if err != nil {
 		return err
 	}
