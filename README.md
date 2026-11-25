@@ -1,0 +1,50 @@
+# Duckyard
+
+Duckyard 是面向个人 Homelab 单管理员的自托管应用管理器。管理员从本地 Catalog 选择应用包和目标 Linux Host，在 Applications 页面管理实例，在 Hosts 页面查看连接、Docker 就绪和维护状态。
+
+## 项目现状
+
+v1 支持安装、修改配置、启动、停止、重启和卸载。实例由管理员手动放置。v1 不提供内置备份与恢复、应用升级、自动 ingress、跨 Host 迁移、远程 Catalog 和独立 CLI，也没有证书轮换或接管已有部署的操作入口。
+
+## 同机启动
+
+构建需要 Go 1.24+、Node.js 22.12+ 和 npm。同机启动需让 Linux Host 上的 Agent 能访问本机 Docker Unix socket 和系统级 Compose 插件。先用 `docker compose version` 和 `docker info` 检查环境，实机验收使用 Compose v2。
+
+在仓库根目录构建两个二进制和 Web。
+
+```sh
+mkdir -p bin
+go build -o bin/duckyard-server ./cmd/duckyard-server
+go build -o bin/duckyard-agent ./cmd/duckyard-agent
+npm --prefix duckyard-web ci
+npm --prefix duckyard-web run build
+```
+
+创建管理员密码文件并启动 Server。
+
+```sh
+mkdir -m 700 -p var
+if [ ! -f var/admin-password ]; then
+  (umask 077; openssl rand -hex 24 > var/admin-password)
+fi
+./bin/duckyard-server \
+  --admin-password-file var/admin-password \
+  --web-dir duckyard-web/dist
+```
+
+在浏览器信任 `var/server/ca.crt`，打开 `https://localhost:8443`，用密码文件中的值登录。从 Hosts 页面创建注册令牌，在另一个终端运行 Agent。将示例中的令牌占位符替换为刚创建的令牌。
+
+```sh
+DUCKYARD_ENROLLMENT_TOKEN='<enrollment-token>' ./bin/duckyard-agent \
+  --server https://localhost:8443 --ca var/server/ca.crt \
+  --name local --state-dir var/agent
+```
+
+Host 显示 **Online** 和 **Ready** 后，在 Catalog 选择 **Whoami**，选择这台 Host 并填写实例 ID。实例详情会显示任务和健康状态。安装成功后，在所选 Host 上执行 `curl -fsS http://127.0.0.1:8081/`。
+
+## 文档
+
+- [架构](ARCHITECTURE.md) 说明组件边界和部署数据流，并提供术语、API、App Package 和 ADR 的入口。
+- [部署与运维](docs/operations.md) 提供远程注册、systemd 配置、API 验证示例和故障处理。
+- [贡献指南](CONTRIBUTING.md) 说明开发、验证和提交约定。
+- [变更记录](CHANGELOG.md) 记录用户可见的变更。

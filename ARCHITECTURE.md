@@ -1,0 +1,36 @@
+# Duckyard 架构
+
+一个 Server 管理多台 Linux Host。管理员为实例选择 Host，Server 保存这个选择，目标 Host 的 Agent 负责执行。应用容器和持久化数据都留在该 Host。
+
+```mermaid
+flowchart LR
+    Web["Web / 管理 API 客户端"] -->|HTTPS| Server["Server"]
+    Catalog["本地 Catalog"] --> Server
+    Server --> DB["控制端状态"]
+    Agent["目标 Host 的 Agent"] -->|mTLS 领取任务、上报结果与遥测| Server
+    Agent -->|本机 Compose| Docker["Docker Engine"]
+    Agent --> Local["部署状态与实例数据"]
+```
+
+## 组件边界
+
+| 组件 | 职责与入口 |
+| --- | --- |
+| [Server](internal/server/server.go) | 托管 Web，向管理员提供 API，持久保存 Host 身份、期望状态和任务，接收 Agent 的结果和观测。 |
+| [Agent](internal/agent/agent.go) | 维护本机身份，向 Server 领取任务，通过本机 Docker 执行部署，报告健康、日志和资源。 |
+| [App Package](internal/apppackage/package.go) | 为 Server 和 Agent 提供从清单及受控 Compose 到可执行部署的共同契约。 |
+| [Web](duckyard-web/src/main.tsx) | 通过同源管理 API 提供实例、Catalog 和 Host 的操作界面。 |
+
+## 部署数据流
+
+Server 持久记录安装任务后返回 Operation ID。目标 Agent 主动领取任务，检查部署材料并在本机执行，随后向 Server 提交执行结果和实例观测。管理员可以分别查看任务进度和应用健康。
+
+Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有结果。控制端断连期间，Docker 继续管理已部署的容器，Server 上的观测可能过时。Docker 不可用时，连接正常的 Agent 仍能报告故障。
+
+## 契约与决策
+
+- [部署术语](docs/glossary.md) 界定 App Package、Instance、Deployment、Release 和 Operation 的关系。
+- [HTTP API](docs/api.md) 说明身份、写入、重试与观测的含义。
+- [App Package](docs/app-package.md) 说明包作者依赖的部署、配置与存储约束。
+- [部署与运维](docs/operations.md) 给出注册、排障、恢复和实机验收步骤。
+- [ADR 0001](docs/adr/0001-agent-pull-deployments.md) 记录手动放置和 Agent 主动连接的理由。

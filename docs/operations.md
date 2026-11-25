@@ -1,0 +1,151 @@
+# 部署与运维
+
+先按[同机启动](../README.md#同机启动)构建 Server、Agent 和 Web，再为远程 Linux Host 注册 Agent。下文的 `homelab.home.arpa`、`local` 和 `remote` 均为示例。实机验收使用 Compose v2。
+
+## 注册远程 Host
+
+1. 将 Server 的监听地址从默认回环地址改为 Agent 可达的地址。使用内置证书时，把实际 DNS 名或 IP 加入证书的 SAN，例如 `--listen 0.0.0.0:8443 --tls-names homelab.home.arpa`。
+2. 从 Hosts 页面创建注册令牌，将对应 Linux 架构的 Agent 二进制、用于验证 Server 的公开 CA 和令牌送到目标 Host，在令牌到期前完成注册。
+3. 启动 Agent，使用独立的私有状态目录。Agent 只需要能够主动访问 Server。
+
+```sh
+DUCKYARD_ENROLLMENT_TOKEN_FILE=/path/to/enrollment-token \
+  ./duckyard-agent --server https://homelab.home.arpa:8443 \
+  --ca ./ca.crt --name remote --state-dir ./remote-agent-state
+```
+
+使用内置 HTTPS 证书时，`--ca` 指向 Server 生成的 `ca.crt`。如用 `--tls-cert` 和 `--tls-key` 提供已有证书，`--ca` 应信任其签发链。两种设置下，Agent 客户端证书均由 Server 自己的 CA 签发。
+
+注册响应丢失时，在令牌有效期内用原状态目录和其中的私钥重试，可取回原 Host ID 和证书。成功后可移除令牌文件。重启时沿用原目录，空目录配合新令牌会注册为另一台 Host，原部署仍与旧 ID 绑定。
+
+## systemd
+
+在各组件所在的 Linux Host 上安装对应的[单元文件](../deploy/systemd/)。在 Server Host 上运行以下命令，`var/admin-password` 来自同机启动步骤。
+
+```sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin duckyard-server
+sudo install -m 0755 bin/duckyard-server /usr/local/bin/duckyard-server
+sudo install -d -m 0755 /etc/duckyard /usr/local/share/duckyard/catalog /usr/local/share/duckyard/web
+sudo install -m 0600 var/admin-password /etc/duckyard/admin-password
+sudo cp -R catalog/. /usr/local/share/duckyard/catalog/
+sudo cp -R duckyard-web/dist/. /usr/local/share/duckyard/web/
+sudo install -m 0644 deploy/systemd/duckyard-server.service /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/duckyard-server.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now duckyard-server
+```
+
+若需远程注册，在 Server 的 `/etc/duckyard/server.env` 设置 `DUCKYARD_LISTEN` 与 `DUCKYARD_TLS_NAMES`，然后运行 `sudo systemctl restart duckyard-server`。Server 的公开 CA 位于 `/var/lib/duckyard-server/ca.crt`。
+
+在 Agent Host 上安装对应的 Linux 二进制和单元。使用 Docker Unix socket 的默认路径时，Agent 单元通过 `docker` 组获得访问权限。
+
+```sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin duckyard-agent
+sudo install -m 0755 bin/duckyard-agent /usr/local/bin/duckyard-agent
+sudo install -d -m 0755 /etc/duckyard
+sudo install -m 0644 deploy/systemd/duckyard-agent.service /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/duckyard-agent.service
+sudo systemctl daemon-reload
+```
+
+将公开的 `ca.crt` 安装到 `/etc/duckyard/ca.crt`，使 Agent 可以读取。将私有令牌写入 Agent 用户所有、权限为 `0600` 的文件。填写 `/etc/duckyard/agent.env`。
+
+```ini
+DUCKYARD_SERVER=https://homelab.home.arpa:8443
+DUCKYARD_CA=/etc/duckyard/ca.crt
+DUCKYARD_HOST_NAME=remote
+DUCKYARD_ENROLLMENT_TOKEN_FILE=/etc/duckyard/enrollment-token
+```
+
+执行 `sudo systemctl enable --now duckyard-agent`。同机部署可用回环 HTTPS 地址。两个服务均可在 Docker 停止时运行。Agent 需要系统级 Compose 插件（如 `/usr/local/lib/docker/cli-plugins/docker-compose`），自定义 Docker socket 时使用本机绝对路径。
+
+前台参数、环境变量和默认值见 [Server 入口](../cmd/duckyard-server/main.go)和 [Agent 入口](../cmd/duckyard-agent/main.go)。服务安装路径和环境文件见 [Server 单元](../deploy/systemd/duckyard-server.service)和 [Agent 单元](../deploy/systemd/duckyard-agent.service)。
+
+## API 示例准备
+
+以下示例从 Server 仓库根目录运行，使用 `curl` 和 `jq`。按实际部署调整 `base`、CA 和管理员密码文件路径。
+
+```sh
+base=https://localhost:8443
+api() {
+  curl -fsS --cacert var/server/ca.crt \
+    --user "admin:$(cat var/admin-password)" "$@"
+}
+```
+
+可通过 API 创建令牌并启动同机 Agent。
+
+```sh
+token=$(api -H 'Content-Type: application/json' -d '{"name":"local"}' \
+  "$base/api/v1/hosts/enrollment-tokens" | jq -r .token)
+
+DUCKYARD_ENROLLMENT_TOKEN="$token" ./bin/duckyard-agent \
+  --server "$base" --ca var/server/ca.crt --name local --state-dir var/agent
+```
+
+## 安装并验证 Whoami
+
+通过 Catalog 选择 Whoami 和目标 Host，或者使用下面的 API 调用。默认发布到目标 Host 的 `127.0.0.1:8081`。从测试网络访问时可设置 `BIND_ADDRESS` 为 `0.0.0.0`，再访问目标 Host 的网络地址。`HOSTNAME` 设置应用响应里的名称。
+
+```sh
+api "$base/api/v1/hosts" | jq '.[] | {id, name, connectionStatus, runtimeStatus, managementStatus}'
+hostId='<target-host-id>'
+request=$(jq -nc --arg host "$hostId" \
+  '{appId:"whoami",version:"1.0.0",instanceId:"whoami-main",hostId:$host,config:{HOST_PORT:8081}}')
+op=$(api -H 'Content-Type: application/json' -H 'Idempotency-Key: install-whoami-main' \
+  -d "$request" "$base/api/v1/instances" | jq -r .operationId)
+api "$base/api/v1/operations/$op" | jq
+api "$base/api/v1/operations/$op/events" | jq
+```
+
+Operation 显示 `succeeded` 后，在所选 Host 上执行 `curl -fsS http://127.0.0.1:8081/`。用以下命令取得 Compose Project，再在两台 Host 上携带相同 `project` 值运行 `docker ps --filter "label=com.docker.compose.project=$project"`，核对实例只位于目标 Host。
+
+```sh
+instance="$base/api/v1/instances/whoami-main"
+project=$(api "$instance" | jq -r .composeProject)
+api "$instance" | jq
+api "$instance/logs?tail=200" | jq
+api "$instance/stats" | jq
+```
+
+在 Web 实例详情中修改配置或执行生命周期操作。用 API 修改配置时先读取当前修订。
+
+```sh
+revision=$(api "$instance" | jq -r .revision)
+patch=$(jq -nc --argjson revision "$revision" \
+  '{expectedRevision:$revision,config:{HOSTNAME:"whoami-updated"}}')
+api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
+```
+
+每次写入后，用返回的 Operation ID 查到终态，再发下一条请求。需要停止实例时执行 `api -H 'Content-Type: application/json' -d '{"action":"stop"}' "$instance/actions"`，启动和重启分别使用 `start` 和 `restart`。完成卸载验证时执行 `api -X DELETE "$instance"`。
+
+## 监控和排障
+
+| 现象 | 检查 |
+| --- | --- |
+| Server 无法访问 | 用 `GET /healthz` 检查 Server 和 SQLite。检查 `systemctl status duckyard-server` 和 `journalctl -u duckyard-server`。 |
+| Host 为 `offline` | 比较 `lastSeen` 与离线阈值。通过 `systemctl status duckyard-agent` 和 `journalctl -u duckyard-agent` 检查进程、Server 地址、CA 和连接。 |
+| Host 为 `online` 但 Docker `not_ready` | 查看 Host 的 `runtimeDetail`。用 `docker compose version` 和 `docker info` 核对插件和 Engine，同时检查 Agent 服务用户是否可访问配置的 socket，插件是否安装在系统目录。 |
+| 一直排队 | 检查指定 Host 的连接和 Docker 状态。已排队的任务等待原 Host 恢复。若安装请求被拒，另查 Host 是否处于维护状态。 |
+| 任务失败 | 查看 Operation 的错误码、事件和应用日志。用实例的 Compose Project 筛选 `docker ps --all`，核对实际容器。 |
+| 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
+| `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。缩小包或可修改的配置后重试。旧实例也可卸载，再用新 ID 安装修正后的包。保留的数据仍在旧部署目录。 |
+
+- **安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
+- **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，按当前修订号重提配置。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
+- **卸载失败。** 可再次向原实例发送 DELETE。成功后可按原 ID 查详情和历史。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
+
+## 状态与重启
+
+- **Server。** 使用原状态目录，保留 `duckyard.db` 及其 WAL、`secrets.key` 和含 CA 私钥的 `authority.pem`。只分发公开的 `ca.crt`。已有数据库缺少原加密密钥时，先恢复原密钥再启动。已登记 Host 却缺少原 CA 私钥时，Server 会拒绝启动并保留公开证书，须先恢复原 `authority.pem`。
+- **Agent。** 使用原私有状态目录的绝对路径重启，以便复用身份、接续任务和补报结果。Compose 文件和执行记录可能含敏感值，诊断时使用实例 API、任务事件和已脱敏的应用日志。
+- **实例数据。** 数据保留在原 Host 的 `<Agent 状态目录>/deployments/<deploymentId>/data/<storage-id>`。镜像以非 root UID 写入时，按镜像要求检查数据目录的所有者和权限。声明式挂载要求真实目录，不能用符号链接替代。
+
+## 测试环境验证
+
+先完成同机安装，再注册第二台 Host 并安装另一实例。核对目标 Host 的容器标签、HTTP 响应、健康和日志。以下服务停止命令仅用于已授权的测试环境。
+
+- 运行 `sudo systemctl stop duckyard-server`，确认已启动应用仍响应，再运行 `sudo systemctl start duckyard-server`。
+- 运行 `sudo systemctl stop duckyard-agent`，超过离线阈值后检查 Host，再运行 `sudo systemctl start duckyard-agent` 确认恢复。
+- 停止测试 Host 的 Docker 服务及其 socket 激活单元（如有），例如 `sudo systemctl stop docker.service docker.socket`。确认 Agent 仍为 Online 且 Docker 为 NotReady，再启动测试环境原有 Docker 单元。
+- 用相同安装键重发安装，核对 Operation ID。用另一 Host 的客户端证书轮询任务和提交结果，核对该任务无法领取，结果接口返回 `404`。
