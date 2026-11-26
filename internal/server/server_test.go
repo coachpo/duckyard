@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -460,6 +461,132 @@ func TestCompletionRequiresSuccess(t *testing.T) {
 	}
 }
 
+func TestManagedStartupRequiresAgentSupportAndReportsJobFailure(t *testing.T) {
+	f := newFixture(t)
+	legacyDir := filepath.Join(f.config.CatalogDir, "whoami")
+	manifest, err := os.ReadFile(filepath.Join(legacyDir, "app.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.ReadFile(filepath.Join(legacyDir, "compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source = append(source, []byte(`
+    depends_on:
+      setup--db:
+        condition: service_completed_successfully
+  setup--db:
+    image: alpine:3.22.0
+    x-duckyard-init: true
+    environment:
+      TEST_SECRET: ${API_TOKEN}
+`)...)
+	managedDir := filepath.Join(f.config.CatalogDir, "managed-whoami")
+	if err := os.Mkdir(managedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string][]byte{
+		"app.yaml":     bytes.Replace(manifest, []byte("  id: whoami\n"), []byte("  id: managed-whoami\n"), 1),
+		"compose.yaml": source,
+	} {
+		if err := os.WriteFile(filepath.Join(managedDir, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.stop()
+	f.start()
+
+	hostID, cert := f.enroll("Host")
+	agent := f.tlsClient(cert)
+	heartbeat := model.Heartbeat{RuntimeStatus: "ready"}
+	next := func() model.Task {
+		return extract[model.Task](t, f.request(agent, false, "GET", "/agent/operations/next", nil, "", 200))
+	}
+	succeed := func(task model.Task) {
+		f.request(agent, false, "POST", "/agent/operations/"+task.OperationID+"/complete",
+			model.TaskResult{Generation: task.Deployment.Generation, Success: true}, "", 204)
+	}
+	f.request(agent, false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	const secret = "multiservice-test-secret"
+	input := installRequest{AppID: "managed-whoami", InstanceID: "managed-app", HostID: hostID, Config: map[string]any{"API_TOKEN": secret}}
+	problem := extract[apiError](t, f.request(f.client, true, "POST", "/instances", input, "", 409))
+	if problem.Code != "AGENT_UPGRADE_REQUIRED" {
+		t.Fatalf("unsupported Host operation returned %s", problem.Code)
+	}
+	legacy := installRequest{AppID: "whoami", InstanceID: "legacy-app", HostID: hostID, Config: map[string]any{"API_TOKEN": secret, "HOST_PORT": 18081}}
+	f.request(f.client, true, "POST", "/instances", legacy, "", 202)
+	succeed(next())
+	heartbeat.ManagedStartupSupported = true
+	f.request(agent, false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	managed := extract[map[string]string](t, f.request(f.client, true, "POST", "/instances", input, "", 202))["operationId"]
+	heartbeat.ManagedStartupSupported = false
+	f.request(agent, false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	restart := extract[map[string]string](t, f.request(f.client, true, "POST", "/instances/legacy-app/actions",
+		map[string]string{"action": "restart"}, "", 202))["operationId"]
+	legacy.InstanceID = "later-legacy"
+	legacy.Config["HOST_PORT"] = 18082
+	later := extract[map[string]string](t, f.request(f.client, true, "POST", "/instances", legacy, "", 202))["operationId"]
+	f.stop()
+	f.start()
+	agent = f.tlsClient(cert)
+	if task := next(); task.OperationID != restart || task.Type != "restart" {
+		t.Fatalf("wanted the first compatible queued operation %q, got %q", restart, task.OperationID)
+	}
+	heartbeat.ManagedStartupSupported = true
+	f.request(agent, false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	running := next()
+	if running.OperationID != restart {
+		t.Fatalf("capability recovery bypassed the running operation %q", restart)
+	}
+	succeed(running)
+	task := next()
+	if task.OperationID != managed {
+		t.Fatalf("wanted the earlier managed operation %q, got %q", managed, task.OperationID)
+	}
+	heartbeat.ManagedStartupSupported = false
+	f.request(agent, false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	f.request(agent, false, "GET", "/agent/operations/next", nil, "", 204)
+	heartbeat.ManagedStartupSupported = true
+	f.request(agent, false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	if resumed := next(); resumed.OperationID != managed {
+		t.Fatalf("wanted the running managed operation %q, got %q", managed, resumed.OperationID)
+	}
+	exitCode := 17
+	result := model.TaskResult{
+		Generation: task.Deployment.Generation,
+		ErrorCode:  "COMPOSE_FAILED",
+		Failure: &model.OperationFailure{Service: "setup--db", Phase: "applying", Reason: "exit_nonzero", ExitCode: &exitCode,
+			Diagnostic: "initialization rejected " + secret},
+		Report: &model.InstanceReport{
+			DeploymentID: task.Deployment.ID, Generation: task.Deployment.Generation, State: "degraded", Health: "unhealthy",
+			Services: []model.ServiceReport{
+				{Service: "setup--db", Init: true, State: "failed", ExitCode: &exitCode},
+				{Service: "web", State: "pending"},
+			},
+		},
+	}
+	opPath := "/operations/" + task.OperationID
+	f.request(agent, false, "POST", "/agent"+opPath+"/complete", result, "", 204)
+	op := extract[model.Operation](t, f.request(f.client, true, "GET", opPath, nil, "", 200))
+	if op.Status != "failed" || op.Failure == nil || op.Failure.Service != "setup--db" ||
+		op.Failure.Reason != "exit_nonzero" || op.Failure.Diagnostic != "initialization rejected [redacted]" ||
+		op.Failure.ExitCode == nil || *op.Failure.ExitCode != 17 {
+		t.Fatalf("operation did not retain the redacted job failure: %+v", op.Failure)
+	}
+	events := extract[[]model.OperationEvent](t, f.request(f.client, true, "GET", opPath+"/events", nil, "", 200))
+	if last := events[len(events)-1]; last.Phase != "failed" || last.Failure == nil || last.Failure.Diagnostic != op.Failure.Diagnostic {
+		t.Fatalf("failure event did not match the operation: %+v", last)
+	}
+	instance := extract[model.Instance](t, f.request(f.client, true, "GET", "/instances/"+input.InstanceID, nil, "", 200))
+	if len(instance.Services) != 2 || !instance.Services[0].Init || instance.Services[0].State != "failed" || instance.Services[1].State != "pending" {
+		t.Fatalf("instance did not expose the service states: %+v", instance.Services)
+	}
+	if task := next(); task.OperationID != later {
+		t.Fatalf("wanted the remaining legacy operation %q, got %q", later, task.OperationID)
+	}
+}
+
 func TestClaimSkipsOversizedLegacyOperation(t *testing.T) {
 	f := newFixture(t)
 	hostID, cert := f.enroll("Host")
@@ -508,6 +635,70 @@ func TestClaimSkipsOversizedLegacyOperation(t *testing.T) {
 	i := extract[model.Instance](t, f.request(f.client, true, http.MethodGet, "/instances/old-app", nil, "", 200))
 	if i.ObservedState != "uninstalled" {
 		t.Fatalf("legacy instance did not retire: %+v", i)
+	}
+}
+
+func TestCompleteAcceptsServiceReportFromCompactPackage(t *testing.T) {
+	f := newFixture(t)
+	dir := filepath.Join(f.config.CatalogDir, "many-services")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `apiVersion: homelab.dev/v1
+kind: App
+metadata: {id: many-services, name: Many Services, version: 1.0.0}
+spec: {runtime: {type: docker-compose, file: compose.yaml}}
+`
+	services := make(map[string]map[string]string, 39000)
+	image := map[string]string{"image": "a:0.0.0"}
+	for i := range 39000 {
+		services[strconv.FormatInt(int64(i), 36)] = image
+	}
+	compose := encode(map[string]any{"services": services})
+	if len(compose) > apppackage.MaxPackageFileBytes {
+		t.Fatalf("fixture exceeds the source limit: %d bytes", len(compose))
+	}
+	for name, content := range map[string][]byte{"app.yaml": []byte(manifest), "compose.yaml": compose} {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.stop()
+	f.start()
+	hostID, cert := f.enroll("Host")
+	agent := f.tlsClient(cert)
+	agent.Timeout = 20 * time.Second
+	f.client.Timeout = 20 * time.Second
+	input := installRequest{AppID: "many-services", InstanceID: "many-services", HostID: hostID}
+	f.request(f.client, true, http.MethodPost, "/instances", input, "", 202)
+	task := extract[model.Task](t, f.request(agent, false, http.MethodGet, "/agent/operations/next", nil, "", 200))
+	report := model.InstanceReport{
+		DeploymentID: task.Deployment.ID, Generation: task.Deployment.Generation, State: "stopped", Health: "unknown",
+	}
+	for _, name := range task.Plan.ServiceNames() {
+		report.Services = append(report.Services, model.ServiceReport{Service: name, State: "pending", Health: "unknown"})
+	}
+	result := model.TaskResult{Generation: task.Deployment.Generation, ErrorCode: "IMAGE_PULL_FAILED", Report: &report}
+	if size := len(encode(result)); size <= 2<<20 || size > model.MaxHeartbeatBodyBytes {
+		t.Fatalf("fixture must fit the report limit but exceed the former completion limit: %d bytes", size)
+	} else {
+		t.Logf("accepted package source %d bytes, operation result %d bytes", len(compose), size)
+	}
+	path := "/operations/" + task.OperationID
+	f.request(agent, false, http.MethodPost, "/agent"+path+"/complete", result, "", 204)
+	op := extract[model.Operation](t, f.request(f.client, true, http.MethodGet, path, nil, "", 200))
+	if op.Status != "failed" || op.ErrorCode != result.ErrorCode || op.FinishedAt == nil {
+		t.Fatalf("large service report did not finish its operation: %+v", op)
+	}
+	instance := extract[model.Instance](t, f.request(f.client, true, http.MethodGet, "/instances/many-services", nil, "", 200))
+	if len(instance.Services) != len(services) {
+		t.Fatalf("saved %d of %d service states", len(instance.Services), len(services))
+	}
+	next := extract[map[string]string](t, f.request(f.client, true, http.MethodPost, "/instances/many-services/actions",
+		map[string]string{"action": "start"}, "", 202))["operationId"]
+	claimed := extract[model.Task](t, f.request(agent, false, http.MethodGet, "/agent/operations/next", nil, "", 200))
+	if claimed.OperationID != next {
+		t.Fatalf("wanted next operation %q, got %q", next, claimed.OperationID)
 	}
 }
 

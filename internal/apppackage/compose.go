@@ -3,6 +3,7 @@ package apppackage
 import (
 	_ "crypto/sha256" // Register SHA-256 for Docker image digest validation.
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,18 +16,22 @@ import (
 type composeTemplate struct {
 	Services map[string]serviceTemplate `json:"services"`
 	Networks map[string]Network         `json:"networks,omitempty"`
+	Configs  map[string]ReleaseConfig   `json:"configs,omitempty"`
 }
 
 type serviceTemplate struct {
 	Image       string            `json:"image"`
 	Restart     string            `json:"restart,omitempty"`
+	Init        bool              `json:"x-duckyard-init,omitempty"`
 	Environment map[string]string `json:"environment,omitempty"`
 	Command     []string          `json:"command,omitzero"`
+	Entrypoint  []string          `json:"entrypoint,omitzero"`
 	Ports       []string          `json:"ports,omitempty"`
 	Volumes     []string          `json:"volumes,omitempty"`
 	Networks    []string          `json:"networks,omitempty"`
-	DependsOn   []string          `json:"depends_on,omitempty"`
+	DependsOn   Dependencies      `json:"depends_on,omitempty"`
 	Healthcheck *Healthcheck      `json:"healthcheck,omitempty"`
+	Configs     []ConfigMount     `json:"configs,omitempty"`
 }
 
 type Network struct {
@@ -34,11 +39,21 @@ type Network struct {
 }
 
 type Healthcheck struct {
-	Test        []string `json:"test"`
+	Test        []string `json:"test,omitempty"`
 	Interval    string   `json:"interval,omitempty"`
 	Timeout     string   `json:"timeout,omitempty"`
 	Retries     int      `json:"retries,omitempty"`
 	StartPeriod string   `json:"start_period,omitempty"`
+	Disable     bool     `json:"disable,omitempty"`
+}
+
+type ReleaseConfig struct {
+	Content string `json:"content"`
+}
+
+type ConfigMount struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
 }
 
 type portTemplate struct {
@@ -66,6 +81,11 @@ func validHostBinding(host string) bool {
 	return host == "127.0.0.1" || host == "0.0.0.0"
 }
 
+// ValidServiceName checks the package contract for Compose service identifiers.
+func ValidServiceName(name string) bool {
+	return idPattern.MatchString(name)
+}
+
 func (p *Package) validateTemplate() error {
 	services := p.compose.Services
 	if len(services) == 0 {
@@ -76,16 +96,19 @@ func (p *Package) validateTemplate() error {
 			return fmt.Errorf("invalid network name %q", name)
 		}
 	}
+	if err := validateReleaseConfigs(p.compose.Configs); err != nil {
+		return err
+	}
 	storageUsed := make(map[string]bool)
-	dependencies := make(map[string][]string, len(services))
+	dependencies := make(map[string]dependencyNode, len(services))
 	for name, service := range services {
-		if !idPattern.MatchString(name) {
+		if !ValidServiceName(name) {
 			return fmt.Errorf("invalid service name %q", name)
 		}
 		if err := p.validateService(service, storageUsed); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
-		dependencies[name] = service.DependsOn
+		dependencies[name] = dependencyNode{service.Init, service.Healthcheck, service.DependsOn}
 	}
 	if err := validateDependencies(dependencies); err != nil {
 		return err
@@ -94,8 +117,9 @@ func (p *Package) validateTemplate() error {
 		return err
 	}
 	if ingress := p.Manifest.Spec.Ingress; ingress != nil {
-		if _, exists := services[ingress.Service]; !exists {
-			return fmt.Errorf("ingress.service references an unknown service")
+		service, exists := services[ingress.Service]
+		if !exists || service.Init {
+			return fmt.Errorf("ingress.service must reference a long-running service")
 		}
 	}
 	if err := p.validatePortLayout(); err != nil {
@@ -119,6 +143,9 @@ func (p *Package) validateService(service serviceTemplate, storageUsed map[strin
 	if !validRestart(service.Restart) {
 		return fmt.Errorf("restart must be no or unless-stopped")
 	}
+	if err := validateInit(service.Init, service.Restart, len(service.Ports), service.Healthcheck); err != nil {
+		return err
+	}
 	if err := validateNetworks(service.Networks, p.compose.Networks); err != nil {
 		return err
 	}
@@ -130,13 +157,15 @@ func (p *Package) validateService(service serviceTemplate, storageUsed map[strin
 			return err
 		}
 	}
-	for _, arg := range service.Command {
-		field, err := p.checkReference(arg)
-		if err != nil {
-			return err
-		}
-		if field.Sensitive() {
-			return fmt.Errorf("command arguments cannot reference secrets")
+	for _, args := range [][]string{service.Command, service.Entrypoint} {
+		for _, arg := range args {
+			field, err := p.checkReference(arg)
+			if err != nil {
+				return err
+			}
+			if field.Sensitive() {
+				return fmt.Errorf("command and entrypoint arguments cannot reference secrets")
+			}
 		}
 	}
 	if err := validateHealthcheck(service.Healthcheck); err != nil {
@@ -153,7 +182,7 @@ func (p *Package) validateService(service serviceTemplate, storageUsed map[strin
 		}
 		mounted[mount.Target], storageUsed[mount.StorageID] = true, true
 	}
-	return nil
+	return validateConfigMounts(service.Configs, p.compose.Configs, mounted)
 }
 
 func validRestart(policy string) bool {
@@ -183,45 +212,14 @@ func checkStorageUsed(storages []Storage, used map[string]bool) error {
 	return nil
 }
 
-func validateDependencies(graph map[string][]string) error {
-	inPath := make(map[string]bool)
-	visited := make(map[string]bool)
-	var walk func(string) error
-	walk = func(name string) error {
-		if visited[name] {
-			return nil
-		}
-		if inPath[name] {
-			return fmt.Errorf("cyclic service dependency involving %s", name)
-		}
-		inPath[name] = true
-		seen := make(map[string]bool)
-		for _, dependency := range graph[name] {
-			if _, exists := graph[dependency]; !exists {
-				return fmt.Errorf("service %s depends on unknown service %s", name, dependency)
-			}
-			if seen[dependency] {
-				return fmt.Errorf("service %s has duplicate dependency %s", name, dependency)
-			}
-			seen[dependency] = true
-			if err := walk(dependency); err != nil {
-				return err
-			}
-		}
-		delete(inPath, name)
-		visited[name] = true
-		return nil
-	}
-	for name := range graph {
-		if err := walk(name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func validateHealthcheck(check *Healthcheck) error {
 	if check == nil {
+		return nil
+	}
+	if check.Disable {
+		if check.Test != nil || check.Interval != "" || check.Timeout != "" || check.StartPeriod != "" || check.Retries != 0 {
+			return fmt.Errorf("a disabled healthcheck cannot declare a test or timings")
+		}
 		return nil
 	}
 	if len(check.Test) < 2 || check.Test[0] != "CMD" || check.Test[1] == "" {
@@ -246,6 +244,49 @@ func validateHealthcheck(check *Healthcheck) error {
 	}
 	if check.Retries < 0 {
 		return fmt.Errorf("healthcheck retries must be positive")
+	}
+	return nil
+}
+
+func validateInit(init bool, restart string, ports int, health *Healthcheck) error {
+	if init && (restart == "unless-stopped" || ports != 0 || (health != nil && !health.Disable)) {
+		return fmt.Errorf("initialization tasks cannot restart automatically, publish ports, or run healthchecks")
+	}
+	return nil
+}
+
+func validateReleaseConfigs(configs map[string]ReleaseConfig) error {
+	for name, config := range configs {
+		if !idPattern.MatchString(name) || !validText(config.Content) {
+			return fmt.Errorf("release config requires a valid name and literal text")
+		}
+	}
+	return nil
+}
+
+func validateConfigMounts(configs []ConfigMount, declared map[string]ReleaseConfig, mounted map[string]bool) error {
+	if len(configs) == 0 {
+		return nil
+	}
+	for _, config := range configs {
+		if _, exists := declared[config.Source]; !exists {
+			return fmt.Errorf("unknown release config %q", config.Source)
+		}
+		if !validMountTarget(config.Target) {
+			return fmt.Errorf("release config %s requires an absolute container file target", config.Source)
+		}
+		if mounted[config.Target] {
+			return fmt.Errorf("duplicate mount target %s", config.Target)
+		}
+		mounted[config.Target] = true
+	}
+	targets := slices.Sorted(maps.Keys(mounted))
+	for _, config := range configs {
+		prefix := config.Target + "/"
+		next, _ := slices.BinarySearch(targets, prefix)
+		if next < len(targets) && strings.HasPrefix(targets[next], prefix) {
+			return fmt.Errorf("mount target %s is below release config file %s", targets[next], config.Target)
+		}
 	}
 	return nil
 }

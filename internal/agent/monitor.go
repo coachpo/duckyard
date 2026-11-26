@@ -48,7 +48,7 @@ func (a *agent) heartbeats(ctx context.Context, config Config) {
 	for ctx.Err() == nil {
 		heartbeat := model.Heartbeat{
 			RuntimeStatus: "not_ready", AgentVersion: version, Architecture: runtime.GOARCH, OS: runtime.GOOS,
-			Resources: monitor.resources(config.StateDir), TerminalSupported: true,
+			Resources: monitor.resources(config.StateDir), TerminalSupported: true, ManagedStartupSupported: true,
 		}
 		if ready, detail := a.ready(ctx); ready {
 			heartbeat.RuntimeStatus = "ready"
@@ -187,6 +187,7 @@ func (m *monitor) snapshot(ctx, probeContext context.Context, a *agent, record d
 		return nil
 	}
 	report.State, report.Health = containerState(definition.Plan, containers)
+	report.Services = serviceReports(definition.Plan, containers)
 	report.TerminalTargets = runningTerminalTargets(definition.Plan, containers)
 	if report.State == "running" && report.Health != "starting" && definition.Plan.Health != nil {
 		report.Health = m.probe(probeContext, record)
@@ -268,16 +269,8 @@ func (m *monitor) probe(ctx context.Context, record deploymentRecord) string {
 	return sample.status
 }
 
-func parseLogs(output []byte, containers []container, secrets []string) []model.LogLine {
-	serviceByName := make(map[string]string, len(containers))
-	for _, c := range containers {
-		serviceByName[c.Name] = c.Service
-		_, suffix, found := strings.Cut(c.Name, "-"+c.Service+"-")
-		if found {
-			serviceByName[c.Service+"-"+suffix] = c.Service
-		}
-	}
-	// Redact multiline secrets by component as the Docker logger prefixes every line.
+// Redact individual lines because Docker adds its own prefix to each log line.
+func secretRedactor(secrets []string) *strings.Replacer {
 	var fragments []string
 	for _, secret := range secrets {
 		for _, fragment := range strings.FieldsFunc(secret, func(char rune) bool { return char == '\n' || char == '\r' }) {
@@ -291,7 +284,19 @@ func parseLogs(output []byte, containers []container, secrets []string) []model.
 	for _, fragment := range fragments {
 		replacements = append(replacements, fragment, "[redacted]")
 	}
-	redact := strings.NewReplacer(replacements...)
+	return strings.NewReplacer(replacements...)
+}
+
+func parseLogs(output []byte, containers []container, secrets []string) []model.LogLine {
+	serviceByName := make(map[string]string, len(containers))
+	for _, c := range containers {
+		serviceByName[c.Name] = c.Service
+		_, suffix, found := strings.Cut(c.Name, "-"+c.Service+"-")
+		if found {
+			serviceByName[c.Service+"-"+suffix] = c.Service
+		}
+	}
+	redact := secretRedactor(secrets)
 	logs := make([]model.LogLine, 0, maxLogLines)
 	for _, line := range strings.Split(strings.ToValidUTF8(string(output), "�"), "\n") {
 		if line == "" {

@@ -46,6 +46,7 @@ type changeResult struct {
 	candidate *recipe
 	report    *model.InstanceReport
 	code      string
+	failure   *model.OperationFailure
 }
 
 func validTask(task model.Task, hostID string) bool {
@@ -127,6 +128,7 @@ func (a *agent) execute(ctx context.Context, task model.Task) (model.TaskResult,
 		}
 	} else {
 		result = failedResult(result, change.code)
+		result.Failure = change.failure
 	}
 	inspectRecipe := record.Runtime
 	if inspectRecipe == nil && change.code == "ROLLBACK_FAILED" {
@@ -202,11 +204,13 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		}
 	}
 	if phase == "rolling_back" {
+		change.failure = record.Operation.FailureDetail
 		change.report, change.code = a.rollback(ctx, *record, task, dir, candidate)
 		return change, nil
 	}
 
 	d := task.Deployment
+	managedStartup := candidate.Plan.HasStartupDependencies()
 	command := func(args ...string) error {
 		_, err := a.runtime.compose(work, dir, d.ComposeProject, candidate.Generation, args...)
 		return err
@@ -224,7 +228,15 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 			if err := a.savePhase(ctx, record, "pulling_images"); err != nil {
 				return change, err
 			}
-			if err := command("pull", "--policy", "missing"); err != nil {
+			if candidate.Plan.RequiresManagedStartup() {
+				for _, service := range candidate.Plan.ServiceNames() {
+					if err := command("pull", "--policy", "missing", service); err != nil {
+						failure := serviceCommandFailure(err, service, "pulling_images", "IMAGE_PULL_FAILED")
+						change.code, change.failure = failure.code, &failure.detail
+						return change, nil
+					}
+				}
+			} else if err := command("pull", "--policy", "missing"); err != nil {
 				change.code = classifyDockerError(err, "IMAGE_PULL_FAILED")
 				return change, nil
 			}
@@ -242,12 +254,22 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 			return change, err
 		}
 		var err error
+		var failure *startupFailure
 		switch task.Type {
 		case "install", "start", "apply_config":
 			if task.DesiredState == "stopped" {
 				err = command("stop")
 				if err == nil {
-					err = command("up", "--no-start", "--no-build", "--pull", "never")
+					args := []string{"up", "--no-start", "--no-build", "--pull", "never"}
+					if managedStartup {
+						args = append(append(args, "--no-deps"), residentServices(candidate.Plan)...)
+					}
+					err = command(args...)
+				}
+			} else if managedStartup {
+				failure, err = a.reconcileStartup(work, dir, record, candidate, startupReconcile)
+				if err != nil {
+					return change, err
 				}
 			} else {
 				// Compose reconciles the project against current container config hashes.
@@ -258,12 +280,24 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 				err = command("stop")
 			}
 		case "restart":
-			err = command("restart")
+			if managedStartup {
+				failure, err = a.reconcileStartup(work, dir, record, candidate, startupRestart)
+				if err != nil {
+					return change, err
+				}
+			} else {
+				err = command("restart")
+			}
 		case "uninstall":
 			err = command("down")
 		}
 		if err != nil {
 			change.code = classifyDockerError(err, "COMPOSE_FAILED")
+			return a.handleChangeFailure(ctx, task, record, dir, change)
+		}
+		if failure != nil {
+			change.code, change.failure = failure.code, &failure.detail
+			a.captureFailureDiagnostic(ctx, dir, *record, candidate, change.failure)
 			return a.handleChangeFailure(ctx, task, record, dir, change)
 		}
 		if err := a.savePhase(ctx, record, "checking_health"); err != nil {
@@ -276,6 +310,12 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		return change, nil
 	}
 	change.code = "HEALTH_CHECK_FAILED"
+	if managedStartup && task.DesiredState == "running" {
+		if failure := failedService(change.report, candidate); failure != nil {
+			change.failure = &failure.detail
+			a.captureFailureDiagnostic(ctx, dir, *record, candidate, change.failure)
+		}
+	}
 	return a.handleChangeFailure(ctx, task, record, dir, change)
 }
 
@@ -295,7 +335,13 @@ func (a *agent) handleChangeFailure(ctx context.Context, task model.Task, record
 	if task.Type != "install" && task.Type != "apply_config" {
 		return change, nil
 	}
+	if task.Type == "install" && change.candidate.Plan.HasStartupDependencies() {
+		// The installed project's containers retain job outcomes across explicit
+		// retries. All dependents of failed or incomplete jobs stay gated.
+		return change, nil
+	}
 	record.Operation.Failure = change.code
+	record.Operation.FailureDetail = change.failure
 	if err := a.savePhase(ctx, record, "rolling_back"); err != nil {
 		return change, err
 	}
@@ -331,10 +377,21 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	case "stopped":
 		err = command("stop")
 		if err == nil {
-			err = command("up", "--no-start", "--no-build", "--pull", "missing")
+			args := []string{"up", "--no-start", "--no-build", "--pull", "missing"}
+			if restore.Plan.HasStartupDependencies() {
+				args = append(append(args, "--no-deps"), residentServices(restore.Plan)...)
+			}
+			err = command(args...)
 		}
 	default:
-		err = command("up", "--detach", "--no-build", "--pull", "missing")
+		if restore.Plan.HasStartupDependencies() {
+			failure, err := a.reconcileStartup(rollback, dir, &record, restore, startupRestore)
+			if failure != nil || err != nil {
+				return nil, "ROLLBACK_FAILED"
+			}
+		} else {
+			err = command("up", "--detach", "--no-build", "--pull", "missing")
+		}
 	}
 	if err != nil {
 		return nil, "ROLLBACK_FAILED"
@@ -397,6 +454,7 @@ func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord
 	}
 	return &model.InstanceReport{
 		DeploymentID: record.Deployment.ID, Generation: record.Deployment.Generation, State: state, Health: health,
+		Services:        serviceReports(candidate.Plan, containers),
 		TerminalTargets: runningTerminalTargets(candidate.Plan, containers),
 	}, len(containers) != 0
 }

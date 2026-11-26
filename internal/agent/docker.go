@@ -201,18 +201,20 @@ func (d docker) compose(ctx context.Context, dir, project string, generation int
 }
 
 type container struct {
-	ID      string `json:"ID"`
-	Name    string `json:"Name"`
-	Service string `json:"Service"`
-	State   string `json:"State"`
-	Health  string `json:"Health"`
-	Labels  string `json:"Labels"`
+	ID       string `json:"ID"`
+	Name     string `json:"Name"`
+	Service  string `json:"Service"`
+	State    string `json:"State"`
+	Health   string `json:"Health"`
+	Labels   string `json:"Labels"`
+	ExitCode int    `json:"ExitCode"`
 }
 
 type composeRuntime interface {
 	ready(ctx context.Context) (bool, string)
 	compose(ctx context.Context, dir, project string, generation int64, args ...string) ([]byte, error)
 	containers(ctx context.Context, dir, project string, generation int64) ([]container, error)
+	containerError(ctx context.Context, dir, id string) string
 	stats(ctx context.Context, containers []container) model.Resources
 }
 
@@ -221,7 +223,38 @@ func (d docker) containers(ctx context.Context, dir, project string, generation 
 	if err != nil {
 		return nil, err
 	}
-	return decodeDockerList[container](output)
+	containers, err := decodeDockerList[container](output)
+	if err != nil {
+		return nil, err
+	}
+	for i := range containers {
+		c := &containers[i]
+		if c.ExitCode != 0 || (c.State != "restarting" && c.State != "dead") || !model.ValidTerminalContainer(c.ID) {
+			continue
+		}
+		// Compose can omit the previous exit code while the Engine is
+		// restarting a container. Inspect only the specific state field.
+		output, err := d.output(ctx, dir, "container", "inspect", "--format", "{{json .State.ExitCode}}", c.ID)
+		if err == nil {
+			var exitCode int
+			if json.Unmarshal(output, &exitCode) == nil {
+				c.ExitCode = exitCode
+			}
+		}
+	}
+	return containers, nil
+}
+
+func (d docker) containerError(ctx context.Context, dir, id string) string {
+	output, err := d.output(ctx, dir, "container", "inspect", "--format", "{{json .State.Error}}", id)
+	if err != nil {
+		return ""
+	}
+	var detail string
+	if json.Unmarshal(output, &detail) != nil {
+		return ""
+	}
+	return detail
 }
 
 // Compose v2 releases have emitted both JSON arrays and newline-delimited objects.
@@ -366,6 +399,9 @@ func probeHealth(ctx context.Context, probe *apppackage.Probe) bool {
 }
 
 func containerState(plan apppackage.Plan, containers []container) (state, health string) {
+	if plan.HasStartupDependencies() {
+		return managedContainerState(plan, containers)
+	}
 	if len(containers) == 0 {
 		return "stopped", "unknown"
 	}

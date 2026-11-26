@@ -141,7 +141,8 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。缩小包或可修改的配置后重试。旧实例也可卸载，再用新 ID 安装修正后的包。保留的数据仍在旧部署目录。 |
 
-- **安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
+- **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
+- **托管启动失败。** 查看实例的 `services` 和操作的 `failure`，核对服务、阶段、原因、退出码或诊断。Agent 保留初始化状态和容器诊断。排除原因后在原实例执行 Start，继续未完成的任务。对照[依赖与初始化](app-package.md#依赖与初始化)区分 Start、Restart 和中断恢复。
 - **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，按当前修订号重提配置。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
 - **卸载失败。** 可再次向原实例发送 DELETE。成功后可按原 ID 查详情和历史。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
 

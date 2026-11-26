@@ -21,6 +21,17 @@
         "additionalProperties": false,
         "properties": { "internal": { "type": "boolean" } }
       }
+    },
+    "configs": {
+      "description": "Literal release configuration files. Services must explicitly mount each file.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["content"],
+        "additionalProperties": false,
+        "properties": { "content": { "type": "string" } }
+      }
     }
   },
   "$defs": {
@@ -43,6 +54,10 @@
           ]
         },
         "restart": { "enum": ["no", "unless-stopped"] },
+        "x-duckyard-init": {
+          "description": "Run to successful completion once for the deployment.",
+          "type": "boolean"
+        },
         "environment": {
           "type": "object",
           "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
@@ -50,6 +65,11 @@
         },
         "command": {
           "description": "Container command arguments in exec form.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "entrypoint": {
+          "description": "Container entrypoint arguments in exec form.",
           "type": "array",
           "items": { "type": "string" }
         },
@@ -64,23 +84,62 @@
           "items": { "type": "string" }
         },
         "networks": { "$ref": "#/$defs/names" },
-        "depends_on": { "$ref": "#/$defs/names" },
-        "healthcheck": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["test"],
-          "properties": {
-            "test": {
-              "type": "array",
-              "minItems": 2,
-              "prefixItems": [{ "const": "CMD" }],
-              "items": { "type": "string" }
-            },
-            "interval": { "$ref": "#/$defs/duration" },
-            "timeout": { "$ref": "#/$defs/duration" },
-            "start_period": { "$ref": "#/$defs/duration" },
-            "retries": { "type": "integer", "minimum": 1 }
+        "configs": {
+          "description": "Grant this service read-only access to selected release configuration files.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "target"],
+            "additionalProperties": false,
+            "properties": {
+              "source": { "$ref": "#/$defs/name" },
+              "target": { "type": "string", "pattern": "^/[^/]" }
+            }
           }
+        },
+        "depends_on": {
+          "oneOf": [
+            { "$ref": "#/$defs/names" },
+            {
+              "type": "object",
+              "propertyNames": { "$ref": "#/$defs/name" },
+              "additionalProperties": {
+                "type": "object",
+                "required": ["condition"],
+                "additionalProperties": false,
+                "properties": {
+                  "condition": { "enum": ["service_started", "service_healthy", "service_completed_successfully"] }
+                }
+              }
+            }
+          ]
+        },
+        "healthcheck": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["test"],
+              "properties": {
+                "test": {
+                  "type": "array",
+                  "minItems": 2,
+                  "prefixItems": [{ "const": "CMD" }],
+                  "items": { "type": "string" }
+                },
+                "interval": { "$ref": "#/$defs/duration" },
+                "timeout": { "$ref": "#/$defs/duration" },
+                "start_period": { "$ref": "#/$defs/duration" },
+                "retries": { "type": "integer", "minimum": 1 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["disable"],
+              "properties": { "disable": { "const": true } }
+            }
+          ]
         }
       }
     }

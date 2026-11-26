@@ -21,11 +21,13 @@ type recipe struct {
 }
 
 type receipt struct {
-	ID       string            `json:"operationId"`
-	Phase    string            `json:"phase"`
-	Failure  string            `json:"failure,omitempty"`
-	Result   *model.TaskResult `json:"result,omitempty"`
-	Reported bool              `json:"reported,omitempty"`
+	ID            string                  `json:"operationId"`
+	Phase         string                  `json:"phase"`
+	Failure       string                  `json:"failure,omitempty"`
+	FailureDetail *model.OperationFailure `json:"failureDetail,omitempty"`
+	InitAttempts  map[string]string       `json:"initAttempts,omitempty"`
+	Result        *model.TaskResult       `json:"result,omitempty"`
+	Reported      bool                    `json:"reported,omitempty"`
 }
 
 type deploymentRecord struct {

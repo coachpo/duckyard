@@ -31,6 +31,8 @@ Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Gi
 
 Server 持久记录安装任务后返回 Operation ID。目标 Agent 主动领取任务，检查部署材料并在本机执行，随后向 Server 提交执行结果和实例观测。管理员可以分别查看任务进度和应用健康。
 
+多容器包定义服务就绪条件和初始化任务，应用负责初始化逻辑及其结果。Agent 根据依赖条件安排启动，保留初始化结果，并在失败时报告服务和原因。随 Release 固定的配置文件按服务只读交付，应用生成的配置留在实例自己的持久目录中。[依赖与初始化](docs/app-package.md#依赖与初始化)
+
 Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有结果。控制端断连期间，Docker 继续管理已部署的容器，Server 上的观测可能过时。Docker 不可用时，连接正常的 Agent 仍能报告故障。
 
 实例终端使用短时长轮询派发，再由同源 Web 和目标 Agent 分别连到 Server。Server 中继终端字节，会话绑定到当前管理员登录、Host 和部署代次。Agent 在启动 shell 前复核容器，部署操作先结束该部署的旧终端。[终端接口](docs/api.md#实例终端)

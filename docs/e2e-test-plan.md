@@ -26,6 +26,7 @@
 | 内置包、搜索与来源/版本、包校验 | Go 包测试校验 schema、Compose、配置和渲染；浏览器规格模拟 Catalog 与来源安装选择 | M01、M02、A01、A04 |
 | Git 添加、ref、同步竞争、认证、快照保留、移除 | Server 测试使用临时 file Git、真实 smart HTTPS 与测试 helper；SSH 有配置隔离测试，使用替身；浏览器规格模拟 Marketplace 写入与失败 | M02–M06、A04、F02 |
 | 安装、幂等、配置与 Secret、停止、启动、重启、卸载、数据保留 | Server 测试覆盖任务/修订/幂等；Agent 测试的 Compose 运行时为替身，覆盖回执、重放、回滚与数据路径；浏览器规格覆盖配置编辑及生命周期交互 | A01–A06、F01–F07 |
+| 托管多容器启动、初始化失败重试和中断恢复 | Agent 运行时替身覆盖依赖等待、失败诊断、重试与接续。Server 测试覆盖按 Agent 能力受理和派发。[Agent 启动测试](../internal/agent/startup_test.go) · [Server 任务测试](../internal/server/server_test.go) | A07、F08 |
 | 状态筛选、Operation 历史和事件、健康、日志、资源 | Server 测试覆盖同代次报告、遥测保留和脱敏；Agent 测试使用探测 HTTP 服务和 Docker 替身；Web 使用 JSON 轮询 | E05、A01、A02、A05、A06、F01、F03、F05 |
 | 实例终端、安全边界、重连与回收 | Server 测试覆盖 HTTPS/WSS 与 Host/会话绑定；Agent 用 Unix socket 上的 Docker 替身；浏览器规格模拟 WS 帧 | T01–T03、H01 |
 | 前台部署、容器真实运行、组件及 Engine 重启、Linux 服务安装 | 前台与 systemd 两种入口；故障恢复现有 Go 测试以本地替身为主 | E01–E04、F01–F07、D01 |
@@ -420,6 +421,82 @@ publish_fixture() {
 
 M05 构造 B 时，将 `probe/app.yaml` 的版本改为 `1.1.0`，将 `MESSAGE` 的默认改为 `probe-b`。也可并列增加 Whoami `1.0.1`，保留 `1.0.0`，并把目录加入 `marketplace.yaml`。调用 `publish_fixture 'fixture B'`。构造坏快照时，在 `probe/compose.yaml` 末尾追加顶层 `privileged: true`，调用 `publish_fixture 'invalid fixture'`。修复时移除这一行后提交 C。每次保存 `git rev-parse HEAD` 和触发前后的 API 结果。M02 的固定 tag/commit 仍指向 A。
 
+### 托管启动测试包
+
+A07、F08 使用独立的 file Marketplace。复用 Probe 镜像、HTTP 响应和声明式数据，在同一实例目录中放置控制文件。`db` 用 Docker 健康检查模拟数据库就绪，`setup` 和 `migrate` 是两项一次性任务。执行到用例指定的门槛后，再从 VM 创建对应控制文件。[依赖和初始化契约](app-package.md#依赖与初始化)
+
+```bash
+managed_repo="$fixture/managed-market"
+mkdir -p "$managed_repo/packages/managed"
+sed 's/id: e2e-probe$/id: e2e-managed-startup/; s/name: E2E Probe$/name: E2E Managed Startup/' \
+  "$repo/packages/probe/app.yaml" >"$managed_repo/packages/managed/app.yaml"
+```
+
+在同一包目录保存 `compose.yaml`。
+
+```yaml
+services:
+  db:
+    image: duckyard-e2e/probe:1.0.0
+    command: ['python3', '-c', 'import time; time.sleep(86400)']
+    volumes: ['${HOMELAB_STORAGE_DATA}:/e2e-data:ro']
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/e2e-data/db-ready']
+      interval: 1s
+      timeout: 1s
+      retries: 60
+  setup:
+    image: duckyard-e2e/probe:1.0.0
+    x-duckyard-init: true
+    depends_on:
+      db: {condition: service_healthy}
+    command: ['sh', '-c', 'echo setup >> /e2e-data/setup.log']
+    volumes: ['${HOMELAB_STORAGE_DATA}:/e2e-data']
+  migrate:
+    image: duckyard-e2e/probe:1.0.0
+    x-duckyard-init: true
+    depends_on:
+      db: {condition: service_healthy}
+      setup: {condition: service_completed_successfully}
+    command:
+      - sh
+      - -c
+      - |
+        echo migrate >> /e2e-data/migrate.log
+        if [ ! -f /e2e-data/allow-migration ]; then
+          echo 'fixture migration denied' >&2
+          exit 17
+        fi
+        while [ ! -f /e2e-data/finish-migration ]; do sleep 1; done
+    volumes: ['${HOMELAB_STORAGE_DATA}:/e2e-data']
+  web:
+    image: duckyard-e2e/probe:1.0.0
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+    ports: ['127.0.0.1:${HOST_PORT}:8080']
+    volumes: ['${HOMELAB_STORAGE_DATA}:/e2e-data']
+    environment:
+      MESSAGE: '${MESSAGE}'
+      RUN_MARKER: '${RUN_MARKER}'
+      HEALTH_MODE: '${HEALTH_MODE}'
+      API_SECRET: '${API_SECRET}'
+```
+
+```bash
+cat >"$managed_repo/marketplace.yaml" <<'YAML'
+name: E2E Managed Startup
+packages: [packages/managed]
+YAML
+g init -b main "$managed_repo"
+g -C "$managed_repo" add marketplace.yaml packages
+g -C "$managed_repo" commit -m 'managed startup fixture'
+managed_url=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$managed_repo")
+```
+
+开始运行 A07 或 F08 时，在 **Catalog → Marketplaces** 添加 `$managed_url`，记录返回的来源 ID 和 commit。两项用例各选独立实例 ID 和 VM 空闲端口，安装 `e2e-managed-startup` `1.0.0`，传入本轮 `RUN_MARKER` 和测试 `API_SECRET`。从实例详情 API 取得 `deploymentId`，控制文件路径为 `$agent_state/deployments/<deploymentId>/data/data/`。通过 VM 内的 `touch` 创建文件，按 Compose Project 和服务标签定位指定实例的容器。用 `docker inspect` 记录指定容器的状态、退出码和启动时间。[Engine 验收方法](#engine-验收方法)
+
 ### HTTPS 认证 fixture
 
 在 `$fixture` 下保存 `git-https.py`。它在 Mac 回环提供真实 `git http-backend`，仅开放 upload-pack。挂起标记使同步并发测试可重复。密码及 TLS 私钥留在本轮目录。
@@ -585,7 +662,8 @@ ssh_url="ssh://$ssh_user@127.0.0.1:$ssh_port$vm_root/ssh-market.git"
 1. 记录环境预检，跑 E01–E05 与 M01–M04。
 2. 用 Whoami 跑 A01–A03。用 HTTPS 来源的 A 快照安装 A04 的 Probe，保存来源、版本、初始 Release 和数据。
 3. 跑 M05、M06，完成 A04 中既有 Release 和 Secret 的断言。保留固定在 A 的 file 来源到故障用例结束。
-4. 跑 A05 和 T01–T03，再跑 F01–F07。复核应用稳定后跑 A06。H01、D01 可单独起状态运行。
+4. 跑 A05 和 T01–T03，再跑 F01–F07。复核应用稳定后跑 A06。
+5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。H01、D01 可单独起状态运行。
 
 用 `var/e2e/<run>/evidence/<case>/` 保存各表列出的证据。每条用例记录命令或 UI 动作、UTC 时间、退出码/HTTP 状态、目标 profile/Host、结论 `PASS`、`FAIL` 或 `BLOCKED`。写操作保存请求中的非敏感字段、响应 `operationId`、`Location` 与最终响应。只保留 Agent、Server、Docker 日志的相关片段。令牌、口令、会话 Cookie、环境明文、Agent journal、数据库与 TLS/SSH 私钥留在私有运行目录。屏幕截图避开输入或显示凭据的页面。
 
@@ -708,6 +786,7 @@ M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 
 | A04 Git Release、Secret 和存储 | M03 的 A。UI 从 HTTPS 来源安装 Probe `1.0.0`，传 `RUN_MARKER=$run`、唯一端口和仅用于测试的 `API_SECRET`。在 M05/M06 后再改 `MESSAGE` 和重启；可另走 API 更新一份由 LF/CRLF 两行组成的测试 Secret | 安装 `succeeded`，`/` 返回初始 message 和 sentinel，两个服务运行。同步和移除以后，旧实例仍可改 `MESSAGE`，新响应包含新值及原 sentinel。实例 GET 仅列 `configuredSecrets` 的键，响应、API/ UI 日志与 Operation 证据不含测试 Secret，输出启动行含 `[redacted]`。多行变体各非空片段均被遮蔽 | `A04/` 保存安装时 sourceId/commit（Catalog API）、Instance 版本、Release 和 revision、前后 HTTP 与安全日志。Probe 留给终端、故障与卸载 |
 | A05 日志、资源与事件流 | A04 运行。UI Logs 用 50/100/200、Refresh 与 Auto-refresh，Overview 刷新 Resources 和查看任务。API 同时读 `logs?tail=1`、`tail=0`、`stats`、`/operations?instanceId=…`，以及 `logs?follow=true` 和 Operation SSE。VM 请求 Probe `/emit` 生成日志 | UI/JSON/SSE 看到 `web` 的标记，`tail=0` 返回 `400 INVALID_LOG_TAIL`。日志 SSE 在新标记出现后收到 `event: log`；操作 SSE `event: operation` 的终态后关闭。以浏览器 Cookie 开的日志流在退出后关闭，独立 Basic 流可继续直到主动取消。资源数值或缺项符合采样语义，健康和任务独立呈现 | `A05/` 保存裁剪 SSE、API 与 UI、VM `/emit`。结束测试流并重新登录 |
 | A06 卸载与保留 | Whoami、Probe 和故障实例已完成其他用例。UI **Uninstall app** 后先 Cancel，复核无任务，再确认；API 对另一实例 DELETE。另试 `?purge=true`、已卸载实例 Start 与复用原实例 ID | `purge` `422 INVALID_ACTION`。正常卸载 `202→succeeded`，全局和 Host 列表移除，按 ID 查询 `uninstalled` 且历史保留。无项目容器与网络，端口连接失败，Probe 原 sentinel 在原目录。已卸载实例 Start `409 INSTANCE_UNINSTALLED`，新安装复用 ID `409 INSTANCE_EXISTS` | `A06/` 保存卸载回执/历史、列表差异、容器/网络空结果、连接退出码和保留数据。全轮验收后清理专用 VM |
+| A07 托管启动与普通重启 | 目标 Host 宣告 `managedStartupSupported`。从 Catalog 安装[托管启动测试包](#托管启动测试包)。确认 `db` 的健康检查为 `starting` 且下游尚未启动。先创建 `allow-migration` 和 `finish-migration`，再创建 `db-ready`。安装成功后在原实例执行 Restart | `db` 就绪后初始化才开始，`setup` 和 `migrate` 均以 0 退出并显示 `completed`。VM 请求 `/` 返回 200 及预期 message 和本轮 sentinel。Restart 后常驻服务重新启动，两个初始化容器的 ID、启动时间及各自的一条记录保持一致，HTTP 恢复 | `A07/` 保存来源 commit、安装和重启 Operation、门槛前后的 Engine 与服务状态、初始化日志行数及 HTTP。按正常入口卸载 |
 
 对正在执行的 Probe，可使用 `curl --no-buffer --max-time 60` 读取 `logs?follow=true&tail=5` 并另发 `/emit`，测试结束主动关闭。对 Operation 用 `-H 'Accept: text/event-stream'`。JSON 及 SSE 的事件字段和排序见 API；UI 的 **Logs** 和任务页实际轮询 JSON。[日志和任务 API](api.md#实例和生命周期) · [服务端遥测](../internal/server/telemetry.go) · [Web 实例页](../duckyard-web/src/instances.tsx)
 
@@ -760,8 +839,9 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
 | F05 HTTP 健康失败与配置回滚 | 固定 A 来源。在新端口以 `HEALTH_MODE=bad` 安装 Probe，验证 503。另在已运行 Probe PATCH `HEALTH_MODE=bad`，并观察回滚。最后给健康实例设置数据目录内 `fail-health` 标志，收到 503 后移除 | 初装 `failed/HEALTH_CHECK_FAILED`，Compose 清理后无容器、端口不通，保留声明数据。运行态 PATCH 失败后旧 revision/Release、实例响应和 `healthy` 恢复。运行期标志导致 `observedState=running,health=unhealthy`，旧 Operation 仍 `succeeded`；清标志后健康恢复，无新 Operation | `F05/` 保存 503、终态、当前修订、容器/网络、回滚后 200 和 sentinel。清标志、卸载初装失败实例，保留主 Probe |
 | F06 Compose 失败、卸载重试 | 安装现成的 `e2e-fail-exec` 包，使用预置镜像和独立端口。另给一个可清理的已成功实例，暂将 journal `runtime.generation` 对应的 Compose 文件原子移动到同目录测试名，提交正常 DELETE。失败后还原文件，再发 DELETE | 缺少容器可执行文件触发 `failed/COMPOSE_FAILED`，清理项目容器与网络。故障卸载 `failed/COMPOSE_FAILED`，实例与历史仍可查，且原应用仍响应。还原后第二次使用新 Operation，`succeeded`，端口关闭、项目清理、历史保留 | `F06/` 保存诊断、两个卸载 ID 和前后 Engine/HTTP 状态。以退出 trap 还原准确的 recipe 路径，保存证据时略过配置文件内容。卸载失败安装实例 |
 | F07 已领取操作中断 | 主 Probe 的数据目录放 `slow-stop`，先清除旧 `stopping`。提交 Restart，在 VM 观察同一 `operationId` 的持久 `applying` 与新 `stopping` 标志，立即停本轮 Agent，再用原状态重启。另可在 `checking_health` 门槛做一次中断，用健康文件有界释放 | 命中 `applying` 时终态 `failed/RESTART_UNCERTAIN`，恢复不重新发 Compose restart；保留 Engine 的实际状态，检查后显式恢复。命中 `checking_health` 时重启 Agent 后接续验证，释放门槛后同一操作能成功，无重复 restart。未观察到指定阶段的运行缺少此场景的证据 | `F07/` 保存 journal 精简字段、同一 Operation ID、Engine 事件与 HTTP。删 `slow-stop`/`stopping`/`fail-health`，必要时按实际状态执行明确的新 Start/Restart，验证 200 |
+| F08 托管初始化失败与中断恢复 | 在新实例安装[托管启动测试包](#托管启动测试包)。`db` 运行后只创建 `db-ready`，等失败进入终态。在原实例创建 `allow-migration`，提交 Start，按下述门槛中断 Agent 后接续 | 安装 `failed`，`failure` 标明 `migrate`、`applying`、`exit_nonzero`、退出码 17，诊断包含 `fixture migration denied`。`setup` 为 `completed`，`migrate` 为 `failed`，`web` 未启动。恢复后同一 Start Operation 成功，`setup.log` 仍一行，`migrate.log` 共两行。成功的重试容器未因 Agent 中断重新启动，真实 HTTP 返回预期内容 | `F08/` 保存两条 Operation、失败诊断、门槛前后 Agent 和 Engine 状态、初始化计数及 HTTP。恢复测试 Agent 后按正常入口卸载，并在两项用例均完成后移除独立来源 |
 
-F02、F07 可通过以下模板只读取指定部署的回执字段。journal 的 `runtime.generation` 同样可留作 F06 选择文件的依据。
+F02、F07、F08 可通过以下模板只读取指定部署的回执字段。journal 的 `runtime.generation` 同样可留作 F06 选择文件的依据。
 
 ```bash
 journal_status() {
@@ -780,6 +860,7 @@ print(json.dumps({
 - **F02 回执门槛**。停止 Probe，创建 `data/data/fail-health`，提交 Start。等 Engine 容器启动、HTTP 503 且指定 Operation 进入 `checking_health`，立即停止本轮 Server 并确认进程退出。移除标志以便在 50 秒验证窗口内得到 200。等 `completed`、`hasResult=true` 且 `reported=false`，记录容器 ID/StartedAt，再停 Agent。依次启动原 Server 和原 Agent，验证补报前后 StartedAt 一致。断连阶段停止/启动操作要明确使用本轮 PID 和单元。
 - **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<VM 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
 - **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
+- **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL "$agent_unit"` 中断本轮 Agent。确认原进程退出、迁移容器仍在运行，再用 `start_agent` 和原状态目录启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
 
 故障恢复需要保留状态。安装失败后重发同一个幂等键只取得原 Operation；修复后对原实例 Start。配置失败后读取实际 revision，确认旧容器和端口后再重提。卸载失败后以原 ID 重提 DELETE。Docker 停机后的已领取任务依据实际注入点检查结果，只有稳定 NotReady 时的新任务确定等待领取。[状态与排障](operations.md#监控和排障) · [Agent 恢复与回滚](../internal/agent/operations.go) · [Agent 领取与补报](../internal/agent/agent.go)
 
@@ -818,6 +899,6 @@ D01 复用运维的安装文件与命令。VM 内的 Agent 指向该 VM 的回�
 
 后续从最近一次有效基线到候选提交运行 `git diff <baseline> <candidate>`。逐项记录变更、直接和间接受影响的用户流程、选择的用例 ID 及理由。接口、共享模型、包渲染、Agent 队列、部署和运行环境的变化要沿调用链检查其下游；同时纳入能复现本轮修复的用例。范围无法可靠界定时，扩大到所有相关组合或完整验收。
 
-例如，修改 Marketplace 拉取与同步时，按矩阵选取 M02–M06，并执行 A04 验证既有 Release。修改 Agent 的 Compose 或恢复逻辑时，把生命周期、遥测、终端和故障用例纳入影响分析。Colima、Engine 或 Compose 版本改变时，重新核对环境及运行时证据；这类变化同时影响多个流程时，重跑完整验收。
+例如，修改 Marketplace 拉取与同步时，按矩阵选取 M02–M06，并执行 A04 验证既有 Release。变更影响托管启动、依赖判定或初始化恢复时，选取 A07、F08，并检查普通安装和 Agent 领取契约是否受影响。修改 Agent 的 Compose 或恢复逻辑时，把生命周期、遥测、终端和故障用例纳入影响分析。Colima、Engine 或 Compose 版本改变时，重新核对环境及运行时证据；这类变化同时影响多个流程时，重跑完整验收。
 
 沿用未受影响用例的结论时，记录原通过证据，并检查相关代码、依赖、夹具、环境和断言仍适用。候选通过所选用例且其余必跑项仍有适用证据时，才推进基线，保留本轮选择理由、实跑结果与沿用的证据。必跑失败、阻塞或证据不再适用时，上一有效基线继续有效；首轮则暂不登记。

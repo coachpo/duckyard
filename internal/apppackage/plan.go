@@ -18,20 +18,24 @@ type Plan struct {
 }
 
 type Composition struct {
-	Services map[string]Service `json:"services"`
-	Networks map[string]Network `json:"networks,omitempty"`
+	Services map[string]Service       `json:"services"`
+	Networks map[string]Network       `json:"networks,omitempty"`
+	Configs  map[string]ReleaseConfig `json:"configs,omitempty"`
 }
 
 type Service struct {
 	Image       string              `json:"image"`
 	Restart     string              `json:"restart"`
+	Init        bool                `json:"init,omitempty"`
 	Environment map[string]EnvValue `json:"environment,omitempty"`
 	Command     []string            `json:"command,omitzero"`
+	Entrypoint  []string            `json:"entrypoint,omitzero"`
 	Ports       []Port              `json:"ports,omitempty"`
 	Mounts      []Mount             `json:"mounts,omitempty"`
 	Networks    []string            `json:"networks,omitempty"`
-	DependsOn   []string            `json:"dependsOn,omitempty"`
+	DependsOn   Dependencies        `json:"dependsOn,omitempty"`
 	Healthcheck *Healthcheck        `json:"healthcheck,omitempty"`
+	Configs     []ConfigMount       `json:"configs,omitempty"`
 	MemoryBytes int64               `json:"memoryBytes,omitempty"`
 	CPULimit    float64             `json:"cpuLimit,omitempty"`
 }
@@ -67,6 +71,29 @@ func (p Plan) ServiceNames() []string {
 	return serviceNames(p.Compose.Services)
 }
 
+// HasStartupDependencies reports whether execution must manage job completion or readiness.
+func (p Plan) HasStartupDependencies() bool {
+	for _, service := range p.Compose.Services {
+		if service.Init || service.DependsOn.hasReadinessCondition() {
+			return true
+		}
+	}
+	return false
+}
+
+// RequiresManagedStartup reports whether an Agent needs the extended package contract.
+func (p Plan) RequiresManagedStartup() bool {
+	if len(p.Compose.Configs) != 0 || p.HasStartupDependencies() {
+		return true
+	}
+	for _, service := range p.Compose.Services {
+		if service.Entrypoint != nil || (service.Healthcheck != nil && service.Healthcheck.Disable) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Package) Prepare(input map[string]any) (Plan, error) {
 	config, err := p.Normalize(input)
 	if err != nil {
@@ -77,6 +104,7 @@ func (p *Package) Prepare(input map[string]any) (Plan, error) {
 		Compose: Composition{
 			Services: make(map[string]Service, len(p.compose.Services)),
 			Networks: p.compose.Networks,
+			Configs:  p.compose.Configs,
 		},
 		Storage:    p.Manifest.Spec.Storage,
 		SecretRefs: make(map[string]string),
@@ -113,13 +141,21 @@ func (p *Package) renderService(source serviceTemplate, config map[string]any, s
 	service := Service{
 		Image:       source.Image,
 		Restart:     source.Restart,
+		Init:        source.Init,
 		Networks:    source.Networks,
 		DependsOn:   source.DependsOn,
 		Healthcheck: source.Healthcheck,
+		Configs:     source.Configs,
 		Environment: make(map[string]EnvValue, len(source.Environment)),
 	}
 	if service.Restart == "" {
 		service.Restart = "unless-stopped"
+		if service.Init {
+			service.Restart = "no"
+		}
+	}
+	if service.Init && service.Healthcheck == nil {
+		service.Healthcheck = &Healthcheck{Disable: true}
 	}
 	if limits := p.Manifest.Spec.Resources; limits != nil {
 		service.MemoryBytes, _ = parseMemory(limits.MemoryLimit)
@@ -134,12 +170,8 @@ func (p *Package) renderService(source serviceTemplate, config map[string]any, s
 		literal := expand(value, config)
 		service.Environment[key] = EnvValue{Literal: &literal}
 	}
-	if source.Command != nil {
-		service.Command = make([]string, len(source.Command))
-		for i, arg := range source.Command {
-			service.Command[i] = expand(arg, config)
-		}
-	}
+	service.Command = mapArgs(source.Command, func(arg string) string { return expand(arg, config) })
+	service.Entrypoint = mapArgs(source.Entrypoint, func(arg string) string { return expand(arg, config) })
 	for _, port := range source.Ports {
 		binding, err := p.parsePort(port)
 		if err != nil {
@@ -163,6 +195,17 @@ func (p *Package) renderService(source serviceTemplate, config map[string]any, s
 		service.Mounts = append(service.Mounts, mount)
 	}
 	return service, nil
+}
+
+func mapArgs(args []string, transform func(string) string) []string {
+	if args == nil {
+		return nil
+	}
+	mapped := make([]string, len(args))
+	for i, arg := range args {
+		mapped[i] = transform(arg)
+	}
+	return mapped
 }
 
 func (p *Package) renderProbe(compose Composition) (*Probe, error) {
@@ -214,17 +257,20 @@ func (p Plan) validate() error {
 			return fmt.Errorf("deployment has an invalid network name")
 		}
 	}
+	if err := validateReleaseConfigs(p.Compose.Configs); err != nil {
+		return err
+	}
 	published := make(map[string]bool)
 	storageUsed := make(map[string]bool)
-	dependencies := make(map[string][]string, len(p.Compose.Services))
+	dependencies := make(map[string]dependencyNode, len(p.Compose.Services))
 	for name, service := range p.Compose.Services {
-		if !idPattern.MatchString(name) {
+		if !ValidServiceName(name) {
 			return fmt.Errorf("deployment has an invalid service name")
 		}
 		if err := p.validateService(service, storage, storageUsed, published); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
-		dependencies[name] = service.DependsOn
+		dependencies[name] = dependencyNode{service.Init, service.Healthcheck, service.DependsOn}
 	}
 	if err := validateDependencies(dependencies); err != nil {
 		return err
@@ -241,6 +287,9 @@ func (p Plan) validate() error {
 func (p Plan) validateService(service Service, storage map[string]string, storageUsed, published map[string]bool) error {
 	if !validImage(service.Image) || service.Restart == "" || !validRestart(service.Restart) {
 		return fmt.Errorf("deployment has an invalid image or restart policy")
+	}
+	if err := validateInit(service.Init, service.Restart, len(service.Ports), service.Healthcheck); err != nil {
+		return err
 	}
 	if !validMemoryLimit(service.MemoryBytes) || !validCPULimit(service.CPULimit) {
 		return fmt.Errorf("deployment has invalid resource limits")
@@ -262,9 +311,11 @@ func (p Plan) validateService(service Service, storage map[string]string, storag
 			return fmt.Errorf("deployment has an invalid environment value")
 		}
 	}
-	for _, arg := range service.Command {
-		if !validText(arg) {
-			return fmt.Errorf("deployment has an invalid command argument")
+	for _, args := range [][]string{service.Command, service.Entrypoint} {
+		for _, arg := range args {
+			if !validText(arg) {
+				return fmt.Errorf("deployment has an invalid command or entrypoint argument")
+			}
 		}
 	}
 	for _, port := range service.Ports {
@@ -287,7 +338,7 @@ func (p Plan) validateService(service Service, storage map[string]string, storag
 		}
 		mounted[target], storageUsed[mount.StorageID] = true, true
 	}
-	return nil
+	return validateConfigMounts(service.Configs, p.Compose.Configs, mounted)
 }
 
 func (p Plan) validateProbe(probe Probe) error {
@@ -313,10 +364,11 @@ type composeService struct {
 	Restart     string            `json:"restart"`
 	Environment map[string]string `json:"environment,omitempty"`
 	Command     []string          `json:"command,omitzero"`
+	Entrypoint  []string          `json:"entrypoint,omitzero"`
 	Ports       []string          `json:"ports,omitempty"`
 	Volumes     []composeBind     `json:"volumes,omitempty"`
 	Networks    []string          `json:"networks,omitempty"`
-	DependsOn   []string          `json:"depends_on,omitempty"`
+	DependsOn   Dependencies      `json:"depends_on,omitempty"`
 	Healthcheck *Healthcheck      `json:"healthcheck,omitempty"`
 	MemoryBytes int64             `json:"mem_limit,omitempty"`
 	CPULimit    float64           `json:"cpus,omitempty"`
@@ -349,6 +401,9 @@ func Materialize(plan Plan, secretValues map[string]string, deploymentDir string
 	if err := prepareStorageDirectories(deploymentDir, plan.Storage, true); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDeploymentStorage, err)
 	}
+	if err := prepareReleaseConfigs(deploymentDir, plan.Compose.Configs, true); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDeploymentStorage, err)
+	}
 	return definition, nil
 }
 
@@ -375,8 +430,12 @@ func renderCompose(plan Plan, secretValues map[string]string, deploymentDir stri
 		Services: make(map[string]composeService, len(plan.Compose.Services)),
 		Networks: plan.Compose.Networks,
 	}
+	configPaths := make(map[string]string, len(plan.Compose.Configs))
+	for name, config := range plan.Compose.Configs {
+		configPaths[name] = composeLiteral(filepath.Join(deploymentDir, configDirectory, configDigest(config)))
+	}
 	for name, service := range plan.Compose.Services {
-		doc.Services[name] = materializeService(service, secretValues, deploymentDir)
+		doc.Services[name] = materializeService(service, configPaths, secretValues, deploymentDir)
 	}
 	definition, err := json.Marshal(doc)
 	if err != nil {
@@ -389,11 +448,12 @@ func renderCompose(plan Plan, secretValues map[string]string, deploymentDir stri
 	return definition, nil
 }
 
-func materializeService(service Service, secrets map[string]string, deploymentDir string) composeService {
+func materializeService(service Service, configPaths, secrets map[string]string, deploymentDir string) composeService {
 	actual := composeService{
 		Image: service.Image, Restart: service.Restart,
 		Environment: make(map[string]string, len(service.Environment)),
 		Networks:    service.Networks, DependsOn: service.DependsOn, Healthcheck: service.Healthcheck,
+		Command: mapArgs(service.Command, composeLiteral), Entrypoint: mapArgs(service.Entrypoint, composeLiteral),
 		MemoryBytes: service.MemoryBytes, CPULimit: service.CPULimit,
 		SecurityOpt: []string{"no-new-privileges:true"},
 	}
@@ -402,12 +462,6 @@ func materializeService(service Service, secrets map[string]string, deploymentDi
 			actual.Environment[key] = composeLiteral(secrets[env.SecretKey])
 		} else {
 			actual.Environment[key] = composeLiteral(*env.Literal)
-		}
-	}
-	if service.Command != nil {
-		actual.Command = make([]string, len(service.Command))
-		for i, arg := range service.Command {
-			actual.Command[i] = composeLiteral(arg)
 		}
 	}
 	for _, port := range service.Ports {
@@ -419,6 +473,12 @@ func materializeService(service Service, secrets map[string]string, deploymentDi
 			Target: mount.Target, ReadOnly: mount.ReadOnly,
 		})
 	}
+	for _, config := range service.Configs {
+		actual.Volumes = append(actual.Volumes, composeBind{
+			Type: "bind", Source: configPaths[config.Source],
+			Target: config.Target, ReadOnly: true,
+		})
+	}
 	return actual
 }
 
@@ -426,9 +486,12 @@ func composeLiteral(value string) string {
 	return strings.ReplaceAll(value, "$", "$$")
 }
 
-// ValidateStorageDirectories checks existing bind sources before reusing a deployment definition.
+// ValidateStorageDirectories checks managed bind sources before reusing a deployment definition.
 func (p Plan) ValidateStorageDirectories(deploymentDir string) error {
-	return prepareStorageDirectories(deploymentDir, p.Storage, false)
+	if err := prepareStorageDirectories(deploymentDir, p.Storage, false); err != nil {
+		return err
+	}
+	return prepareReleaseConfigs(deploymentDir, p.Compose.Configs, false)
 }
 
 func prepareStorageDirectories(deploymentDir string, storage []Storage, create bool) error {

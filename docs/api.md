@@ -35,6 +35,8 @@ Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 
 
 期望状态、最近观测、应用健康和最近一次操作结果各有含义。任务失败时，实例仍可能健康运行。判断观测是否新鲜，须结合所属 Host 的连接和运行时状态。实例日志是周期采集的近期快照，可用 SSE 跟随更新。Operation 的事件流会在任务进入终态后关闭。[日志和任务事件接口](../internal/server/telemetry.go)
 
+托管启动的包需要目标 Host 上报 `managedStartupSupported`。Host 未宣告该能力时，提交部署返回 `409 AGENT_UPGRADE_REQUIRED`。实例详情的 `services` 可显示各服务状态，初始化任务成功退出时显示 `completed`，失败时显示 `failed` 及可用的 `exitCode`。操作和终态事件的 `failure` 可包含 `service`、`phase`、`reason`、`exitCode` 和经过脱敏的有限诊断。确认失败原因后，使用 Start 重试未完成的初始化。同一个安装幂等键仍查询原 Operation。[包的启动与重试契约](app-package.md#依赖与初始化)
+
 ## 实例终端
 
 以下路径相对于 `/api/v1/instances/{id}`。

@@ -203,6 +203,15 @@ func (s *Server) enqueue(tx *sql.Tx, i *model.Instance, rel, kind, desired strin
 	if err != nil {
 		return op, err
 	}
+	if task.Plan.RequiresManagedStartup() {
+		host, err := scanJSON[model.Host](tx.QueryRow("SELECT body FROM hosts WHERE id=?", i.HostID))
+		if err != nil {
+			return op, err
+		}
+		if !host.ManagedStartupSupported {
+			return op, issue(409, "AGENT_UPGRADE_REQUIRED", "The target Host must report support for managed application startup.")
+		}
+	}
 	if kind == "install" || kind == "apply_config" {
 		// Reserve room for the longest operation type using the full
 		// release and for a deployment generation with more digits.
@@ -225,7 +234,7 @@ func (s *Server) enqueue(tx *sql.Tx, i *model.Instance, rel, kind, desired strin
 }
 
 func saveEvent(tx *sql.Tx, op model.Operation, phase, message string) error {
-	event := model.OperationEvent{Generation: op.Generation, Phase: phase, Message: message, At: time.Now().UTC()}
+	event := model.OperationEvent{Generation: op.Generation, Phase: phase, Message: message, Failure: op.Failure, At: time.Now().UTC()}
 	_, err := tx.Exec("INSERT INTO events VALUES(?,?,?) ON CONFLICT(operation_id,phase) DO NOTHING", op.ID, phase, encode(event))
 	return err
 }

@@ -64,6 +64,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, hostID string
 		}
 		h.AgentVersion = body.AgentVersion
 		h.TerminalSupported = body.TerminalSupported
+		h.ManagedStartupSupported = body.ManagedStartupSupported
 		h.Architecture = body.Architecture
 		h.OS = body.OS
 		h.Resources = normalizeHostResources(body.Resources)
@@ -168,26 +169,47 @@ func (s *Server) taskFor(tx *sql.Tx, op model.Operation, releaseID, desired stri
 	return task, nil
 }
 
+func (s *Server) claimableTask(tx *sql.Tx, hostID string) (model.Operation, model.Task, error) {
+	var afterRowID int64
+	for {
+		var id, releaseID, desired string
+		var managedStartupSupported bool
+		// A long poll can outlive the Agent's local readiness check.
+		err := tx.QueryRow(`SELECT o.id,o.release_id,o.desired_state,o.rowid,
+			COALESCE(json_extract(CAST(h.body AS TEXT),'$.managedStartupSupported'),0)
+			FROM operations o JOIN hosts h ON h.id=o.host_id
+			WHERE o.host_id=? AND o.status IN ('queued','running') AND o.rowid>?
+			AND json_extract(CAST(h.body AS TEXT),'$.runtimeStatus') IS NOT 'not_ready'
+			ORDER BY o.status='running' DESC,o.rowid LIMIT 1`, hostID, afterRowID).
+			Scan(&id, &releaseID, &desired, &afterRowID, &managedStartupSupported)
+		if err != nil {
+			return model.Operation{}, model.Task{}, err
+		}
+		op, err := ownedOperation(tx, hostID, id)
+		if err != nil {
+			return model.Operation{}, model.Task{}, err
+		}
+		task, err := s.taskFor(tx, op, releaseID, desired)
+		if err != nil {
+			return model.Operation{}, model.Task{}, err
+		}
+		if managedStartupSupported || !task.Plan.RequiresManagedStartup() {
+			return op, task, nil
+		}
+		// A running operation may have already changed the Host. Preserve its priority
+		// until a compatible Agent can resume it.
+		if op.Status == "running" {
+			return model.Operation{}, model.Task{}, sql.ErrNoRows
+		}
+	}
+}
+
 func (s *Server) claim(ctx context.Context, hostID string) ([]byte, error) {
 	for {
 		var body []byte
 		var skipped bool
 		err := s.store.transaction(ctx, func(tx *sql.Tx) error {
-			var preferredID, releaseID, desired string
-			// A long poll can outlive the Agent's local readiness check.
-			err := tx.QueryRow(`SELECT o.id,o.release_id,o.desired_state FROM operations o JOIN hosts h ON h.id=o.host_id
-				WHERE o.host_id=? AND o.status IN ('queued','running')
-				AND json_extract(CAST(h.body AS TEXT),'$.runtimeStatus') IS NOT 'not_ready'
-				ORDER BY o.status='running' DESC,o.rowid LIMIT 1`, hostID).
-				Scan(&preferredID, &releaseID, &desired)
-			if err != nil {
-				return err
-			}
-			op, err := ownedOperation(tx, hostID, preferredID)
-			if err != nil {
-				return err
-			}
-			task, err := s.taskFor(tx, op, releaseID, desired)
+			op, task, err := s.claimableTask(tx, hostID)
 			if err != nil {
 				return err
 			}
@@ -299,7 +321,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, hostID string)
 		model.TaskResult
 		Success *bool `json:"success"`
 	}
-	if err := readJSON(w, r, &body, 2<<20); err != nil {
+	if err := readJSON(w, r, &body, model.MaxHeartbeatBodyBytes); err != nil {
 		return err
 	}
 	if body.Success == nil {
@@ -353,6 +375,10 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, hostID string)
 				op.ErrorCode = "AGENT_OPERATION_FAILED"
 				op.Error = "The Agent could not complete the operation."
 			}
+			op.Failure, err = s.operationFailure(tx, i.ID, body.Failure)
+			if err != nil {
+				return err
+			}
 			message = op.Error
 		}
 		if success && op.Type == "apply_config" {
@@ -367,6 +393,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, hostID string)
 		if retired {
 			i.ObservedState = "uninstalled"
 			i.Health = "unknown"
+			i.Services = nil
 			if _, err := tx.Exec("DELETE FROM reports WHERE deployment_id=?", i.DeploymentID); err != nil {
 				return err
 			}
@@ -382,6 +409,53 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, hostID string)
 	}
 	w.WriteHeader(204)
 	return nil
+}
+
+func (s *Server) operationFailure(tx *sql.Tx, instanceID string, failure *model.OperationFailure) (*model.OperationFailure, error) {
+	if failure == nil || !apppackage.ValidServiceName(failure.Service) {
+		return nil, nil
+	}
+	if _, ok := phases[failure.Phase]; !ok {
+		return nil, nil
+	}
+	switch failure.Reason {
+	case "image_pull_failed", "compose_failed", "port_conflict", "docker_unavailable",
+		"exit_nonzero", "exited", "unhealthy", "timeout", "init_incomplete", "unobserved",
+		"http_probe_failed", "healthcheck_missing":
+	default:
+		return nil, nil
+	}
+	safe := *failure
+	if safe.Diagnostic != "" {
+		redact, err := s.logRedactor(tx, instanceID)
+		if err != nil {
+			return nil, err
+		}
+		safe.Diagnostic = redact.Replace(safe.Diagnostic)
+		safe.Diagnostic = strings.ToValidUTF8(safe.Diagnostic[:min(len(safe.Diagnostic), 4096)], "")
+	}
+	return &safe, nil
+}
+
+func normalizeServiceReports(services []model.ServiceReport) []model.ServiceReport {
+	seen := make(map[string]bool, len(services))
+	return slices.DeleteFunc(services, func(report model.ServiceReport) bool {
+		if !apppackage.ValidServiceName(report.Service) || seen[report.Service] {
+			return true
+		}
+		switch report.State {
+		case "pending", "created", "running", "restarting", "stopped", "completed", "failed", "paused", "dead", "unknown":
+		default:
+			return true
+		}
+		switch report.Health {
+		case "", "unknown", "starting", "healthy", "unhealthy":
+		default:
+			return true
+		}
+		seen[report.Service] = true
+		return false
+	})
 }
 
 func (s *Server) saveReport(tx *sql.Tx, hostID string, body model.InstanceReport, strict bool) error {
@@ -465,6 +539,8 @@ func (s *Server) saveReport(tx *sql.Tx, hostID string, body model.InstanceReport
 	}
 	i.ObservedState = body.State
 	i.Health = body.Health
+	body.Services = normalizeServiceReports(body.Services)
+	i.Services = body.Services
 	i.UpdatedAt = time.Now().UTC()
 	if _, err := tx.Exec("UPDATE instances SET body=? WHERE id=?", encode(i), i.ID); err != nil {
 		return err

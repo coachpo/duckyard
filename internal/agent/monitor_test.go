@@ -142,6 +142,8 @@ func (r samplingRuntime) containers(context.Context, string, string, int64) ([]c
 	return []container{{Service: "web", State: "running"}}, nil
 }
 
+func (samplingRuntime) containerError(context.Context, string, string) string { return "" }
+
 func (samplingRuntime) stats(context.Context, []container) model.Resources { return model.Resources{} }
 
 func monitoredDeployment(id string) deploymentRecord {
@@ -287,6 +289,65 @@ func TestMemoryMetricsDistinguishZeroFromMissing(t *testing.T) {
 	})
 	if stats.CPUPercent != nil || stats.MemoryUsed == nil || *stats.MemoryUsed != 25 {
 		t.Fatalf("partial CPU sample replaced prior data or discarded valid memory: %+v", stats)
+	}
+}
+
+func TestDockerContainersRecoversExitCodeOmittedByCompose(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	restartingID, deadID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	rows := []container{
+		{ID: restartingID, State: "restarting"},
+		{ID: deadID, State: "dead"},
+		{ID: strings.Repeat("c", 64), State: "restarting", ExitCode: 17},
+		{ID: strings.Repeat("d", 64), State: "running"},
+		{ID: strings.Repeat("e", 64), State: "exited", ExitCode: 4},
+	}
+	composeOutput, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeDocker := fmt.Sprintf(`#!/bin/sh
+shift 4
+if [ "$1" = compose ]; then
+  printf '%%s\n' '%s'
+  exit 0
+fi
+printf '%%s\n' "$*" >> inspect-calls
+case "$*" in
+  'container inspect --format {{json .State.ExitCode}} %s') printf '23\n' ;;
+  'container inspect --format {{json .State.ExitCode}} %s') printf '137\n' ;;
+  *) exit 1 ;;
+esac
+`, composeOutput, restartingID, deadID)
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDocker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	d := docker{socket: filepath.Join(dir, "unused.sock"), config: dir, lock: lock}
+	got, err := d.containers(t.Context(), dir, "dy-test", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(rows) {
+		t.Fatalf("Compose returned %d containers, want %d", len(got), len(rows))
+	}
+	for i, want := range []int{23, 137, 17, 0, 4} {
+		if got[i].ExitCode != want {
+			t.Errorf("container with state %s has exit code %d, want %d", got[i].State, got[i].ExitCode, want)
+		}
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "inspect-calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "container inspect --format {{json .State.ExitCode}} " + restartingID + "\n" +
+		"container inspect --format {{json .State.ExitCode}} " + deadID + "\n"; string(calls) != want {
+		t.Fatalf("inspect calls = %s, want only containers missing exit codes", calls)
 	}
 }
 
