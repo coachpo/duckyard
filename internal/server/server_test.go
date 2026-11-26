@@ -388,6 +388,29 @@ func TestPendingOperationPrecedesMutationStateConflicts(t *testing.T) {
 	check(http.MethodPost, instance+"/actions", start, "INSTANCE_UNINSTALLED")
 }
 
+func TestAgentDispatchWaitsForRuntimeRecovery(t *testing.T) {
+	f := newFixture(t)
+	hostID, cert := f.enroll("Host")
+	agent := f.tlsClient(cert)
+	heartbeat := func(status string) {
+		f.request(agent, false, http.MethodPost, "/agent/heartbeat", model.Heartbeat{RuntimeStatus: status}, "", 204)
+	}
+	heartbeat("not_ready")
+	input := installRequest{AppID: "whoami", InstanceID: "test-app", HostID: hostID, Config: map[string]any{"API_TOKEN": "test-value"}}
+	op := extract[map[string]string](t, f.request(f.client, true, http.MethodPost, "/instances", input, "", 202))["operationId"]
+	next := "/agent/operations/next?wait=10ms"
+	f.request(agent, false, http.MethodGet, next, nil, "", 204)
+	stored := extract[model.Operation](t, f.request(f.client, true, http.MethodGet, "/operations/"+op, nil, "", 200))
+	if stored.Status != "queued" || stored.StartedAt != nil {
+		t.Fatalf("unavailable runtime changed operation: %+v", stored)
+	}
+	heartbeat("ready")
+	task := extract[model.Task](t, f.request(agent, false, http.MethodGet, next, nil, "", 200))
+	if task.OperationID != op || task.Deployment.HostID != hostID {
+		t.Fatalf("runtime recovery changed task identity: %+v", task.Deployment)
+	}
+}
+
 func TestHeadDoesNotClaimOperation(t *testing.T) {
 	f := newFixture(t)
 	hostID, cert := f.enroll("Host")

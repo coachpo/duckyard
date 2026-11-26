@@ -174,8 +174,11 @@ func (s *Server) claim(ctx context.Context, hostID string) ([]byte, error) {
 		var skipped bool
 		err := s.store.transaction(ctx, func(tx *sql.Tx) error {
 			var preferredID, releaseID, desired string
-			err := tx.QueryRow(`SELECT id,release_id,desired_state FROM operations WHERE host_id=?
-				AND status IN ('queued','running') ORDER BY status='running' DESC,rowid LIMIT 1`, hostID).
+			// A long poll can outlive the Agent's local readiness check.
+			err := tx.QueryRow(`SELECT o.id,o.release_id,o.desired_state FROM operations o JOIN hosts h ON h.id=o.host_id
+				WHERE o.host_id=? AND o.status IN ('queued','running')
+				AND json_extract(CAST(h.body AS TEXT),'$.runtimeStatus') IS NOT 'not_ready'
+				ORDER BY o.status='running' DESC,o.rowid LIMIT 1`, hostID).
 				Scan(&preferredID, &releaseID, &desired)
 			if err != nil {
 				return err
