@@ -303,6 +303,15 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 					err = command(args...)
 				}
 			} else if managedStartup {
+				if task.Type == "apply_config" && record.Runtime != nil {
+					// A service can need a port still held by a later service in startup order.
+					if holders := portTransferSources(record.Runtime.Plan, candidate.Plan); len(holders) != 0 {
+						err = command(append([]string{"stop"}, holders...)...)
+						if err != nil {
+							break
+						}
+					}
+				}
 				failure, err = a.reconcileStartup(work, dir, record, candidate, startupReconcile)
 				if err != nil {
 					return change, err
@@ -422,7 +431,7 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	default:
 		if restore.Plan.HasStartupDependencies() {
 			// A candidate can still hold a port needed by an earlier service in startup order.
-			if holders := reassignedPortHolders(restore.Plan, candidate.Plan); len(holders) != 0 {
+			if holders := portTransferSources(candidate.Plan, restore.Plan); len(holders) != 0 {
 				err = command(append([]string{"stop"}, holders...)...)
 			}
 			if partial := record.Operation.PartialStartup; partial != nil {

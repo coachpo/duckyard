@@ -171,6 +171,13 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 			complete = complete && c.State == "exited" && c.ExitCode == 0
 		case c.State == "running":
 			partial.Running[name] = true
+			health := containerHealth(c, service.Healthcheck)
+			complete = complete && health != "starting" && health != "unhealthy"
+			for dependency, readiness := range service.DependsOn {
+				if readiness.Condition == apppackage.ServiceHealthy && byService[dependency].Health != "healthy" {
+					complete = false
+				}
+			}
 		default:
 			complete = false
 		}
@@ -181,21 +188,21 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 	return partial, nil
 }
 
-func reassignedPortHolders(previous, candidate apppackage.Plan) []string {
+func portTransferSources(from, to apppackage.Plan) []string {
 	type binding struct {
 		port     int
 		protocol string
 	}
 	// The supported bind addresses overlap, so ownership is per port and protocol.
 	owners := make(map[binding]string)
-	for name, service := range previous.Compose.Services {
+	for name, service := range to.Compose.Services {
 		for _, port := range service.Ports {
 			owners[binding{port.Published, port.Protocol}] = name
 		}
 	}
 	var holders []string
-	for _, name := range candidate.ServiceNames() {
-		for _, port := range candidate.Compose.Services[name].Ports {
+	for _, name := range from.ServiceNames() {
+		for _, port := range from.Compose.Services[name].Ports {
 			if owner := owners[binding{port.Published, port.Protocol}]; owner != "" && owner != name {
 				holders = append(holders, name)
 				break

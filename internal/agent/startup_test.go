@@ -21,6 +21,7 @@ type startupDocker struct {
 	consecutive     int
 	jobFailure      int
 	afterUp         func(string)
+	failUp          func(string, int64) error
 	applyGeneration map[string]int64
 	publishedPorts  map[int64]map[string]int
 	runtimeError    string
@@ -32,6 +33,11 @@ func (d *startupDocker) compose(_ context.Context, _, _ string, generation int64
 	d.calls = append(d.calls, strings.Join(args, " "))
 	switch args[0] {
 	case "up", "restart":
+		if d.failUp != nil {
+			if err := d.failUp(service, generation); err != nil {
+				return nil, err
+			}
+		}
 		current := container{ID: fmt.Sprintf("%s-%d", service, len(d.calls)), Name: "project-" + service + "-1", Service: service, State: "running"}
 		switch {
 		case slices.Contains(args, "--no-start"):
@@ -66,7 +72,7 @@ func (d *startupDocker) compose(_ context.Context, _, _ string, generation int64
 				if owner != service && peer.State == "running" && d.publishedPorts[d.applyGeneration[owner]][owner] == port {
 					current.State = "created"
 					d.running[service] = current
-					return nil, dockerError{diagnostic: fmt.Sprintf("port %d is already allocated to %s", port, owner)}
+					return nil, dockerError{diagnostic: fmt.Sprintf("port is already allocated: %d by %s", port, owner)}
 				}
 			}
 		}
@@ -426,6 +432,52 @@ func TestManagedConfigRollbackRestoresPartialDeployment(t *testing.T) {
 	}
 }
 
+func addStartupPublishedPorts(plan apppackage.Plan, bindings map[string]int) {
+	for service, port := range bindings {
+		plan.Compose.Services[service] = apppackage.Service{
+			Image: "example/app:v1.0.0", Restart: "unless-stopped",
+			Ports: []apppackage.Port{{Host: "127.0.0.1", Published: port, Target: 80, Protocol: "tcp"}},
+		}
+	}
+}
+
+func TestManagedConfigAppliesReassignedPorts(t *testing.T) {
+	for _, candidate := range []struct {
+		name  string
+		ports map[string]int
+	}{
+		{"take a later service's port", map[string]int{"a": 18082, "b": 18083}},
+		{"swap two ports", map[string]int{"a": 18082, "b": 18081}},
+	} {
+		t.Run(candidate.name, func(t *testing.T) {
+			a, docker, install := testStartup(t)
+			docker.readyChecks = 1
+			docker.applyGeneration = make(map[string]int64)
+			docker.publishedPorts = map[int64]map[string]int{1: {"a": 18081, "b": 18082}, 2: candidate.ports}
+			addStartupPublishedPorts(install.Plan, docker.publishedPorts[1])
+			if result := runTask(t, a, install); !result.Success {
+				t.Fatalf("install failed: %q", result.ErrorCode)
+			}
+			setupID := docker.running["setup"].ID
+			update := install
+			update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
+			update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
+			addStartupPublishedPorts(update.Plan, candidate.ports)
+			if result := runTask(t, a, update); !result.Success {
+				t.Fatalf("configuration with unique final ports failed: %q", result.ErrorCode)
+			}
+			for service := range candidate.ports {
+				if docker.applyGeneration[service] != 2 || docker.running[service].State != "running" {
+					t.Errorf("%s did not start on its candidate port: generation=%d, state=%s", service, docker.applyGeneration[service], docker.running[service].State)
+				}
+			}
+			if docker.running["setup"].ID != setupID {
+				t.Fatal("port reassignment reran completed initialization")
+			}
+		})
+	}
+}
+
 func TestManagedConfigRollbackReclaimsPortFromAnotherService(t *testing.T) {
 	a, docker, install := testStartup(t)
 	docker.readyChecks = 1
@@ -435,15 +487,7 @@ func TestManagedConfigRollbackReclaimsPortFromAnotherService(t *testing.T) {
 		1: {"a": 18081, "b": 18082},
 		2: {"a": 18083, "b": 18081},
 	}
-	setPorts := func(plan apppackage.Plan, generation int64) {
-		for service, port := range docker.publishedPorts[generation] {
-			plan.Compose.Services[service] = apppackage.Service{
-				Image: "example/app:v1.0.0", Restart: "unless-stopped",
-				Ports: []apppackage.Port{{Host: "127.0.0.1", Published: port, Target: 80, Protocol: "tcp"}},
-			}
-		}
-	}
-	setPorts(install.Plan, 1)
+	addStartupPublishedPorts(install.Plan, docker.publishedPorts[1])
 	if result := runTask(t, a, install); result.Failure == nil || result.Failure.Service != "migrate" {
 		t.Fatalf("expected a partial install with failed initialization, got %+v", result)
 	}
@@ -451,7 +495,7 @@ func TestManagedConfigRollbackReclaimsPortFromAnotherService(t *testing.T) {
 	update := install
 	update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
 	update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
-	setPorts(update.Plan, 2)
+	addStartupPublishedPorts(update.Plan, docker.publishedPorts[2])
 	docker.afterUp = func(service string) {
 		if service == "migrate" && (docker.applyGeneration["a"] != 2 || docker.applyGeneration["b"] != 2 ||
 			docker.running["a"].State != "running" || docker.running["b"].State != "running") {
@@ -469,6 +513,58 @@ func TestManagedConfigRollbackReclaimsPortFromAnotherService(t *testing.T) {
 	}
 	if docker.running["setup"].ID != setupID || serviceReportFor(t, result.Report, "web").State != "pending" {
 		t.Fatalf("rollback did not preserve completed initialization and service gating: %+v", result.Report)
+	}
+}
+
+func TestManagedConfigRollbackRestoresPreviouslyRunningUnhealthyDeployment(t *testing.T) {
+	a, docker, install := testStartup(t)
+	docker.readyChecks = 1
+	docker.applyGeneration = make(map[string]int64)
+	client := apppackage.Service{
+		Image: "example/app:v1.0.0", Restart: "unless-stopped",
+		DependsOn: apppackage.Dependencies{"db": {Condition: apppackage.ServiceHealthy}},
+	}
+	install.Plan.Compose.Services["client"] = client
+	install.Plan.Compose.Services["z-web"] = install.Plan.Compose.Services["web"]
+	delete(install.Plan.Compose.Services, "web")
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install failed: %q", result.ErrorCode)
+	}
+	setDBUnhealthy := func() {
+		db := docker.running["db"]
+		db.Health = "unhealthy"
+		docker.running["db"] = db
+	}
+	setDBUnhealthy()
+	migrationID := docker.running["migrate"].ID
+
+	update := install
+	update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
+	update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
+	value := "candidate"
+	client.Environment = map[string]apppackage.EnvValue{"SETTING": {Literal: &value}}
+	update.Plan.Compose.Services["client"] = client
+	docker.afterUp = func(service string) {
+		if service == "db" && docker.applyGeneration[service] == 1 {
+			setDBUnhealthy()
+		}
+	}
+	docker.failUp = func(service string, generation int64) error {
+		if service == "z-web" && generation == 2 {
+			if docker.applyGeneration["client"] != 2 {
+				t.Fatal("candidate must have changed the client before the later service fails")
+			}
+			return dockerError{diagnostic: "candidate service could not start"}
+		}
+		return nil
+	}
+	result := runTask(t, a, update)
+	if result.Success || result.ErrorCode != "COMPOSE_FAILED" || result.Failure == nil || result.Failure.Service != "z-web" || docker.applyGeneration["client"] != 1 {
+		t.Fatalf("rollback did not restore the client and preserve the original failure: code=%q client generation=%d failure=%+v", result.ErrorCode, docker.applyGeneration["client"], result.Failure)
+	}
+	if serviceReportFor(t, result.Report, "client").State != "running" || serviceReportFor(t, result.Report, "db").Health != "unhealthy" ||
+		docker.running["migrate"].ID != migrationID {
+		t.Fatalf("rollback did not restore the former running state and preserve initialization: %+v", result.Report)
 	}
 }
 

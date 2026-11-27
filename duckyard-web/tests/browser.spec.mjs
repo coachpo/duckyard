@@ -465,6 +465,27 @@ browserTest('a failed operation detail request does not lock a completed instanc
   assert.equal(await page.getByRole('button', { name: 'Uninstall app', exact: true }).isEnabled(), true)
 })
 
+browserTest('a running instance can be started again after configuration rollback fails', async ({ page, open, handlers }) => {
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: {
+    ...instance, operationStatus: 'failed',
+  } }))
+  handlers.set('GET /operations/op_1', (route) => route.fulfill({ json: {
+    ...operation, type: 'apply_config', status: 'failed', phase: 'failed',
+    error: 'The previous deployment could not be restored.', errorCode: 'ROLLBACK_FAILED',
+  } }))
+  const posted = deferred()
+  handlers.set(`POST /instances/${instance.id}/actions`, (route) => {
+    posted.resolve(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { operationId: 'op_2', instanceId: instance.id, status: 'queued' } })
+  })
+  await open(`instances/${instance.id}`)
+  await page.getByText('ROLLBACK_FAILED', { exact: true }).waitFor()
+  const start = page.getByRole('button', { name: 'Start', exact: true })
+  assert.equal(await start.isEnabled(), true)
+  await start.click()
+  assert.deepEqual(await posted.promise, { action: 'start' })
+})
+
 browserTest('instance and operation details show managed startup outcomes', async ({ page, open, handlers }) => {
   const failure = {
     service: 'migrate', phase: 'applying', reason: 'exit_nonzero', exitCode: 17,

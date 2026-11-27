@@ -36,7 +36,8 @@ export function InstancePage({ id, hosts, hostStatusUnavailable }: {
   const stale = hostStatusUnavailable || host?.connectionStatus !== 'online' || host.runtimeStatus !== 'ready'
   const removed = instance?.desiredState === 'uninstalled' && instance?.observedState === 'uninstalled'
   const removing = instance?.desiredState === 'uninstalled'
-  const retryStart = operation.data?.status === 'failed' && ['install', 'start'].includes(operation.data.type)
+  const retryStart = operation.data?.status === 'failed' &&
+    (['install', 'start'].includes(operation.data.type) || operation.data.errorCode === 'ROLLBACK_FAILED')
   const alreadyRunning = instance?.desiredState === 'running' && ['running', 'healthy'].includes(instance.observedState)
   const refreshInstance = query.retry
 
