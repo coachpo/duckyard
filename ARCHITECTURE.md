@@ -43,4 +43,7 @@ Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有
 - [HTTP API](docs/api.md) 说明身份、写入、重试与观测的含义。
 - [App Package](docs/app-package.md) 说明包作者依赖的部署、配置与存储约束。
 - [部署与运维](docs/operations.md) 给出注册、排障、恢复和实机验收步骤。
+- [端到端测试方案](docs/e2e-test-plan.md) 给出 Colima 实机用例和增量验收方法。
 - [ADR 0001](docs/adr/0001-agent-pull-deployments.md) 记录手动放置和 Agent 主动连接的理由。
+- [ADR 0002](docs/adr/0002-instance-terminal-scope.md) 记录实例终端的范围和 shell 选择理由。
+- [ADR 0003](docs/adr/0003-dynamic-marketplace.md) 记录动态注册 Git 来源和固定安装快照的取舍。

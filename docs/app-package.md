@@ -8,6 +8,8 @@
 
 ## 发布到 Git Marketplace
 
+项目配套的应用包维护在独立仓库 [coachpo/duckyard-apps](https://github.com/coachpo/duckyard-apps)，其中的 `packages/bark/` 是完整示例。添加或同步 Marketplace 后，包即可供安装。管理员另行选择包和目标 Host 并提交安装后，才会创建实例。
+
 在仓库根目录提交 `marketplace.yaml`，声明来源显示名称和可安装包目录。
 
 ```yaml
@@ -31,6 +33,8 @@ CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Ho
 ## 依赖与初始化
 
 服务可用 `depends_on` 名称列表声明启动顺序，或使用映射为每项指定条件。映射中的 `service_started` 等待容器运行，`service_healthy` 等待依赖自己的 Docker 健康检查通过，`service_completed_successfully` 等待声明了 `x-duckyard-init: true` 的任务退出且退出码为 0。依赖必须属于同一包且不能成环。服务运行期间仍需要某个依赖时，应直接声明该依赖及其就绪条件。
+
+`service_healthy` 可使用 Compose 中声明的检查或镜像自带的 `HEALTHCHECK`。如果依赖运行后没有可用的健康检查，Operation 会报告 `HEALTH_CHECK_FAILED`，`failure.reason` 为 `healthcheck_missing`。发布前应按包实际引用的镜像核对检查是否可用。
 
 初始化服务使用固定镜像、命令和必要的配置。包负责生成初始配置、执行迁移，并让未完成任务可以安全重试。使用声明式目录保存结果，必要时让初始化服务为目录设置应用所需的所有权。任务运行成功后，Agent 保留容器的退出状态，用于诊断、恢复和判断后续启动是否需要初始化。
 
@@ -57,5 +61,7 @@ jq -n --rawfile app catalog/whoami/app.yaml --rawfile compose catalog/whoami/com
   '{appYaml:$app,composeYaml:$compose}' |
   api -H 'Content-Type: application/json' --data-binary @- "$base/api/v1/apps/validate" | jq
 ```
+
+从已有 Compose 应用迁入包时，使用包含待验包的 Marketplace 快照，从 Catalog 安装到测试 Host。记录来源 commit、包版本和安装 Operation 的终态，再验证至少一项能代表该应用用途的操作，记录其结果。容器运行状态和通用健康检查作为佐证。涉及外部服务时，注明使用的测试依赖和尚未验证的环节。
 
 包格式的本地检查见[贡献指南](../CONTRIBUTING.md#本仓库验证入口)，实际 Compose 行为按[安装并验证 Whoami](operations.md#安装并验证-whoami) 验收。

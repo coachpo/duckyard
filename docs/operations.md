@@ -22,9 +22,13 @@ DUCKYARD_ENROLLMENT_TOKEN_FILE=/path/to/enrollment-token \
 
 在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。来源接受 `https://`、`ssh://` 和 Server 可读取的绝对 `file:///` Git URL。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
 
-私有仓库通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。为 Server 配置只读凭据并限制凭据文件的读取权限。HTTPS 使用限定到仓库 URL 的 `credential` helper，可用 `useHttpPath = true` 区分同一站点的仓库。SSH 在该文件的 `[core]` 中设置 `sshCommand`，用专用 SSH 配置指定仓库的只读密钥、`IdentitiesOnly yes`、`BatchMode yes` 及可信的 `known_hosts`。Git 拉取使用独立的配置和工作目录。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
+Server 通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。Git 拉取使用独立的配置和工作目录。为需要鉴权的来源配置只读凭据并限制凭据文件的读取权限。HTTPS 可使用限定到仓库 URL 的 `credential` helper，用 `useHttpPath = true` 区分同一站点的仓库。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
+
+所有 `ssh://` 来源（含公开仓库）都要求在专用 Git 配置中显式设置 `core.sshCommand`。用专用 SSH 配置指定仓库的只读密钥、`IdentitiesOnly yes`、`BatchMode yes` 和可信的 `known_hosts`。
 
 `systemd` 安装时，在 Server 的 `server.env` 指定配置文件路径。配置和所引用的凭据须可由服务用户访问，并放在 `ProtectHome=true` 可访问的位置，例如 `/etc/duckyard/`。修改 Server 启动选项后重启服务。此后添加、同步或移除 Marketplace 通过 Web 即时生效。
+
+从 Git 托管平台复制到 `git@host:owner/repo.git` 时，在 **Add Marketplace** 中填写 `ssh://git@host/owner/repo.git`。即使个人终端能克隆仓库，也要核对 Server 服务用户能否读取专用 Git 配置、密钥和 `known_hosts`。通过 Web 添加或同步来源，验证 Server 自己的访问权限。
 
 同步失败时查看该来源的错误，核实 Git URL、ref、凭据或错误指出的索引和包文件，修复后重新同步。Server 数据库保留最后成功的 commit 和包。恢复控制端状态时使用原状态目录，其中包含 Marketplace 快照、实例 Release 和其他持久状态。
 
@@ -138,6 +142,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | Host 为 `online` 但 Docker `not_ready` | 查看 Host 的 `runtimeDetail`。用 `docker compose version` 和 `docker info` 核对插件和 Engine，同时检查 Agent 服务用户是否可访问配置的 socket，插件是否安装在系统目录。 |
 | 一直排队 | 检查指定 Host 的连接和 Docker 状态。已排队的任务等待原 Host 恢复。若安装请求被拒，另查 Host 是否处于维护状态。 |
 | 任务失败 | 查看 Operation 的错误码、事件和应用日志。用实例的 Compose Project 筛选 `docker ps --all`，核对实际容器。 |
+| 镜像拉取失败（`IMAGE_PULL_FAILED`） | 在 Operation 中核对 `pulling_images` 阶段的诊断以及记录的服务名（如有）。到目标 Host 检查包的镜像引用、Agent 服务用户及其 Docker 配置和镜像仓库访问权限。Git 来源访问在 [Server 的 Marketplace 配置](#marketplace-来源)中单独验证。[Agent 使用的 Docker 配置](../internal/agent/agent.go) |
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。缩小包或可修改的配置后重试。旧实例也可卸载，再用新 ID 安装修正后的包。保留的数据仍在旧部署目录。 |
 
@@ -162,7 +167,9 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 如果在 Server 前使用 HTTPS 反向代理，保留浏览器使用的 Host 和 Origin，转发终端路径的 WebSocket 升级。Agent 需要经由现有 mTLS 入口请求主机专属终端连接。[终端接口](api.md#实例终端)
 
-注销、登录过期、连接中断和实例生命周期变更都会结束会话。Agent 在同一容器用独立的 Docker exec 连接监护 shell，其断开会触发 shell 回收。终端流量不进入 Duckyard 的日志或持久化存储。终端忽略镜像提供的 `BASH_ENV`、`ENV`、`HISTFILE`、`PROMPT_COMMAND` 和 `SHELLOPTS`。Bash 交互会话跳过 profile 和 Bash rc 文件。Server、Web 和 Agent 需使用同一终端协议版本。
+注销、登录过期、连接中断和实例生命周期变更都会结束会话。仅断开终端时，Agent 回收交互 shell，容器主进程继续运行。已进入独立进程组的后台作业可能继续运行。需要结束这类作业时，单独核对其进程状态。
+
+终端流量不进入 Duckyard 的日志或持久化存储。终端忽略镜像提供的 `BASH_ENV`、`ENV`、`HISTFILE`、`PROMPT_COMMAND` 和 `SHELLOPTS`。Bash 交互会话跳过 profile 和 Bash rc 文件。Server、Web 和 Agent 需使用同一终端协议版本。
 
 ## 状态与重启
 

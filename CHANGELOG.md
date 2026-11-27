@@ -6,6 +6,9 @@
 - 支持通过 HTTPS 注册 Linux Agent、查看 Host 连接与 Docker 状态、管理标签和维护状态，以及查看应用健康、日志和资源。
 - 支持安装、配置更新、启动、停止、重启和卸载。管理员可查看操作进度和历史。卸载后保留声明式数据。
 - 提供 `homelab.dev/v1` App Package、JSON Schema、固定镜像内容的 Whoami 示例，以及 Server 和 Agent 的 systemd 单元。
+- 管理员可在 Web 添加、同步和移除 Git Marketplace，包括配置了只读访问的私有来源。添加来源后即可在 Catalog 安装其中的包。
+- 实例详情提供容器 Web Terminal，支持自动选择 shell，也可手动选择 `sh`、`bash` 或 `ash`。
+- 多容器包可以等待依赖就绪并运行一次性初始化任务。失败时可查看具体服务和原因，修复后可从原实例重试未完成的任务。
 
 ### 修复
 

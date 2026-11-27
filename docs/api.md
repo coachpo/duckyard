@@ -59,7 +59,11 @@ Agent 连接时按顺序尝试 `/bin/sh`、`/usr/bin/sh`、`/bin/bash`、`/usr/b
 
 注册令牌在首次兑换时绑定公钥。令牌仍有效时，同一公钥可重试并取得原证书，其他公钥不能复用该令牌。注册后，Server 以 mTLS 客户端证书识别 Host。[注册接口](../internal/server/hosts.go)
 
-GET 长轮询首次领取任务时会改变任务状态，HEAD 不领取。Server 优先重发该 Host 已领取但未结束的任务。事件和结果必须属于同一 Host 和部署代次。其他 Host 提交任务结果返回 `404`，过时代次返回 `409 STALE_GENERATION`。已结束的任务重复收到相符代次的结果会确认成功。
+GET 长轮询首次领取任务时会改变任务状态，HEAD 不领取。Server 优先重发该 Host 已领取但未结束的任务。当 Host 最近一次心跳报告 Docker 为 `not_ready` 时，Server 暂停向它派发部署任务，包括故障前已发出的长轮询。尚未领取的 Operation 保持 `queued`。Docker 恢复并上报后，原 Host 可以领取同一 Operation，管理员无需重新提交安装。
+
+Host 停止宣告 `managedStartupSupported` 时，尚未领取的托管启动任务继续排队，同一 Host 的后续兼容任务仍可领取。已经领取的托管启动任务保留优先级，Server 暂缓向该 Host 派发后续任务，直到兼容 Agent 上报能力并接续原 Operation。
+
+事件和结果必须属于同一 Host 和部署代次。其他 Host 提交任务结果返回 `404`，过时代次返回 `409 STALE_GENERATION`。已结束的任务重复收到相符代次的结果会确认成功。
 
 心跳可分批上报。其他 Host 或过时代次的实例报告不会写入。实例报告省略日志或发送 `logs: null` 会保留原快照，发送 `logs: []` 才清空。缺失的实例 CPU 或已用内存采样保留上次值。同一代次已有较新心跳时，迟到的任务结果仍会结束 Operation，实例观测保留心跳的数据。[任务与报告处理](../internal/server/agent.go)
 
