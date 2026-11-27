@@ -181,6 +181,30 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 	return partial, nil
 }
 
+func reassignedPortHolders(previous, candidate apppackage.Plan) []string {
+	type binding struct {
+		port     int
+		protocol string
+	}
+	// The supported bind addresses overlap, so ownership is per port and protocol.
+	owners := make(map[binding]string)
+	for name, service := range previous.Compose.Services {
+		for _, port := range service.Ports {
+			owners[binding{port.Published, port.Protocol}] = name
+		}
+	}
+	var holders []string
+	for _, name := range candidate.ServiceNames() {
+		for _, port := range candidate.Compose.Services[name].Ports {
+			if owner := owners[binding{port.Published, port.Protocol}]; owner != "" && owner != name {
+				holders = append(holders, name)
+				break
+			}
+		}
+	}
+	return holders
+}
+
 func (a *agent) restorePartialStartup(ctx context.Context, dir, project string, restore *recipe, partial *partialStartup) error {
 	containers, err := a.runtime.containers(ctx, dir, project, restore.Generation)
 	if err != nil {

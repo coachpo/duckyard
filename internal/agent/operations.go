@@ -420,12 +420,18 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 			err = command(args...)
 		}
 	default:
-		if partial := record.Operation.PartialStartup; partial != nil {
-			err = a.restorePartialStartup(rollback, dir, d.ComposeProject, restore, partial)
-		} else if restore.Plan.HasStartupDependencies() {
-			failure, err := a.reconcileStartup(rollback, dir, &record, restore, startupRestore)
-			if failure != nil || err != nil {
-				return nil, "ROLLBACK_FAILED"
+		if restore.Plan.HasStartupDependencies() {
+			// A candidate can still hold a port needed by an earlier service in startup order.
+			if holders := reassignedPortHolders(restore.Plan, candidate.Plan); len(holders) != 0 {
+				err = command(append([]string{"stop"}, holders...)...)
+			}
+			if partial := record.Operation.PartialStartup; partial != nil {
+				err = errors.Join(err, a.restorePartialStartup(rollback, dir, d.ComposeProject, restore, partial))
+			} else {
+				failure, reconcileErr := a.reconcileStartup(rollback, dir, &record, restore, startupRestore)
+				if failure != nil || reconcileErr != nil {
+					return nil, "ROLLBACK_FAILED"
+				}
 			}
 		} else {
 			err = command("up", "--detach", "--no-build", "--pull", "missing")
