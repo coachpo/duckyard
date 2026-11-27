@@ -22,6 +22,7 @@ type startupDocker struct {
 	jobFailure      int
 	afterUp         func(string)
 	failUp          func(string, int64) error
+	beforeCommand   func(int64, []string) error
 	applyGeneration map[string]int64
 	publishedPorts  map[int64]map[string]int
 	runtimeError    string
@@ -31,6 +32,11 @@ type startupDocker struct {
 func (d *startupDocker) compose(_ context.Context, _, _ string, generation int64, args ...string) ([]byte, error) {
 	service := args[len(args)-1]
 	d.calls = append(d.calls, strings.Join(args, " "))
+	if d.beforeCommand != nil {
+		if err := d.beforeCommand(generation, args); err != nil {
+			return nil, err
+		}
+	}
 	switch args[0] {
 	case "up", "restart":
 		if d.failUp != nil {
@@ -105,6 +111,9 @@ func (d *startupDocker) containers(context.Context, string, string, int64) ([]co
 	}
 	var containers []container
 	for _, c := range d.running {
+		if port := d.publishedPorts[d.applyGeneration[c.Service]][c.Service]; port != 0 && c.State == "running" {
+			c.Publishers = []publishedPort{{Number: port, Protocol: "tcp"}}
+		}
 		containers = append(containers, c)
 	}
 	return containers, nil
@@ -434,10 +443,116 @@ func TestManagedConfigRollbackRestoresPartialDeployment(t *testing.T) {
 
 func addStartupPublishedPorts(plan apppackage.Plan, bindings map[string]int) {
 	for service, port := range bindings {
-		plan.Compose.Services[service] = apppackage.Service{
-			Image: "example/app:v1.0.0", Restart: "unless-stopped",
-			Ports: []apppackage.Port{{Host: "127.0.0.1", Published: port, Target: 80, Protocol: "tcp"}},
+		definition, exists := plan.Compose.Services[service]
+		if !exists {
+			definition = apppackage.Service{Image: "example/app:v1.0.0", Restart: "unless-stopped"}
 		}
+		definition.Ports = []apppackage.Port{{Host: "127.0.0.1", Published: port, Target: 80, Protocol: "tcp"}}
+		plan.Compose.Services[service] = definition
+	}
+}
+
+func TestManagedConfigResumesInitAfterPortTransfer(t *testing.T) {
+	a, docker, install := testStartup(t)
+	docker.readyChecks = 1
+	docker.jobFailure = 23
+	docker.applyGeneration = make(map[string]int64)
+	docker.publishedPorts = map[int64]map[string]int{
+		1: {"a": 18081, "db": 18082},
+		2: {"a": 18082, "db": 18081},
+	}
+	addStartupPublishedPorts(install.Plan, docker.publishedPorts[1])
+	if result := runTask(t, a, install); result.Failure == nil || result.Failure.Service != "migrate" {
+		t.Fatalf("expected a partial install, got %+v", result)
+	}
+	update := install
+	update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
+	update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
+	addStartupPublishedPorts(update.Plan, docker.publishedPorts[2])
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	docker.afterUp = func(service string) {
+		if service == "migrate" {
+			job := docker.running[service]
+			job.State, job.ExitCode = "running", 0
+			docker.running[service] = job
+			cancel()
+		}
+	}
+	if _, err := a.execute(ctx, update); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted configuration returned %v", err)
+	}
+	jobID := docker.running["migrate"].ID
+	if docker.running["migrate"].State != "running" || docker.applyGeneration["db"] != 2 {
+		t.Fatal("candidate did not transfer the ports and start migration before interruption")
+	}
+	docker.beforeCommand = func(_ int64, args []string) error {
+		if args[0] == "stop" && slices.Contains(args[1:], "db") {
+			job := docker.running["migrate"]
+			job.State, job.ExitCode = "exited", 23
+			docker.running["migrate"] = job
+		}
+		return nil
+	}
+	docker.afterUp = func(service string) {
+		if job := docker.running["migrate"]; service == "db" && job.State == "running" {
+			job.State = "exited"
+			docker.running["migrate"] = job
+		}
+	}
+	journal, err := openJournal(a.store.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store = journal
+	result := runTask(t, a, update)
+	if job := docker.running["migrate"]; !result.Success || job.ID != jobID || job.ExitCode != 0 {
+		t.Fatalf("resumed configuration did not preserve the running migration: code=%q job=%+v", result.ErrorCode, job)
+	}
+}
+
+func TestManagedStartReclaimsPortsAfterFailedConfigRollback(t *testing.T) {
+	a, docker, install := testStartup(t)
+	docker.readyChecks = 1
+	docker.jobFailure = 23
+	docker.applyGeneration = make(map[string]int64)
+	docker.publishedPorts = map[int64]map[string]int{
+		1: {"a": 18081, "b": 18082},
+		2: {"a": 18083, "b": 18081},
+	}
+	addStartupPublishedPorts(install.Plan, docker.publishedPorts[1])
+	if result := runTask(t, a, install); result.Failure == nil || result.Failure.Service != "migrate" {
+		t.Fatalf("expected a partial install, got %+v", result)
+	}
+	setupID := docker.running["setup"].ID
+	update := install
+	update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
+	update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
+	addStartupPublishedPorts(update.Plan, docker.publishedPorts[2])
+	docker.beforeCommand = func(generation int64, _ []string) error {
+		if generation == 1 {
+			return dockerError{diagnostic: "docker unavailable during rollback"}
+		}
+		return nil
+	}
+	if result := runTask(t, a, update); result.ErrorCode != "ROLLBACK_FAILED" ||
+		docker.applyGeneration["b"] != 2 || docker.running["b"].State != "running" {
+		t.Fatalf("expected rollback failure with candidate B still running, got %q", result.ErrorCode)
+	}
+	docker.beforeCommand = nil
+	docker.jobFailure = 0
+	start := install
+	start.OperationID, start.Type, start.Deployment.Generation = "op_start", "start", 3
+	if result := runTask(t, a, start); !result.Success {
+		t.Fatalf("Start after rollback failed to reclaim the old port: %q", result.ErrorCode)
+	}
+	for _, name := range []string{"a", "b"} {
+		if docker.applyGeneration[name] != 1 || docker.running[name].State != "running" {
+			t.Errorf("%s did not resume from the previous recipe: generation=%d state=%s", name, docker.applyGeneration[name], docker.running[name].State)
+		}
+	}
+	if docker.running["setup"].ID != setupID {
+		t.Fatal("Start reran completed initialization")
 	}
 }
 

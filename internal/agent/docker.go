@@ -200,14 +200,20 @@ func (d docker) compose(ctx context.Context, dir, project string, generation int
 	}
 }
 
+type publishedPort struct {
+	Number   int    `json:"PublishedPort"`
+	Protocol string `json:"Protocol"`
+}
+
 type container struct {
-	ID       string `json:"ID"`
-	Name     string `json:"Name"`
-	Service  string `json:"Service"`
-	State    string `json:"State"`
-	Health   string `json:"Health"`
-	Labels   string `json:"Labels"`
-	ExitCode int    `json:"ExitCode"`
+	ID         string          `json:"ID"`
+	Name       string          `json:"Name"`
+	Service    string          `json:"Service"`
+	State      string          `json:"State"`
+	Health     string          `json:"Health"`
+	Labels     string          `json:"Labels"`
+	ExitCode   int             `json:"ExitCode"`
+	Publishers []publishedPort `json:"Publishers"`
 }
 
 type composeRuntime interface {

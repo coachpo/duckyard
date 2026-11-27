@@ -70,13 +70,18 @@ func residentServices(plan apppackage.Plan) []string {
 func managedContainers(plan apppackage.Plan, containers []container) map[string]container {
 	byService := make(map[string]container, len(containers))
 	for _, c := range containers {
-		if _, exists := plan.Compose.Services[c.Service]; exists && !slices.ContainsFunc(strings.Split(c.Labels, ","), func(label string) bool {
-			return strings.EqualFold(label, composeOneOffLabel+"=true")
-		}) {
+		if isManagedContainer(plan, c) {
 			byService[c.Service] = c
 		}
 	}
 	return byService
+}
+
+func isManagedContainer(plan apppackage.Plan, c container) bool {
+	_, exists := plan.Compose.Services[c.Service]
+	return exists && !slices.ContainsFunc(strings.Split(c.Labels, ","), func(label string) bool {
+		return strings.EqualFold(label, composeOneOffLabel+"=true")
+	})
 }
 
 func containerHealth(c container, check *apppackage.Healthcheck) string {
@@ -188,28 +193,44 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 	return partial, nil
 }
 
-func portTransferSources(from, to apppackage.Plan) []string {
-	type binding struct {
-		port     int
-		protocol string
-	}
+func (a *agent) releaseConflictingPorts(ctx context.Context, dir, project string, desired *recipe) error {
 	// The supported bind addresses overlap, so ownership is per port and protocol.
-	owners := make(map[binding]string)
-	for name, service := range to.Compose.Services {
+	owners := make(map[publishedPort]string)
+	for name, service := range desired.Plan.Compose.Services {
 		for _, port := range service.Ports {
-			owners[binding{port.Published, port.Protocol}] = name
+			owners[publishedPort{Number: port.Published, Protocol: port.Protocol}] = name
 		}
 	}
-	var holders []string
-	for _, name := range from.ServiceNames() {
-		for _, port := range from.Compose.Services[name].Ports {
-			if owner := owners[binding{port.Published, port.Protocol}]; owner != "" && owner != name {
-				holders = append(holders, name)
+	if len(owners) == 0 {
+		return nil
+	}
+	containers, err := a.runtime.containers(ctx, dir, project, desired.Generation)
+	if err != nil {
+		return err
+	}
+	// A replay or failed rollback may have already changed which service holds a port.
+	holders := make(map[string]bool)
+	for _, c := range containers {
+		if len(c.Publishers) == 0 || !isManagedContainer(desired.Plan, c) {
+			continue
+		}
+		switch c.State {
+		case "running", "paused", "restarting":
+		default:
+			continue
+		}
+		for _, port := range c.Publishers {
+			if owner := owners[port]; owner != "" && owner != c.Service {
+				holders[c.Service] = true
 				break
 			}
 		}
 	}
-	return holders
+	if len(holders) == 0 {
+		return nil
+	}
+	_, err = a.runtime.compose(ctx, dir, project, desired.Generation, append([]string{"stop"}, slices.Sorted(maps.Keys(holders))...)...)
+	return err
 }
 
 func (a *agent) restorePartialStartup(ctx context.Context, dir, project string, restore *recipe, partial *partialStartup) error {
