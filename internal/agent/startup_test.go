@@ -124,6 +124,18 @@ func (d *startupDocker) containerError(_ context.Context, _, id string) string {
 	return d.runtimeError
 }
 
+func (d *startupDocker) configuredPorts(_ context.Context, _, id string) ([]publishedPort, error) {
+	for name, c := range d.running {
+		if c.ID == id {
+			if port := d.publishedPorts[d.applyGeneration[name]][name]; port != 0 {
+				return []publishedPort{{Number: port, Protocol: "tcp"}}, nil
+			}
+			return nil, nil
+		}
+	}
+	return nil, errors.New("no such container")
+}
+
 type pendingHealthRuntime struct {
 	composeRuntime
 	service      string
@@ -512,6 +524,12 @@ func TestManagedConfigResumesInitAfterPortTransfer(t *testing.T) {
 }
 
 func TestManagedStartReclaimsPortsAfterFailedConfigRollback(t *testing.T) {
+	t.Run("running holder", func(t *testing.T) { testManagedStartReclaimsPorts(t, false) })
+	t.Run("restarting holder without a live binding", func(t *testing.T) { testManagedStartReclaimsPorts(t, true) })
+}
+
+func testManagedStartReclaimsPorts(t *testing.T, restarting bool) {
+	t.Helper()
 	a, docker, install := testStartup(t)
 	docker.readyChecks = 1
 	docker.jobFailure = 23
@@ -541,6 +559,18 @@ func TestManagedStartReclaimsPortsAfterFailedConfigRollback(t *testing.T) {
 	}
 	docker.beforeCommand = nil
 	docker.jobFailure = 0
+	if restarting {
+		b := docker.running["b"]
+		b.State = "restarting"
+		docker.running["b"] = b
+		docker.beforeCommand = func(_ int64, args []string) error {
+			if b := docker.running["b"]; args[0] == "up" && b.State == "restarting" {
+				b.State = "running"
+				docker.running["b"] = b
+			}
+			return nil
+		}
+	}
 	start := install
 	start.OperationID, start.Type, start.Deployment.Generation = "op_start", "start", 3
 	if result := runTask(t, a, start); !result.Success {

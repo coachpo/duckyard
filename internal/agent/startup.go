@@ -211,15 +211,22 @@ func (a *agent) releaseConflictingPorts(ctx context.Context, dir, project string
 	// A replay or failed rollback may have already changed which service holds a port.
 	holders := make(map[string]bool)
 	for _, c := range containers {
-		if len(c.Publishers) == 0 || !isManagedContainer(desired.Plan, c) {
+		if !isManagedContainer(desired.Plan, c) {
 			continue
 		}
+		ports := c.Publishers
 		switch c.State {
-		case "running", "paused", "restarting":
+		case "running", "paused":
+		case "restarting":
+			// Docker may clear live bindings while the restart policy is waiting to retry.
+			ports, err = a.runtime.configuredPorts(ctx, dir, c.ID)
+			if err != nil {
+				return err
+			}
 		default:
 			continue
 		}
-		for _, port := range c.Publishers {
+		for _, port := range ports {
 			if owner := owners[port]; owner != "" && owner != c.Service {
 				holders[c.Service] = true
 				break

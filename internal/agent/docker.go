@@ -220,6 +220,7 @@ type composeRuntime interface {
 	ready(ctx context.Context) (bool, string)
 	compose(ctx context.Context, dir, project string, generation int64, args ...string) ([]byte, error)
 	containers(ctx context.Context, dir, project string, generation int64) ([]container, error)
+	configuredPorts(ctx context.Context, dir, id string) ([]publishedPort, error)
 	containerError(ctx context.Context, dir, id string) string
 	stats(ctx context.Context, containers []container) model.Resources
 }
@@ -249,6 +250,30 @@ func (d docker) containers(ctx context.Context, dir, project string, generation 
 		}
 	}
 	return containers, nil
+}
+
+func (d docker) configuredPorts(ctx context.Context, dir, id string) ([]publishedPort, error) {
+	if !model.ValidTerminalContainer(id) {
+		return nil, errors.New("invalid Docker container ID")
+	}
+	output, err := d.output(ctx, dir, "container", "inspect", "--format", "{{json .HostConfig.PortBindings}}", id)
+	if err != nil {
+		return nil, err
+	}
+	var bindings map[string][]struct{ HostPort string }
+	if err := json.Unmarshal(output, &bindings); err != nil {
+		return nil, err
+	}
+	var ports []publishedPort
+	for target, entries := range bindings {
+		_, protocol, _ := strings.Cut(target, "/")
+		for _, entry := range entries {
+			if port, err := strconv.Atoi(entry.HostPort); err == nil && port > 0 {
+				ports = append(ports, publishedPort{Number: port, Protocol: protocol})
+			}
+		}
+	}
+	return ports, nil
 }
 
 func (d docker) containerError(ctx context.Context, dir, id string) string {

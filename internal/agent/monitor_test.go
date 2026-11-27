@@ -144,6 +144,10 @@ func (r samplingRuntime) containers(context.Context, string, string, int64) ([]c
 
 func (samplingRuntime) containerError(context.Context, string, string) string { return "" }
 
+func (samplingRuntime) configuredPorts(context.Context, string, string) ([]publishedPort, error) {
+	return nil, nil
+}
+
 func (samplingRuntime) stats(context.Context, []container) model.Resources { return model.Resources{} }
 
 func monitoredDeployment(id string) deploymentRecord {

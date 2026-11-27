@@ -63,6 +63,10 @@ func (d *testDocker) containers(context.Context, string, string, int64) ([]conta
 
 func (*testDocker) containerError(context.Context, string, string) string { return "" }
 
+func (*testDocker) configuredPorts(context.Context, string, string) ([]publishedPort, error) {
+	return nil, nil
+}
+
 func (*testDocker) stats(context.Context, []container) model.Resources { return model.Resources{} }
 
 func testAgent(t *testing.T) (*agent, *testDocker, model.Task) {
