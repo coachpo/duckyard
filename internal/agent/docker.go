@@ -419,9 +419,10 @@ func containerState(plan apppackage.Plan, containers []container) (state, health
 		case "restarting", "dead", "paused":
 			degraded = true
 		}
-		checking = checking || container.Health == "starting"
-		unhealthy = unhealthy || container.Health == "unhealthy"
-		healthy = healthy || container.Health == "healthy"
+		health := containerHealth(container, plan.Compose.Services[container.Service].Healthcheck)
+		checking = checking || health == "starting"
+		unhealthy = unhealthy || health == "unhealthy"
+		healthy = healthy || health == "healthy"
 	}
 	if live == 0 && !degraded {
 		return "stopped", "unknown"

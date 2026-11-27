@@ -751,6 +751,57 @@ func TestStateOnlyCompletionKeepsTelemetry(t *testing.T) {
 	}
 }
 
+func TestHeartbeatRetainsObservationsAcrossHostAndGenerationMismatch(t *testing.T) {
+	f := newFixture(t)
+	hostID, cert := f.enroll("Assigned Host")
+	_, otherCert := f.enroll("Other Host")
+	owner, other := f.tlsClient(cert), f.tlsClient(otherCert)
+	input := installRequest{AppID: "whoami", InstanceID: "test-app", HostID: hostID, Config: map[string]any{"API_TOKEN": "test-value"}}
+	f.request(f.client, true, http.MethodPost, "/instances", input, "", http.StatusAccepted)
+	finish := func() model.Deployment {
+		t.Helper()
+		task := extract[model.Task](t, f.request(owner, false, http.MethodGet, "/agent/operations/next", nil, "", http.StatusOK))
+		d := task.Deployment
+		result := model.TaskResult{Generation: d.Generation, Success: true}
+		f.request(owner, false, http.MethodPost, "/agent/operations/"+task.OperationID+"/complete", result, "", http.StatusNoContent)
+		return d
+	}
+	const path = "/instances/test-app"
+	previous := finish()
+	f.request(f.client, true, http.MethodPost, path+"/actions", map[string]string{"action": "stop"}, "", http.StatusAccepted)
+	current := finish()
+
+	heartbeat := func(client *http.Client, report model.InstanceReport) {
+		t.Helper()
+		body := model.Heartbeat{RuntimeStatus: "ready", Instances: []model.InstanceReport{report}}
+		f.request(client, false, http.MethodPost, "/agent/heartbeat", body, "", http.StatusNoContent)
+	}
+	valid := model.InstanceReport{
+		DeploymentID: current.ID, Generation: current.Generation, State: "stopped", Health: "unknown",
+		Logs: []model.LogLine{{Service: "web", Line: "current observation"}},
+	}
+	assertCurrent := func(after string) {
+		t.Helper()
+		instance := extract[model.Instance](t, f.request(f.client, true, http.MethodGet, path, nil, "", http.StatusOK))
+		logs := extract[[]model.LogLine](t, f.request(f.client, true, http.MethodGet, path+"/logs", nil, "", http.StatusOK))
+		if instance.ObservedState != valid.State || instance.Health != valid.Health || len(logs) != 1 || logs[0] != valid.Logs[0] {
+			t.Fatalf("%s: observed %s, health %s, logs %+v", after, instance.ObservedState, instance.Health, logs)
+		}
+	}
+	heartbeat(owner, valid)
+	assertCurrent("assigned Host's current generation")
+
+	unrelated := model.InstanceReport{
+		DeploymentID: current.ID, Generation: current.Generation, State: "running", Health: "healthy",
+		Logs: []model.LogLine{{Service: "web", Line: "different observation"}},
+	}
+	heartbeat(other, unrelated)
+	assertCurrent("other Host's report")
+	unrelated.Generation = previous.Generation
+	heartbeat(owner, unrelated)
+	assertCurrent("assigned Host's stale report")
+}
+
 func TestCompletionPreservesLaterSameGenerationHeartbeat(t *testing.T) {
 	f := newFixture(t)
 	hostID, cert := f.enroll("Host")

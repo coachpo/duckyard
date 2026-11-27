@@ -465,6 +465,55 @@ browserTest('a failed operation detail request does not lock a completed instanc
   assert.equal(await page.getByRole('button', { name: 'Uninstall app', exact: true }).isEnabled(), true)
 })
 
+browserTest('instance and operation details show managed startup outcomes', async ({ page, open, handlers }) => {
+  const failure = {
+    service: 'migrate', phase: 'applying', reason: 'exit_nonzero', exitCode: 17,
+    diagnostic: 'Migration denied',
+  }
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: {
+    ...instance, observedState: 'degraded', health: 'unhealthy', operationStatus: 'failed', services: [
+      { service: 'setup', init: true, state: 'completed', exitCode: 0 },
+      { service: 'migrate', init: true, state: 'failed', exitCode: 17 },
+      { service: 'web', state: 'pending' },
+    ],
+  } }))
+  let operationFailure = failure
+  handlers.set('GET /operations/op_1', (route) => route.fulfill({ json: {
+    ...operation, status: 'failed', phase: 'failed', errorCode: 'HEALTH_CHECK_FAILED',
+    error: 'Startup failed.', failure: operationFailure,
+  } }))
+  handlers.set('GET /operations/op_1/events', (route) => route.fulfill({ json: [{
+    deploymentGeneration: 1, phase: 'failed', message: 'Startup failed.', at: instance.updatedAt, failure,
+  }] }))
+  await open(`instances/${instance.id}`)
+  await page.getByRole('heading', { name: 'Services' }).waitFor()
+  const services = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Services' }) })
+  assert.match(await services.innerText(), /setup\s+Initialization task\s+Completed\s+Exit code 0/)
+  assert.match(await services.innerText(), /migrate\s+Initialization task\s+Failed\s+Exit code 17/)
+  assert.match(await services.innerText(), /web\s+Pending/)
+  await page.getByText('Migration denied', { exact: true }).waitFor()
+  operationFailure = undefined
+  await page.getByRole('link', { name: 'View operation' }).click()
+  await page.getByRole('heading', { name: 'Install operation' }).waitFor()
+  await page.getByText('Migration denied', { exact: true }).waitFor()
+  assert.match(await page.getByRole('main').innerText(), /Service\s+migrate\s+Phase\s+Applying\s+Reason\s+Exit nonzero\s+Exit code\s+17/)
+})
+
+browserTest('large service reports are browsable without rendering every row', async ({ page, open, handlers }) => {
+  const services = Array.from({ length: 105 }, (_, index) => ({ service: `service-${index + 1}`, state: 'running' }))
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, services } }))
+  await open(`instances/${instance.id}`)
+  await page.getByText('service-1', { exact: true }).waitFor()
+  assert.equal(await page.getByText('service-105', { exact: true }).count(), 0)
+  await page.getByRole('button', { name: 'Next services' }).click()
+  await page.getByRole('button', { name: 'Next services' }).click()
+  await page.getByText('service-105', { exact: true }).waitFor()
+  assert.equal(await page.getByText('service-1', { exact: true }).count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'Next services' }).isDisabled(), true)
+  await page.getByRole('button', { name: 'Previous services' }).click()
+  await page.getByText('service-51', { exact: true }).waitFor()
+})
+
 browserTest('integer-equivalent edits omit the unchanged field from a config patch', async ({ page, open, handlers }) => {
   const posted = deferred()
   handlers.set(`PATCH /instances/${instance.id}/config`, (route) => {
@@ -758,6 +807,25 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   assert.equal(await pick.count(), 0)
 })
 
+
+browserTest('install suggests a valid instance ID for a package with consecutive or trailing hyphens', async ({ page, open, handlers }) => {
+  const appId = 'probe--tools-'
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [{
+    ...app, metadata: { id: appId, name: 'Probe Tools', version: '1.0.0' },
+  }] }))
+  const posted = deferred()
+  handlers.set('POST /instances', (route) => {
+    posted.resolve(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install Probe Tools/ }).click()
+  const install = page.getByRole('dialog', { name: 'Install Probe Tools' })
+  assert.equal(await install.getByLabel('Instance ID').inputValue(), 'probe-tools')
+  await install.getByLabel('Target host').selectOption(host.id)
+  await install.getByRole('button', { name: 'Install application' }).click()
+  assert.deepEqual(await posted.promise, { sourceId: app.source.id, appId, version: '1.0.0', instanceId: 'probe-tools', hostId: host.id, config: {} })
+})
 
 browserTest('Marketplaces preserve keyboard focus and report the current sync result', async ({ page, open, handlers }) => {
   const oldError = 'Previous sync error'

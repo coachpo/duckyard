@@ -76,15 +76,16 @@ func readPackageFile(filename string) ([]byte, error) {
 }
 
 func Parse(appYAML, composeYAML []byte) (*Package, error) {
-	return parse(appYAML, composeYAML, decodeYAML)
+	return parse(appYAML, composeYAML, decodeYAML, true)
 }
 
 // ParseSnapshot reopens the normalized JSON documents stored in a Release.
 func ParseSnapshot(appJSON, composeJSON []byte) (*Package, error) {
-	return parse(appJSON, composeJSON, decodeSnapshot)
+	// A stored release may have supplied a valid override for a port default.
+	return parse(appJSON, composeJSON, decodeSnapshot, false)
 }
 
-func parse(app, compose []byte, decode func([]byte, any, func(any) error) error) (*Package, error) {
+func parse(app, compose []byte, decode func([]byte, any, func(any) error) error, checkPortDefaults bool) (*Package, error) {
 	p := &Package{
 		fields: make(map[string]ConfigField),
 	}
@@ -100,7 +101,7 @@ func parse(app, compose []byte, decode func([]byte, any, func(any) error) error)
 	if err := decode(compose, &p.compose, schemas.ValidateCompose); err != nil {
 		return nil, fmt.Errorf("compose.yaml: %w", err)
 	}
-	if err := p.validateTemplate(); err != nil {
+	if err := p.validateTemplate(checkPortDefaults); err != nil {
 		return nil, fmt.Errorf("compose.yaml: %w", err)
 	}
 	var err error

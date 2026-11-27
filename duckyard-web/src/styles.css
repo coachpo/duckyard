@@ -212,6 +212,8 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .key-values > div + div { border-top: 1px solid var(--line); }
 .key-values dt { flex: 0 0 auto; max-width: 45%; color: var(--muted); overflow-wrap: anywhere; }
 .key-values dd { min-width: 0; margin: 0; text-align: right; overflow-wrap: anywhere; }
+.service-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.service-pages small { margin-inline-end: auto; }
 .host-labels { margin-top: 7px; border-top: 1px solid var(--line); }
 .resource-view { display: flex; gap: 12px; }
 .resource-view > div { flex: 1; min-width: 0; }
@@ -232,6 +234,8 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .trace-arrow { margin-right: 7px; color: var(--amber); }
 .operation-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 0 0 9px; }
 .operation-summary > svg { color: var(--muted); }
+.operation-failure { margin-bottom: 12px; }
+.operation-failure pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .events { display: grid; list-style: none; margin: 0; padding: 0; }
 .events li {
   display: grid; grid-template-columns: 16px 135px minmax(80px, 145px) minmax(0, 1fr); align-items: baseline;

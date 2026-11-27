@@ -111,6 +111,12 @@ func Run(ctx context.Context, config Config) error {
 }
 
 func (a *agent) operations(ctx context.Context) {
+	for _, record := range a.store.pendingCleanup() {
+		if ctx.Err() != nil {
+			return
+		}
+		a.removeObsoleteCompose(record)
+	}
 	delay := time.Second
 	for ctx.Err() == nil {
 		for _, record := range a.store.unreported() {

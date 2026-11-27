@@ -152,7 +152,7 @@ export function CatalogPage({ hostQuery }: { hostQuery: HostQuery }) {
 function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery: HostQuery; onClose: () => void }) {
   const fields = app.spec.config ?? []
   const hosts = hostQuery.data ?? []
-  const [instanceId, setInstanceID] = useState(app.metadata.id)
+  const [instanceId, setInstanceID] = useState(() => app.metadata.id.replace(/-+/g, '-').replace(/-$/, ''))
   const [hostId, setHostId] = useState('')
   const [config, setConfig] = useState<Config>({})
   const [working, setWorking] = useState(false)
@@ -204,7 +204,7 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
           <div className="field">
             <label htmlFor="instance-id">Instance ID</label>
             <input id="instance-id" required maxLength={63} pattern="[a-z0-9]+(?:-[a-z0-9]+)*" value={instanceId} onChange={(event) => setInstanceID(event.target.value)} aria-describedby="instance-rule" />
-            <small id="instance-rule">Use lowercase letters, digits, and hyphens.</small>
+            <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
           </div>
           {fields.length > 0 && <fieldset><legend>Configuration</legend>
             {fields.map((field) => <ConfigInput key={field.key} field={field} value={Object.hasOwn(config, field.key) ? config[field.key] : field.default}

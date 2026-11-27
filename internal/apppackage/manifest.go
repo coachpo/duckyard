@@ -130,8 +130,10 @@ func validProbePath(value string) bool {
 		!strings.ContainsAny(value, "\\?#\r\n\x00")
 }
 
+const maxPort = 65535
+
 func validPort(port int) bool {
-	return port >= 1 && port <= 65535
+	return port >= 1 && port <= maxPort
 }
 
 func parseMemory(value string) (int64, error) {

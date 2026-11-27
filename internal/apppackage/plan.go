@@ -173,7 +173,7 @@ func (p *Package) renderService(source serviceTemplate, config map[string]any, s
 	service.Command = mapArgs(source.Command, func(arg string) string { return expand(arg, config) })
 	service.Entrypoint = mapArgs(source.Entrypoint, func(arg string) string { return expand(arg, config) })
 	for _, port := range source.Ports {
-		binding, err := p.parsePort(port)
+		binding, err := p.parsePort(port, false)
 		if err != nil {
 			return Service{}, err
 		}

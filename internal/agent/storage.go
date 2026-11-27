@@ -20,21 +20,27 @@ type recipe struct {
 	Plan       apppackage.Plan `json:"plan"`
 }
 
+type partialStartup struct {
+	Running map[string]bool `json:"running,omitempty"`
+}
+
 type receipt struct {
-	ID            string                  `json:"operationId"`
-	Phase         string                  `json:"phase"`
-	Failure       string                  `json:"failure,omitempty"`
-	FailureDetail *model.OperationFailure `json:"failureDetail,omitempty"`
-	InitAttempts  map[string]string       `json:"initAttempts,omitempty"`
-	Result        *model.TaskResult       `json:"result,omitempty"`
-	Reported      bool                    `json:"reported,omitempty"`
+	ID             string                  `json:"operationId"`
+	Phase          string                  `json:"phase"`
+	Failure        string                  `json:"failure,omitempty"`
+	FailureDetail  *model.OperationFailure `json:"failureDetail,omitempty"`
+	InitAttempts   map[string]string       `json:"initAttempts,omitempty"`
+	PartialStartup *partialStartup         `json:"partialStartup,omitempty"`
+	Result         *model.TaskResult       `json:"result,omitempty"`
+	Reported       bool                    `json:"reported,omitempty"`
 }
 
 type deploymentRecord struct {
-	Deployment model.Deployment `json:"deployment"`
-	Runtime    *recipe          `json:"runtime,omitempty"`
-	Redact     []string         `json:"redact,omitempty"`
-	Operation  receipt          `json:"operation"`
+	Deployment      model.Deployment `json:"deployment"`
+	Runtime         *recipe          `json:"runtime,omitempty"`
+	Redact          []string         `json:"redact,omitempty"`
+	Operation       receipt          `json:"operation"`
+	ObsoleteCompose []int64          `json:"obsoleteCompose,omitempty"`
 }
 
 type journal struct {
@@ -102,6 +108,10 @@ func writePrivate(path string, contents []byte) error {
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}
+	return syncDirectory(dir)
+}
+
+func syncDirectory(dir string) error {
 	parent, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -155,6 +165,18 @@ func (j *journal) unreported() []deploymentRecord {
 	var pending []deploymentRecord
 	for _, record := range j.data {
 		if record.Operation.Result != nil && !record.Operation.Reported {
+			pending = append(pending, record)
+		}
+	}
+	return pending
+}
+
+func (j *journal) pendingCleanup() []deploymentRecord {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	var pending []deploymentRecord
+	for _, record := range j.data {
+		if len(record.ObsoleteCompose) != 0 {
 			pending = append(pending, record)
 		}
 	}

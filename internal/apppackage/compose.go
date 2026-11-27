@@ -86,7 +86,7 @@ func ValidServiceName(name string) bool {
 	return idPattern.MatchString(name)
 }
 
-func (p *Package) validateTemplate() error {
+func (p *Package) validateTemplate(checkPortDefaults bool) error {
 	services := p.compose.Services
 	if len(services) == 0 {
 		return fmt.Errorf("at least one service is required")
@@ -122,7 +122,7 @@ func (p *Package) validateTemplate() error {
 			return fmt.Errorf("ingress.service must reference a long-running service")
 		}
 	}
-	if err := p.validatePortLayout(); err != nil {
+	if err := p.validatePortLayout(checkPortDefaults); err != nil {
 		return err
 	}
 
@@ -314,7 +314,7 @@ func (p *Package) checkReference(value string) (ConfigField, error) {
 	return field, nil
 }
 
-func (p *Package) parsePort(raw string) (portTemplate, error) {
+func (p *Package) parsePort(raw string, checkDefaults bool) (portTemplate, error) {
 	address, protocol, hasProtocol := strings.Cut(raw, "/")
 	if !hasProtocol {
 		protocol = "tcp"
@@ -336,6 +336,9 @@ func (p *Package) parsePort(raw string) (portTemplate, error) {
 		(field.Key != "" && field.Type != "enum" && field.Type != "string") {
 		return portTemplate{}, fmt.Errorf("port host IP must be 127.0.0.1, 0.0.0.0 or a string config reference")
 	}
+	if checkDefaults && field.Default != nil && !validHostBinding(field.Default.(string)) {
+		return portTemplate{}, fmt.Errorf("config %s default must be 127.0.0.1 or 0.0.0.0", field.Key)
+	}
 	for _, port := range parts {
 		field, err := p.checkReference(port)
 		if err != nil {
@@ -349,6 +352,11 @@ func (p *Package) parsePort(raw string) (portTemplate, error) {
 		}
 		if field.Type != "integer" {
 			return portTemplate{}, fmt.Errorf("port must be in 1–65535 or reference an integer config field")
+		}
+		if checkDefaults && field.Default != nil {
+			if value, _ := integer(field.Default); value < 1 || value > maxPort {
+				return portTemplate{}, fmt.Errorf("config %s default must be a port in 1–65535", field.Key)
+			}
 		}
 	}
 	return binding, nil
@@ -387,7 +395,7 @@ func expand(value string, values map[string]any) string {
 	return value
 }
 
-func (p *Package) validatePortLayout() error {
+func (p *Package) validatePortLayout(checkDefaults bool) error {
 	var probeService string
 	var probePort int
 	hasProbe := p.Manifest.Spec.Health != nil
@@ -402,7 +410,7 @@ func (p *Package) validatePortLayout() error {
 	definiteProbes := 0
 	for name, service := range p.compose.Services {
 		for _, raw := range service.Ports {
-			binding, err := p.parsePort(raw)
+			binding, err := p.parsePort(raw, checkDefaults)
 			if err != nil {
 				return fmt.Errorf("service %s: %w", name, err)
 			}

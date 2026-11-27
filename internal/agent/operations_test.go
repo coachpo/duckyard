@@ -99,6 +99,73 @@ func runTask(t *testing.T, a *agent, task model.Task) model.TaskResult {
 	return result
 }
 
+type stopAfterRecovery struct {
+	composeRuntime
+	stop context.CancelFunc
+}
+
+func (d stopAfterRecovery) ready(context.Context) (bool, string) {
+	d.stop()
+	return false, ""
+}
+
+func TestRecoveryRemovesAnObsoleteComposeDefinition(t *testing.T) {
+	a, docker, install := testAgent(t)
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install = %+v", result)
+	}
+	dir := filepath.Join(a.projects, install.Deployment.ID)
+	obsolete := composePath(dir, 2)
+	saved := filepath.Join(dir, "candidate-for-test")
+	blocker := filepath.Join(obsolete, "block-unlink")
+	docker.failChange = 2
+	docker.onFailedUp = func() {
+		if err := os.Rename(obsolete, saved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(obsolete, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(blocker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change := install
+	change.OperationID, change.Type, change.Deployment.Generation = "op_config", "apply_config", 2
+	if result := runTask(t, a, change); result.Success || result.ErrorCode != "PORT_CONFLICT" {
+		t.Fatalf("failed configuration = %+v", result)
+	}
+	for _, path := range []string{blocker, obsolete} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(saved, obsolete); err != nil {
+		t.Fatal(err)
+	}
+	// Acknowledgement does not make an obsolete file part of the active release.
+	record := a.store.load(install.Deployment.ID)
+	record.Operation.Reported = true
+	if err := a.store.store(record); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := openJournal(a.store.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store = journal
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	a.runtime = stopAfterRecovery{composeRuntime: docker, stop: stop}
+	a.operations(ctx)
+	if _, err := os.Stat(obsolete); !os.IsNotExist(err) {
+		t.Fatalf("obsolete candidate definition survived Agent recovery: %v", err)
+	}
+	if _, err := os.Stat(composePath(dir, 1)); err != nil {
+		t.Fatalf("active Compose definition was lost: %v", err)
+	}
+}
+
 func TestReceiptSurvivesRestartAndFencesReplays(t *testing.T) {
 	a, docker, install := testAgent(t)
 	if result := runTask(t, a, install); !result.Success || result.Report.State != "running" {

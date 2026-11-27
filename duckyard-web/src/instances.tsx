@@ -1,7 +1,7 @@
 import { Activity, ChevronRight, CircleDot, Play, RotateCcw, RotateCw, Square, Trash2 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, dateTime, key, missing, pending, title, useQuery, write } from './api'
-import type { Accepted, Host, Instance, LogLine, Operation, OperationEvent, Resources } from './api'
+import type { Accepted, Host, Instance, LogLine, Operation, OperationEvent, Resources, ServiceReport } from './api'
 import { ConfigInput, DetailLink, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest, isSecret } from './config'
 import type { Config, ConfigField, ConfigValue } from './config'
@@ -93,6 +93,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable }: {
         <DeploymentTrace instance={instance} operation={operation.data} operationStatus={operationStatus} host={host} stale={stale} />
         {operation.error && <Notice retry={operation.retry}>{operation.error}</Notice>}
         {operationID && <OperationPanel id={operationID} operation={operation.data} summary />}
+        {!!instance.services?.length && <InstanceServices services={instance.services} stale={stale} />}
         <div className="two-panels overview-panels">
           <Panel heading="Deployment">
             <dl className="key-values">
@@ -151,6 +152,33 @@ function DeploymentTrace({ instance, operation, operationStatus, host, stale }: 
       <small>{stale ? 'Last reported health' : 'Health'} · {title(instance.health)}</small>
     </div>
   </section>
+}
+
+function InstanceServices({ services, stale }: { services: ServiceReport[]; stale: boolean }) {
+  const [page, setPage] = useState(0)
+  const pageSize = 50
+  const pageCount = Math.ceil(services.length / pageSize)
+  const currentPage = Math.min(page, pageCount - 1)
+  const first = currentPage * pageSize
+  const last = Math.min(first + pageSize, services.length)
+  return <Panel heading="Services">
+    {pageCount > 1 && <div className="service-pages">
+      <small aria-live="polite">{first + 1}–{last} of {services.length} services</small>
+      <button type="button" className="button" aria-label="Previous services" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</button>
+      <button type="button" className="button" aria-label="Next services" disabled={currentPage + 1 === pageCount} onClick={() => setPage(currentPage + 1)}>Next</button>
+    </div>}
+    <dl className="key-values">
+      {services.slice(first, last).map((service) => <div key={service.service}>
+        <dt><code>{service.service}</code>{service.init && <small>Initialization task</small>}</dt>
+        <dd>
+          <Status value={service.state} />
+          {service.health && service.health !== 'unknown' && <small>Health · {title(service.health)}</small>}
+          {service.exitCode !== undefined && <small>Exit code {service.exitCode}</small>}
+        </dd>
+      </div>)}
+    </dl>
+    {stale && <p className="inline-empty">Last reported by the agent.</p>}
+  </Panel>
 }
 
 function InstanceResources({ path, stale }: { path: string; stale: boolean }) {
@@ -273,6 +301,7 @@ function OperationPanel({ id, operation, summary = false }: { id: string; operat
   const events = useQuery<OperationEvent[] | null>(`/operations/${key(id)}/events`, operation && !pending(operation.status) ? 0 : 1600)
   const history = events.data ?? []
   const visible = summary ? history.slice(-4) : history
+  const failure = operation?.failure ?? history.at(-1)?.failure
   return <Panel heading={summary ? 'Latest operation' : 'Operation events'} className="operation-panel"
     action={summary && <DetailLink href={`#/operations/${key(id)}`}>View operation</DetailLink>}>
     {operation && <div className="operation-summary">
@@ -280,6 +309,15 @@ function OperationPanel({ id, operation, summary = false }: { id: string; operat
       {operation.phase && operation.phase !== operation.status && <small>{title(operation.phase)}</small>}
     </div>}
     {operation?.error && <Notice>{operation.error}{operation.errorCode && <> <code>{operation.errorCode}</code></>}</Notice>}
+    {failure && <div className="operation-failure">
+      <dl className="key-values">
+        <div><dt>Service</dt><dd><code>{failure.service}</code></dd></div>
+        <div><dt>Phase</dt><dd>{title(failure.phase)}</dd></div>
+        <div><dt>Reason</dt><dd>{title(failure.reason)}</dd></div>
+        {failure.exitCode !== undefined && <div><dt>Exit code</dt><dd>{failure.exitCode}</dd></div>}
+      </dl>
+      {failure.diagnostic && <pre>{failure.diagnostic}</pre>}
+    </div>}
     {events.error && <Notice retry={events.retry}>{events.error}</Notice>}
     {events.data === undefined && !events.error && <Loading label="Loading operation events…" />}
     {events.data !== undefined && (visible.length ? <ol className="events">

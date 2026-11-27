@@ -68,6 +68,7 @@ export interface Instance {
   desiredState: string
   observedState: string
   health: string
+  services?: ServiceReport[]
   currentReleaseId: string
   revision: number
   config: Config | null
@@ -77,6 +78,22 @@ export interface Instance {
   operationStatus?: string
   endpointPort?: number
   updatedAt: string
+}
+
+export interface ServiceReport {
+  service: string
+  init?: boolean
+  state: string
+  health?: string
+  exitCode?: number
+}
+
+interface OperationFailure {
+  service: string
+  phase: string
+  reason: string
+  exitCode?: number
+  diagnostic?: string
 }
 
 export interface Operation {
@@ -89,6 +106,7 @@ export interface Operation {
   phase: string
   errorCode?: string
   error?: string
+  failure?: OperationFailure
   createdAt: string
   startedAt?: string
   finishedAt?: string
@@ -98,6 +116,7 @@ export interface OperationEvent {
   deploymentGeneration: number
   phase: string
   message?: string
+  failure?: OperationFailure
   at: string
 }
 

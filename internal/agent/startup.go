@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sort"
@@ -78,7 +79,7 @@ func managedContainers(plan apppackage.Plan, containers []container) map[string]
 	return byService
 }
 
-func managedServiceHealth(c container, check *apppackage.Healthcheck) string {
+func containerHealth(c container, check *apppackage.Healthcheck) string {
 	if c.State == "running" && c.Health == "" && check != nil && !check.Disable {
 		// A running row can reach Compose before the Engine's first health status.
 		return "starting"
@@ -89,7 +90,6 @@ func managedServiceHealth(c container, check *apppackage.Healthcheck) string {
 func serviceReports(plan apppackage.Plan, containers []container) []model.ServiceReport {
 	byService := managedContainers(plan, containers)
 	names := plan.ServiceNames()
-	managedStartup := plan.HasStartupDependencies()
 	reports := make([]model.ServiceReport, 0, len(names))
 	for _, name := range names {
 		service := plan.Compose.Services[name]
@@ -113,11 +113,7 @@ func serviceReports(plan apppackage.Plan, containers []container) []model.Servic
 			default:
 				report.State = "unknown"
 			}
-			health := c.Health
-			if managedStartup {
-				health = managedServiceHealth(c, service.Healthcheck)
-			}
-			switch health {
+			switch health := containerHealth(c, service.Healthcheck); health {
 			case "starting", "healthy", "unhealthy":
 				report.Health = health
 			}
@@ -154,6 +150,87 @@ func managedContainerState(plan apppackage.Plan, containers []container) (string
 	default:
 		return "running", "unknown"
 	}
+}
+
+func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record deploymentRecord) (*partialStartup, error) {
+	previous := record.Runtime
+	if !previous.Plan.HasStartupDependencies() {
+		return nil, nil
+	}
+	containers, err := a.runtime.containers(ctx, dir, record.Deployment.ComposeProject, previous.Generation)
+	if err != nil {
+		return nil, err
+	}
+	byService := managedContainers(previous.Plan, containers)
+	partial := &partialStartup{Running: make(map[string]bool)}
+	complete := true
+	for name, service := range previous.Plan.Compose.Services {
+		c := byService[name]
+		switch {
+		case service.Init:
+			complete = complete && c.State == "exited" && c.ExitCode == 0
+		case c.State == "running":
+			partial.Running[name] = true
+		default:
+			complete = false
+		}
+	}
+	if complete {
+		return nil, nil
+	}
+	return partial, nil
+}
+
+func (a *agent) restorePartialStartup(ctx context.Context, dir, project string, restore *recipe, partial *partialStartup) error {
+	containers, err := a.runtime.containers(ctx, dir, project, restore.Generation)
+	if err != nil {
+		return err
+	}
+	byService := managedContainers(restore.Plan, containers)
+	command := func(args ...string) error {
+		_, err := a.runtime.compose(ctx, dir, project, restore.Generation, args...)
+		return err
+	}
+	var restoreErr error
+	for _, name := range residentServices(restore.Plan) {
+		if _, exists := byService[name]; !exists || partial.Running[name] {
+			continue
+		}
+		if err := command("stop", name); err != nil {
+			restoreErr = errors.Join(restoreErr, err)
+			continue
+		}
+		// Restore the old definition without starting a suspended or gated service.
+		if err := command("up", "--no-start", "--no-deps", "--no-build", "--pull", "missing", name); err != nil {
+			restoreErr = errors.Join(restoreErr, err)
+		}
+	}
+	// A prerequisite can already have been unhealthy while its dependent was
+	// running. Restore that dependent's old definition even in that state.
+	for _, name := range startupOrder(restore.Plan) {
+		if partial.Running[name] {
+			if err := command("up", "--detach", "--no-deps", "--no-build", "--pull", "missing", name); err != nil {
+				restoreErr = errors.Join(restoreErr, err)
+			}
+		}
+	}
+	return restoreErr
+}
+
+func (p partialStartup) restored(services []model.ServiceReport) bool {
+	for _, service := range services {
+		if service.Init {
+			continue
+		}
+		if p.Running[service.Service] {
+			if service.State != "running" {
+				return false
+			}
+		} else if service.State != "pending" && service.State != "created" && service.State != "stopped" {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *agent) reconcileStartup(ctx context.Context, dir string, record *deploymentRecord, candidate *recipe, mode startupMode) (*startupFailure, error) {
@@ -278,7 +355,7 @@ func (a *agent) awaitService(ctx context.Context, dir, project string, candidate
 		c := managedContainers(candidate.Plan, containers)[name]
 		switch c.State {
 		case "running":
-			health := managedServiceHealth(c, check)
+			health := containerHealth(c, check)
 			if condition == apppackage.ServiceStarted || (condition == apppackage.ServiceHealthy && health == "healthy") {
 				return nil
 			}

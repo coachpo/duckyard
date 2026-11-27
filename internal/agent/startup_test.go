@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -14,27 +15,30 @@ import (
 
 type startupDocker struct {
 	testDocker
-	running      map[string]container
-	calls        []string
-	readyChecks  int
-	consecutive  int
-	jobFailure   int
-	afterUp      func(string)
-	runtimeError string
-	inspected    []string
+	running         map[string]container
+	calls           []string
+	readyChecks     int
+	consecutive     int
+	jobFailure      int
+	afterUp         func(string)
+	applyGeneration map[string]int64
+	runtimeError    string
+	inspected       []string
 }
 
-func (d *startupDocker) compose(_ context.Context, _, _ string, _ int64, args ...string) ([]byte, error) {
+func (d *startupDocker) compose(_ context.Context, _, _ string, generation int64, args ...string) ([]byte, error) {
 	service := args[len(args)-1]
 	d.calls = append(d.calls, strings.Join(args, " "))
 	switch args[0] {
 	case "up", "restart":
 		current := container{ID: fmt.Sprintf("%s-%d", service, len(d.calls)), Name: "project-" + service + "-1", Service: service, State: "running"}
-		switch service {
-		case "db":
+		switch {
+		case slices.Contains(args, "--no-start"):
+			current.State = "created"
+		case service == "db":
 			current.Health = "starting"
 			d.consecutive = 0
-		case "setup", "migrate":
+		case service == "setup" || service == "migrate":
 			if d.running["db"].Health != "healthy" {
 				return nil, errors.New("test reached job before the database was healthy")
 			}
@@ -42,7 +46,7 @@ func (d *startupDocker) compose(_ context.Context, _, _ string, _ int64, args ..
 			if service == "migrate" {
 				current.ExitCode = d.jobFailure
 			}
-		case "web":
+		case service == "web":
 			if d.running["db"].Health != "healthy" || d.running["migrate"].State != "exited" || d.running["migrate"].ExitCode != 0 {
 				return nil, errors.New("test reached app before the dependencies completed")
 			}
@@ -53,11 +57,17 @@ func (d *startupDocker) compose(_ context.Context, _, _ string, _ int64, args ..
 			}
 		}
 		d.running[service] = current
+		if d.applyGeneration != nil {
+			d.applyGeneration[service] = generation
+		}
 		if d.afterUp != nil {
 			d.afterUp(service)
 		}
 	case "stop":
 		for name, c := range d.running {
+			if len(args) > 1 && !slices.Contains(args[1:], name) {
+				continue
+			}
 			c.State, c.Health = "exited", ""
 			d.running[name] = c
 		}
@@ -90,13 +100,13 @@ func (d *startupDocker) containerError(_ context.Context, _, id string) string {
 }
 
 type pendingHealthRuntime struct {
-	*startupDocker
+	composeRuntime
 	service      string
 	observations int
 }
 
 func (d *pendingHealthRuntime) containers(ctx context.Context, dir, project string, generation int64) ([]container, error) {
-	rows, err := d.startupDocker.containers(ctx, dir, project, generation)
+	rows, err := d.composeRuntime.containers(ctx, dir, project, generation)
 	for i := range rows {
 		if c := &rows[i]; c.Service == d.service && c.State == "running" {
 			d.observations++
@@ -194,7 +204,7 @@ func TestManagedStartupWaitsForDeclaredHealthStatus(t *testing.T) {
 			service := task.Plan.Compose.Services[name]
 			service.Healthcheck = &apppackage.Healthcheck{Test: []string{"CMD", "check"}}
 			task.Plan.Compose.Services[name] = service
-			pending := &pendingHealthRuntime{startupDocker: docker, service: name}
+			pending := &pendingHealthRuntime{composeRuntime: docker, service: name}
 			a.runtime = pending
 
 			result := runTask(t, a, task)
@@ -220,12 +230,36 @@ func TestManagedStartupWaitsForDeclaredHealthStatus(t *testing.T) {
 	}
 }
 
+func TestPlainStartupWaitsForDeclaredHealthStatus(t *testing.T) {
+	a, docker, task := testAgent(t)
+	service := task.Plan.Compose.Services["web"]
+	service.Healthcheck = &apppackage.Healthcheck{Test: []string{"CMD", "check"}}
+	task.Plan.Compose.Services["web"] = service
+	pending := &pendingHealthRuntime{composeRuntime: docker, service: "web"}
+	a.runtime = pending
+
+	result := runTask(t, a, task)
+	if !result.Success || result.Report == nil || result.Report.Health != "healthy" || pending.observations < 2 {
+		t.Fatalf("install settled before declared healthcheck: success=%t report=%+v observations=%d", result.Success, result.Report, pending.observations)
+	}
+	if report := serviceReportFor(t, result.Report, "web"); report.Health != "healthy" {
+		t.Fatalf("service report did not reflect the declared healthcheck: %+v", report)
+	}
+
+	pending.observations = 0
+	record := a.store.load(task.Deployment.ID)
+	report, _ := a.inspect(t.Context(), a.projects, record, record.Runtime)
+	if report == nil || report.State != "running" || report.Health != "starting" || serviceReportFor(t, report, "web").Health != "starting" {
+		t.Fatalf("pending declared healthcheck was not reported as starting: %+v", report)
+	}
+}
+
 func TestManagedStartupStillRejectsMissingInheritedHealthcheck(t *testing.T) {
 	a, docker, task := testStartup(t)
 	db := task.Plan.Compose.Services["db"]
 	db.Healthcheck = nil
 	task.Plan.Compose.Services["db"] = db
-	a.runtime = &pendingHealthRuntime{startupDocker: docker, service: "db"}
+	a.runtime = &pendingHealthRuntime{composeRuntime: docker, service: "db"}
 
 	result := runTask(t, a, task)
 	if result.Success || result.Failure == nil || result.Failure.Service != "db" ||
@@ -263,6 +297,122 @@ func TestManagedStartupReportsAndRetriesTheFailedJob(t *testing.T) {
 	if !result.Success || docker.running["setup"].ID != setupID || docker.running["migrate"].ID == failedID ||
 		!slices.Contains(docker.calls, "up --detach --no-deps --no-build --pull missing --force-recreate migrate") {
 		t.Fatalf("retry = %#v, calls %v", result, docker.calls)
+	}
+}
+
+func TestManagedConfigRollbackRestoresPartialDeployment(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		dbRunning        bool
+		interrupt        bool
+		priorDBUnhealthy bool
+	}{
+		{name: "partial deployment with pruned init dependency", dbRunning: true},
+		{name: "partial deployment after Agent restart", dbRunning: true, interrupt: true},
+		{name: "no running residents after Agent restart", interrupt: true},
+		{name: "unhealthy running dependency", dbRunning: true, priorDBUnhealthy: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a, docker, install := testStartup(t)
+			docker.readyChecks = 1
+			docker.jobFailure = 23
+			docker.applyGeneration = make(map[string]int64)
+			original, candidate := "original", "candidate"
+			db := install.Plan.Compose.Services["db"]
+			db.Environment = map[string]apppackage.EnvValue{"APP_CONFIG": {Literal: &original}}
+			install.Plan.Compose.Services["db"] = db
+			install.Plan.Compose.Services["aux"] = apppackage.Service{Image: db.Image, Restart: db.Restart}
+			client := install.Plan.Compose.Services["aux"]
+			client.Environment = db.Environment
+			client.DependsOn = apppackage.Dependencies{"setup": {Condition: apppackage.ServiceCompletedSuccessfully}}
+			if test.priorDBUnhealthy {
+				client.DependsOn["db"] = apppackage.Dependency{Condition: apppackage.ServiceHealthy}
+			}
+			install.Plan.Compose.Services["client"] = client
+			if result := runTask(t, a, install); result.ErrorCode != "HEALTH_CHECK_FAILED" ||
+				result.Failure == nil || result.Failure.Service != "migrate" {
+				t.Fatalf("expected partial installation, got %+v", result)
+			}
+			for _, service := range []string{"aux", "client", "db"} {
+				if service != "aux" && test.dbRunning {
+					continue
+				}
+				c := docker.running[service]
+				c.State, c.Health = "exited", ""
+				docker.running[service] = c
+			}
+			markDBUnhealthy := func() {
+				db := docker.running["db"]
+				db.Health = "unhealthy"
+				docker.running["db"] = db
+			}
+			if test.priorDBUnhealthy {
+				markDBUnhealthy()
+			}
+			oldMigration := docker.running["migrate"].ID
+			update := install
+			update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
+			update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
+			db.Environment = map[string]apppackage.EnvValue{"APP_CONFIG": {Literal: &candidate}}
+			update.Plan.Compose.Services["db"] = db
+			client.Environment = db.Environment
+			update.Plan.Compose.Services["client"] = client
+			var candidateMigration string
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			docker.afterUp = func(service string) {
+				if service == "db" && test.priorDBUnhealthy && docker.applyGeneration[service] == 1 {
+					markDBUnhealthy()
+				}
+				if service == "client" && test.dbRunning && docker.applyGeneration[service] == 1 && docker.applyGeneration["db"] != 1 {
+					t.Error("rollback applied the client before its database")
+				}
+				if service != "migrate" {
+					return
+				}
+				if candidateMigration != "" {
+					t.Error("rollback or resume reran the failed initialization")
+				}
+				candidateMigration = docker.running[service].ID
+				if docker.applyGeneration["db"] != 2 || docker.running["aux"].State != "running" {
+					t.Error("candidate did not apply before initialization failed")
+				}
+				if test.interrupt {
+					cancel()
+				} else if !test.priorDBUnhealthy {
+					delete(docker.running, "setup")
+				}
+			}
+			if test.interrupt {
+				if result, err := a.execute(ctx, update); !errors.Is(err, context.Canceled) {
+					t.Fatalf("interrupted configuration returned %+v, %v", result, err)
+				}
+				journal, err := openJournal(a.store.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.store = journal
+			}
+			result := runTask(t, a, update)
+			failure := result.Failure
+			if result.Success || result.ErrorCode != "HEALTH_CHECK_FAILED" || failure == nil ||
+				failure.Service != "migrate" || failure.ExitCode == nil || *failure.ExitCode != 23 {
+				t.Fatalf("configuration failure should survive rollback, got code=%q failure=%+v client generation=%d", result.ErrorCode, failure, docker.applyGeneration["client"])
+			}
+			for _, service := range []string{"aux", "client", "db"} {
+				wantRunning := service != "aux" && test.dbRunning
+				if docker.applyGeneration[service] != 1 || (docker.running[service].State == "running") != wantRunning {
+					t.Fatalf("rollback did not restore %s definition and state: generation=%v, container=%+v", service, docker.applyGeneration[service], docker.running[service])
+				}
+			}
+			if candidateMigration == "" || candidateMigration == oldMigration || docker.running["migrate"].ID != candidateMigration ||
+				serviceReportFor(t, result.Report, "migrate").State != "failed" || serviceReportFor(t, result.Report, "web").State != "pending" {
+				t.Fatalf("rollback did not preserve initialization outcome and gating: %+v", result.Report)
+			}
+			if test.priorDBUnhealthy && serviceReportFor(t, result.Report, "db").Health != "unhealthy" {
+				t.Fatalf("rollback did not preserve the observed unhealthy dependency: %+v", result.Report)
+			}
+		})
 	}
 }
 

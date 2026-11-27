@@ -144,19 +144,46 @@ func (a *agent) execute(ctx context.Context, task model.Task) (model.TaskResult,
 	}
 	record.Operation.Phase = "completed"
 	record.Operation.Result = &result
+	record.Operation.PartialStartup = nil
+	// Keep the removal intent with the result so recovery can finish cleanup.
+	obsolete := slices.Clone(record.ObsoleteCompose)
+	for _, materialized := range []*recipe{previous, change.candidate} {
+		if materialized != nil && (record.Runtime == nil || materialized.Generation != record.Runtime.Generation) &&
+			!slices.Contains(obsolete, materialized.Generation) {
+			obsolete = append(obsolete, materialized.Generation)
+		}
+	}
+	record.ObsoleteCompose = obsolete
 	if err := a.store.store(record); err != nil {
 		return model.TaskResult{}, err
 	}
-	// Remove only materialized definitions. Deployment storage survives all operations.
-	for _, materialized := range []*recipe{previous, change.candidate} {
-		if materialized != nil && (record.Runtime == nil || materialized.Generation != record.Runtime.Generation) {
-			path := composePath(dir, materialized.Generation)
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("could not remove inactive local Compose definition for deployment %s", record.Deployment.ID)
-			}
+	a.removeObsoleteCompose(record)
+	return result, nil
+}
+
+func (a *agent) removeObsoleteCompose(record deploymentRecord) {
+	if len(record.ObsoleteCompose) == 0 {
+		return
+	}
+	dir := filepath.Join(a.projects, record.Deployment.ID)
+	var remaining []int64
+	for _, generation := range record.ObsoleteCompose {
+		if err := os.Remove(composePath(dir, generation)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("could not remove inactive local Compose definition for deployment %s", record.Deployment.ID)
+			remaining = append(remaining, generation)
 		}
 	}
-	return result, nil
+	if len(remaining) == len(record.ObsoleteCompose) {
+		return
+	}
+	if err := syncDirectory(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("could not persist inactive Compose definition removal for deployment %s", record.Deployment.ID)
+		return
+	}
+	record.ObsoleteCompose = remaining
+	if err := a.store.store(record); err != nil {
+		log.Printf("could not record Compose definition removal for deployment %s", record.Deployment.ID)
+	}
 }
 
 func failedResult(result model.TaskResult, code string) model.TaskResult {
@@ -241,6 +268,15 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 				return change, nil
 			}
 		}
+		if task.Type == "apply_config" && task.DesiredState == "running" && record.Runtime != nil {
+			// Record the original running residents before applying the candidate.
+			partial, err := a.snapshotPartialStartup(work, dir, *record)
+			if err != nil {
+				change.code = classifyDockerError(err, "COMPOSE_FAILED")
+				return change, nil
+			}
+			record.Operation.PartialStartup = partial
+		}
 	}
 
 	if phase != "checking_health" {
@@ -305,7 +341,7 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		}
 	}
 	var verified bool
-	change.report, verified = a.verify(ctx, dir, *record, candidate, task.DesiredState)
+	change.report, verified = a.verify(ctx, dir, *record, candidate, task.DesiredState, nil)
 	if verified {
 		return change, nil
 	}
@@ -384,7 +420,9 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 			err = command(args...)
 		}
 	default:
-		if restore.Plan.HasStartupDependencies() {
+		if partial := record.Operation.PartialStartup; partial != nil {
+			err = a.restorePartialStartup(rollback, dir, d.ComposeProject, restore, partial)
+		} else if restore.Plan.HasStartupDependencies() {
 			failure, err := a.reconcileStartup(rollback, dir, &record, restore, startupRestore)
 			if failure != nil || err != nil {
 				return nil, "ROLLBACK_FAILED"
@@ -396,14 +434,14 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	if err != nil {
 		return nil, "ROLLBACK_FAILED"
 	}
-	report, verified := a.verify(ctx, dir, record, restore, desired)
+	report, verified := a.verify(ctx, dir, record, restore, desired, record.Operation.PartialStartup)
 	if !verified {
 		return report, "ROLLBACK_FAILED"
 	}
 	return report, record.Operation.Failure
 }
 
-func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string) (*model.InstanceReport, bool) {
+func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string, partial *partialStartup) (*model.InstanceReport, bool) {
 	startup, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
 	var observed *model.InstanceReport
@@ -411,8 +449,12 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 		report, present := a.inspect(startup, dir, record, candidate)
 		if report != nil {
 			observed = report
-			switch desired {
-			case "running":
+			switch {
+			case partial != nil:
+				if partial.restored(report.Services) {
+					return report, true
+				}
+			case desired == "running":
 				if report.State == "running" && report.Health != "starting" {
 					if candidate.Plan.Health == nil {
 						return report, true
@@ -426,11 +468,11 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 						report.Health = "unhealthy"
 					}
 				}
-			case "stopped":
+			case desired == "stopped":
 				if report.State == "stopped" {
 					return report, true
 				}
-			case "uninstalled":
+			case desired == "uninstalled":
 				if report.State == "stopped" && !present {
 					return report, true
 				}

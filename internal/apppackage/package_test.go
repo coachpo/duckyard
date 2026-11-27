@@ -235,6 +235,56 @@ func TestStaticPortLayoutWithRequiredConfiguration(t *testing.T) {
 	}
 }
 
+func TestPackageValidatesPortDefaultsWithRequiredConfiguration(t *testing.T) {
+	app := strings.Replace(baseApp, "  health:", `    - key: TARGET_PORT
+      label: Container port
+      type: integer
+      default: 80
+    - key: BIND_ADDRESS
+      label: Bind address
+      type: string
+      default: 127.0.0.1
+  health:`, 1)
+	compose := strings.Replace(baseCompose, "${HOST_PORT}:80", "${BIND_ADDRESS}:${HOST_PORT}:${TARGET_PORT}", 1)
+	if _, err := Parse([]byte(app), []byte(compose)); err != nil {
+		t.Fatalf("valid defaults: %v", err)
+	}
+	for _, test := range []struct {
+		name, old, replacement, field string
+	}{
+		{"published port", "default: 8081", "default: 70000", "HOST_PORT"},
+		{"target port", "default: 80\n", "default: 0\n", "TARGET_PORT"},
+		{"bind address", "default: 127.0.0.1", "default: localhost", "BIND_ADDRESS"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := strings.Replace(app, test.old, test.replacement, 1)
+			if _, err := Parse([]byte(invalid), []byte(compose)); err == nil || !strings.Contains(err.Error(), test.field) {
+				t.Fatalf("invalid default for %s was not reported: %v", test.field, err)
+			}
+		})
+	}
+}
+
+func TestSnapshotStillAcceptsExplicitOverrideOfStoredPortDefault(t *testing.T) {
+	p, err := Parse([]byte(baseApp), []byte(baseCompose))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, compose := p.Source()
+	app = bytes.Replace(app, []byte(`"default":8081`), []byte(`"default":70000`), 1)
+	p, err = ParseSnapshot(app, compose)
+	if err != nil {
+		t.Fatalf("existing snapshot could not be reopened: %v", err)
+	}
+	plan, err := p.Prepare(map[string]any{"API_TOKEN": "test", "HOST_PORT": 8082})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port := plan.Compose.Services["web"].Ports[0].Published; port != 8082 {
+		t.Errorf("published port = %d, want explicit override 8082", port)
+	}
+}
+
 func TestVariablePortCollisionIsCheckedWhenPreparing(t *testing.T) {
 	app := strings.Replace(baseApp, "  health:", `    - key: OTHER_PORT
       label: Secondary port
