@@ -77,7 +77,7 @@ DUCKYARD_PUBLISH=0.0.0.0:8443
 DUCKYARD_TLS_NAMES=homelab.home.arpa
 ```
 
-`DUCKYARD_IMAGE` 默认为 `latest`。`DUCKYARD_PUBLISH` 默认只发布到 Host 回环 `127.0.0.1:8443`，同机 Agent 可用 `https://localhost:8443` 连接。远程注册时改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 等 Host 防火墙规则，需要限制来源时按 Docker 的防火墙文档另行配置。
+`DUCKYARD_IMAGE` 默认为跟随 main 分支的 `edge`，需要固定版本时改为版本或 `sha-<短哈希>` 标签。`DUCKYARD_PUBLISH` 默认只发布到 Host 回环 `127.0.0.1:8443`，同机 Agent 可用 `https://localhost:8443` 连接。远程注册时改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 等 Host 防火墙规则，需要限制来源时按 Docker 的防火墙文档另行配置。
 
 ```sh
 docker compose up -d
