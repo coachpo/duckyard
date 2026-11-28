@@ -77,6 +77,7 @@ export interface Instance {
   operationId?: string
   operationStatus?: string
   ports?: PublishedPort[]
+  pendingPorts?: PublishedPort[]
   updatedAt: string
 }
 
@@ -88,9 +89,12 @@ export interface PublishedPort {
   protocol: string
 }
 
-export function hostPorts(apps: Instance[]) {
-  return apps.flatMap((app) => (app.ports ?? []).map((port) => ({ ...port, instance: app.id })))
-    .sort((a, b) => a.published - b.published || a.protocol.localeCompare(b.protocol))
+export function hostPorts(apps: Instance[], includePending = false) {
+  return apps.flatMap((app) => {
+    const current = app.ports ?? []
+    const ports = includePending ? current.concat(app.pendingPorts ?? []) : current
+    return ports.map((port) => ({ ...port, instance: app.id }))
+  }).sort((a, b) => a.published - b.published || a.protocol.localeCompare(b.protocol))
 }
 
 export interface ServiceReport {

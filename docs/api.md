@@ -33,7 +33,9 @@ Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 
 
 配置更新提交非空补丁和当前修订号。省略的字段保留原值，包括 Secret。修订冲突时须重新读取实例，不可变字段仅可在安装时设置。初始修订为 1，后续更新只有执行成功才切换当前 Release 并递增修订。包定义与敏感值的处理见[配置与敏感值](app-package.md#配置与敏感值)。
 
-同一 Host 上，未完成卸载的实例按端口和协议保留其当前 Release 发布的宿主机端口，停止或安装失败的实例同样保留；排队或执行中的变更还保留目标 Release 的端口。两种允许的监听地址相互重叠，因此保留不区分地址。安装或配置更新要发布已被保留的端口时，返回 `409 PORT_CONFLICT`，`detail` 指明占用的实例，不创建实例或 Operation。Server 看不到 Host 上不受 Duckyard 管理的进程，这类占用要到 Docker 绑定时才发现，Operation 以 `PORT_CONFLICT` 失败。实例详情的 `ports` 列出当前 Release 的全部宿主机端口绑定。
+同一 Host 上，未完成卸载的实例按端口和协议保留其当前 Release 发布的宿主机端口，停止或安装失败的实例同样保留。排队或执行中的配置更新还保留目标 Release 的端口。两种允许的监听地址相互重叠，因此保留不区分地址。安装或配置更新要发布已被保留的端口时，返回 `409 PORT_CONFLICT`，`detail` 指明占用的实例，不创建实例或 Operation。Server 看不到 Host 上不受 Duckyard 管理的进程，这类占用要到 Docker 绑定时才发现，Operation 以 `PORT_CONFLICT` 失败。
+
+实例详情和列表的 `ports` 列出当前 Release 的全部宿主机端口绑定。目标 Release 与当前 Release 不同时，`pendingPorts` 列出排队或执行中的目标 Release 的绑定。成功后以新 Release 的端口作为 `ports`，失败后仍以原 Release 为准。
 
 期望状态、最近观测、应用健康和最近一次操作结果各有含义。任务失败时，实例仍可能健康运行。判断观测是否新鲜，须结合所属 Host 的连接和运行时状态。实例日志是周期采集的近期快照，可用 SSE 跟随更新。Operation 的事件流会在任务进入终态后关闭。[日志和任务事件接口](../internal/server/telemetry.go)
 

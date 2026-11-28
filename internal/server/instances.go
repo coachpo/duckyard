@@ -131,7 +131,8 @@ func applyRelease(i *model.Instance, rel release) {
 	}
 	i.CurrentReleaseID = rel.ID
 	i.Revision = rel.Revision
-	i.Ports = nil
+	// A stored empty list distinguishes a Release without bindings from an older instance record.
+	i.Ports = []model.PublishedPort{}
 	for name, service := range rel.Plan.Compose.Services {
 		for _, port := range service.Ports {
 			i.Ports = append(i.Ports, model.PublishedPort{Service: name, Port: port})
@@ -146,6 +147,10 @@ type hostPort struct {
 	number   int
 	protocol string
 }
+
+const releaseBindings = `
+	CROSS JOIN json_each(CAST(r.body AS TEXT),'$.plan.compose.services') service
+	CROSS JOIN json_each(service.value,'$.ports') binding`
 
 // checkHostPorts rejects a plan that publishes a port another instance on the
 // Host still reserves. Stopped and failed instances keep their ports so they can
@@ -162,38 +167,28 @@ func checkHostPorts(tx *sql.Tx, hostID, instanceID string, plan apppackage.Plan)
 	if len(wanted) == 0 {
 		return nil
 	}
-	type reservation struct {
-		instanceID string
-		release    release
-	}
-	rows, err := tx.Query(`SELECT r.instance_id, r.body FROM releases r
-		JOIN instances i ON i.id=r.instance_id
-		JOIN deployments d ON d.instance_id=i.id
-		WHERE d.host_id=? AND i.id<>? AND i.retired=0 AND (
-			r.id=json_extract(CAST(i.body AS TEXT),'$.currentReleaseId')
-			OR r.id IN (SELECT release_id FROM operations WHERE instance_id=i.id AND status IN ('queued','running')))
-		ORDER BY r.instance_id`, hostID, instanceID)
-	reservations, err := collectRows(rows, err, func(row scanner) (reservation, error) {
-		var r reservation
-		var body []byte
-		if err := row.Scan(&r.instanceID, &body); err != nil {
-			return r, err
-		}
-		return r, decode(body, &r.release)
-	})
+	rows, err := tx.Query(`SELECT i.id, json_extract(binding.value,'$.published'), json_extract(binding.value,'$.protocol')
+		FROM deployments d
+		JOIN instances i ON i.id=d.instance_id
+		LEFT JOIN operations o ON o.id=json_extract(CAST(i.body AS TEXT),'$.operationId')
+		JOIN releases r ON r.id IN (`+currentReleaseID+`, `+pendingReleaseID+`)`+releaseBindings+`
+		WHERE d.host_id=? AND i.id<>? AND i.retired=0
+		ORDER BY i.id, 2, 3`, hostID, instanceID)
 	if err != nil {
 		return err
 	}
-	for _, r := range reservations {
-		for _, service := range r.release.Plan.Compose.Services {
-			for _, port := range service.Ports {
-				if wanted[hostPort{port.Published, port.Protocol}] {
-					return issue(409, "PORT_CONFLICT", fmt.Sprintf("Port %d/%s on this Host is reserved by instance %s.", port.Published, port.Protocol, r.instanceID))
-				}
-			}
+	defer rows.Close()
+	for rows.Next() {
+		var holder string
+		var port hostPort
+		if err := rows.Scan(&holder, &port.number, &port.protocol); err != nil {
+			return err
+		}
+		if wanted[port] {
+			return issue(409, "PORT_CONFLICT", fmt.Sprintf("Port %d/%s on this Host is reserved by instance %s.", port.number, port.protocol, holder))
 		}
 	}
-	return nil
+	return rows.Err()
 }
 
 func configError() error {
@@ -304,17 +299,39 @@ func saveEvent(tx *sql.Tx, op model.Operation, phase, message string) error {
 	return err
 }
 
-const instanceView = `SELECT i.body, COALESCE(o.status,'') FROM instances i
+const currentReleaseID = `json_extract(CAST(i.body AS TEXT),'$.currentReleaseId')`
+
+const pendingReleaseID = `CASE WHEN o.status IN ('queued','running') AND o.release_id<>` + currentReleaseID + ` THEN o.release_id END`
+
+const releaseBindingsJSON = `SELECT json_group_array(json_set(binding.value,'$.service',service.key)
+	ORDER BY json_extract(binding.value,'$.published'), json_extract(binding.value,'$.protocol'), service.key)
+	FROM releases r` + releaseBindings + ` WHERE r.id=`
+
+const instanceView = `SELECT i.body, COALESCE(o.status,''),
+	CASE WHEN json_type(CAST(i.body AS TEXT),'$.ports') IS NULL THEN (` + releaseBindingsJSON + currentReleaseID + `) END,
+	(` + releaseBindingsJSON + pendingReleaseID + `)
+	FROM instances i
 	LEFT JOIN operations o ON o.id=json_extract(CAST(i.body AS TEXT),'$.operationId')`
 
 func scanInstanceView(row scanner) (model.Instance, error) {
 	var i model.Instance
-	var body []byte
+	var body, ports, pendingPorts []byte
 	var status string
-	if err := row.Scan(&body, &status); err != nil {
+	if err := row.Scan(&body, &status, &ports, &pendingPorts); err != nil {
 		return i, err
 	}
 	if err := decode(body, &i); err != nil {
+		return i, err
+	}
+	if ports != nil {
+		if err := decode(ports, &i.Ports); err != nil {
+			return i, err
+		}
+	}
+	if len(i.Ports) == 0 {
+		i.Ports = nil
+	}
+	if err := decode(pendingPorts, &i.PendingPorts); err != nil {
 		return i, err
 	}
 	i.OperationStatus = status

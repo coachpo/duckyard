@@ -397,6 +397,9 @@ func TestHostPortsStayReservedUntilUninstall(t *testing.T) {
 	install := func(id, host string, port, status int) []byte {
 		t.Helper()
 		in := installRequest{AppID: "whoami", InstanceID: id, HostID: host, Config: map[string]any{"API_TOKEN": "test-value", "HOST_PORT": port}}
+		if id == "second" {
+			in.Config["BIND_ADDRESS"] = "0.0.0.0"
+		}
 		return f.request(f.client, true, http.MethodPost, "/instances", in, "", status)
 	}
 	configure := func(id string, revision int64, port, status int) []byte {
@@ -435,6 +438,10 @@ func TestHostPortsStayReservedUntilUninstall(t *testing.T) {
 	install("second", hostA, 18082, http.StatusAccepted)
 	finish(true)
 	conflict(configure("second", 1, 18081, http.StatusConflict), "first")
+	operations := extract[[]model.Operation](t, f.request(f.client, true, http.MethodGet, "/operations?instanceId=second", nil, "", http.StatusOK))
+	if len(operations) != 1 || operations[0].Type != "install" {
+		t.Fatalf("conflicting requests must not enqueue operations: %+v", operations)
+	}
 
 	// Until the change finishes, either release may hold the ports.
 	configure("first", 1, 18083, http.StatusAccepted)
@@ -444,10 +451,115 @@ func TestHostPortsStayReservedUntilUninstall(t *testing.T) {
 	install("third", hostA, 18083, http.StatusAccepted)
 	finish(true)
 
+	install("failed-install", hostA, 18084, http.StatusAccepted)
+	finish(false)
+	conflict(install("retry", hostA, 18084, http.StatusConflict), "failed-install")
+	f.request(f.client, true, http.MethodDelete, "/instances/failed-install", nil, "", http.StatusAccepted)
+	finish(false)
+	conflict(install("retry", hostA, 18084, http.StatusConflict), "failed-install")
+	f.request(f.client, true, http.MethodDelete, "/instances/failed-install", nil, "", http.StatusAccepted)
+	finish(true)
+	install("retry", hostA, 18084, http.StatusAccepted)
+	finish(true)
+
 	f.request(f.client, true, http.MethodDelete, "/instances/first", nil, "", http.StatusAccepted)
 	conflict(install("fourth", hostA, 18081, http.StatusConflict), "first")
 	finish(true)
 	install("fourth", hostA, 18081, http.StatusAccepted)
+}
+
+func TestHostPortViewsReadCurrentAndPendingReleases(t *testing.T) {
+	f := newFixture(t)
+	host, cert := f.enroll("Host")
+	agent := f.tlsClient(cert)
+	in := installRequest{AppID: "whoami", InstanceID: "ports", HostID: host, Config: map[string]any{"API_TOKEN": "test-value", "HOST_PORT": 18081}}
+	f.request(f.client, true, http.MethodPost, "/instances", in, "", http.StatusAccepted)
+	claim := func() model.Task {
+		t.Helper()
+		return extract[model.Task](t, f.request(agent, false, http.MethodGet, "/agent/operations/next", nil, "", http.StatusOK))
+	}
+	complete := func(task model.Task, success bool) {
+		t.Helper()
+		result := model.TaskResult{Generation: task.Deployment.Generation, Success: success}
+		f.request(agent, false, http.MethodPost, "/agent/operations/"+task.OperationID+"/complete", result, "", http.StatusNoContent)
+	}
+	complete(claim(), true)
+
+	// The instance body from before the port inventory has only the probe's port.
+	if _, err := f.server.store.db.Exec(`UPDATE instances SET body=CAST(json_set(
+		json_remove(CAST(body AS TEXT),'$.ports'),'$.endpointPort',18081) AS BLOB) WHERE id=?`, in.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(current, pending int, wantStatus string) {
+		t.Helper()
+		detail := extract[model.Instance](t, f.request(f.client, true, http.MethodGet, "/instances/ports", nil, "", http.StatusOK))
+		hostViews := extract[[]model.Instance](t, f.request(f.client, true, http.MethodGet, "/hosts/"+host+"/instances", nil, "", http.StatusOK))
+		all := extract[[]model.Instance](t, f.request(f.client, true, http.MethodGet, "/instances", nil, "", http.StatusOK))
+		for endpoint, views := range map[string][]model.Instance{"instance": {detail}, "host": hostViews, "list": all} {
+			if len(views) != 1 || views[0].OperationStatus != wantStatus {
+				t.Fatalf("%s: got %+v, want one %s instance", endpoint, views, wantStatus)
+			}
+			view := views[0]
+			if len(view.Ports) != 1 || view.Ports[0].Published != current {
+				t.Fatalf("%s: got current ports %+v, want %d", endpoint, view.Ports, current)
+			}
+			if pending == 0 && len(view.PendingPorts) != 0 || pending != 0 && (len(view.PendingPorts) != 1 || view.PendingPorts[0].Published != pending) {
+				t.Fatalf("%s: got pending ports %+v, want %d", endpoint, view.PendingPorts, pending)
+			}
+		}
+	}
+	check(18081, 0, "succeeded")
+
+	patch := map[string]any{"expectedRevision": 1, "config": map[string]any{"HOST_PORT": 18082}}
+	f.request(f.client, true, http.MethodPatch, "/instances/ports/config", patch, "", http.StatusAccepted)
+	check(18081, 18082, "queued")
+	task := claim()
+	check(18081, 18082, "running")
+	complete(task, false)
+	check(18081, 0, "failed")
+	f.request(f.client, true, http.MethodPatch, "/instances/ports/config", patch, "", http.StatusAccepted)
+	complete(claim(), true)
+	check(18082, 0, "succeeded")
+	shifted := in
+	shifted.InstanceID = "previous-port"
+	f.request(f.client, true, http.MethodPost, "/instances", shifted, "", http.StatusAccepted)
+}
+
+func TestHostPortReservationsDistinguishTCPAndUDP(t *testing.T) {
+	f := newFixture(t)
+	app := []byte(`apiVersion: homelab.dev/v1
+kind: App
+metadata:
+  id: udp-listener
+  name: UDP listener
+  version: 1.0.0
+spec:
+  runtime:
+    type: docker-compose
+    file: compose.yaml
+`)
+	compose := []byte(`services:
+  listener:
+    image: alpine:3.23.0
+    ports: ['0.0.0.0:18081:53/udp']
+`)
+	p, err := apppackage.Parse(app, compose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server.apps = append(f.server.apps, p)
+	host, _ := f.enroll("Host")
+	tcp := installRequest{AppID: "whoami", InstanceID: "tcp", HostID: host, Config: map[string]any{"API_TOKEN": "test-value", "HOST_PORT": 18081}}
+	f.request(f.client, true, http.MethodPost, "/instances", tcp, "", http.StatusAccepted)
+	udp := installRequest{AppID: "udp-listener", InstanceID: "udp", HostID: host}
+	f.request(f.client, true, http.MethodPost, "/instances", udp, "", http.StatusAccepted)
+
+	udp.InstanceID = "udp-conflict"
+	raw := f.request(f.client, true, http.MethodPost, "/instances", udp, "", http.StatusConflict)
+	problem := extract[apiError](t, raw)
+	if problem.Code != "PORT_CONFLICT" || !strings.Contains(problem.Detail, "18081/udp") {
+		t.Fatalf("expected UDP port conflict: %+v", problem)
+	}
 }
 
 func TestAgentDispatchWaitsForRuntimeRecovery(t *testing.T) {

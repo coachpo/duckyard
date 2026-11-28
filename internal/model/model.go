@@ -56,11 +56,12 @@ type Instance struct {
 	SecretKeys       []string                 `json:"configuredSecrets"`
 	OperationStatus  string                   `json:"operationStatus,omitempty"`
 	OperationID      string                   `json:"operationId,omitempty"`
-	Ports            []PublishedPort          `json:"ports,omitempty"`
+	Ports            []PublishedPort          `json:"ports,omitzero"`
+	PendingPorts     []PublishedPort          `json:"pendingPorts,omitempty"`
 	UpdatedAt        time.Time                `json:"updatedAt"`
 }
 
-// PublishedPort is a host binding in the instance's current release.
+// PublishedPort is a host binding in an instance release.
 type PublishedPort struct {
 	Service string `json:"service"`
 	apppackage.Port

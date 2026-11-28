@@ -189,7 +189,7 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
           <legend className="sr-only">Installation settings</legend>
           <div className="field">
             <label htmlFor="host-target">Target host</label>
-            <select id="host-target" required value={hostId} onChange={(event) => setHostId(event.target.value)}>
+            <select id="host-target" aria-describedby="host-port-hint" required value={hostId} onChange={(event) => setHostId(event.target.value)}>
               <option value="">Select a host</option>
               {hosts.map((host) => <option value={host.id} key={host.id} disabled={host.managementStatus !== 'active'}>
                 {hostName(host, hosts)} · {title(host.connectionStatus)} · {title(host.runtimeStatus)}
@@ -197,6 +197,7 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
               </option>)}
             </select>
             {host && (host.connectionStatus === 'offline' || host.runtimeStatus !== 'ready') && <small>Installation will wait until the agent and Docker are available.</small>}
+            <PortsInUse hostId={hostId} id="host-port-hint" />
             {hostQuery.error && <Notice retry={hostQuery.retry}>{hostQuery.error}</Notice>}
             {hostQuery.data === undefined && !hostQuery.error && <Loading label="Loading hosts…" />}
             {hostQuery.data !== undefined && !hostQuery.error && !eligible.length && <small>No active hosts. {!working && <a className="text-link" href="#/hosts" onClick={onClose}>View hosts</a>}</small>}
@@ -207,7 +208,6 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
             <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
           </div>
           {fields.length > 0 && <fieldset><legend>Configuration</legend>
-            {hostId && fields.some((field) => field.type === 'integer') && <PortsInUse hostId={hostId} />}
             {fields.map((field) => <ConfigInput key={field.key} field={field} value={Object.hasOwn(config, field.key) ? config[field.key] : field.default}
               onChange={(value) => update(field.key, value)} />)}
           </fieldset>}

@@ -709,14 +709,14 @@ browserTest('resource definitions include the value and its capacity or core cou
 })
 
 browserTest('published ports appear on the instance, its Host and the install form', async ({ page, open, handlers }) => {
-  const published = { ...instance, ports: [
+  const published = { ...instance, id: 'w'.repeat(63), ports: [
     { service: 'dns', host: '127.0.0.1', published: 5353, target: 53, protocol: 'udp' },
     { service: 'web', host: '0.0.0.0', published: 8081, target: 80, protocol: 'tcp' },
   ] }
-  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: published }))
+  handlers.set(`GET /instances/${published.id}`, (route) => route.fulfill({ json: published }))
   handlers.set(`GET /hosts/${host.id}/instances`, (route) => route.fulfill({ json: [published] }))
 
-  await open(`instances/${instance.id}`)
+  await open(`instances/${published.id}`)
   const deployment = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Deployment' }) })
   await deployment.getByText('127.0.0.1:5353 → dns:53/udp').waitFor()
   await deployment.getByText('0.0.0.0:8081 → web:80/tcp').waitFor()
@@ -730,7 +730,54 @@ browserTest('published ports appear on the instance, its Host and the install fo
   await page.getByRole('button', { name: /^Install W/ }).click()
   const install = page.getByRole('dialog')
   await install.getByLabel('Target host').selectOption(host.id)
-  await install.getByText(`Ports in use on this host: 5353/udp (${instance.id}), 8081/tcp (${instance.id})`).waitFor()
+  const hint = install.getByText(`Ports in use on this host: 5353/udp (${published.id}), 8081/tcp (${published.id})`)
+  await hint.waitFor()
+  assert.ok(await hint.evaluate((element) => {
+    const dialog = element.closest('dialog').getBoundingClientRect()
+    return element.getBoundingClientRect().right <= dialog.right && element.scrollWidth <= element.clientWidth
+  }), 'port hint fits the dialog at 320px')
+})
+
+browserTest('port hints include pending reservations and omit the current instance', async ({ page, open, handlers }) => {
+  const port = { service: 'web', host: '127.0.0.1', published: 8081, target: 80, protocol: 'tcp' }
+  const current = { ...instance, ports: [{ ...port, published: 8080 }] }
+  const other = { ...instance, id: 'other', operationStatus: 'queued',
+    ports: [port], pendingPorts: [port, { ...port, published: 8082 }] }
+  const available = { ...host, id: 'host_2', name: 'Other host' }
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [host, available] }))
+  handlers.set(`GET /hosts/${available.id}/instances`, (route) => route.fulfill({ json: [] }))
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: current }))
+  handlers.set(`GET /hosts/${host.id}/instances`, (route) => route.fulfill({ json: [current, other] }))
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click()
+  await page.getByText('Ports in use on this host: 8081/tcp (other), 8082/tcp (other)', { exact: true }).waitFor()
+
+  await open(`hosts/${host.id}`)
+  const ports = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Published ports' }) })
+  await ports.getByText('8081/tcp').waitFor()
+  assert.equal(await ports.getByText('8082/tcp').count(), 0)
+
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const install = page.getByRole('dialog')
+  const target = install.getByLabel('Target host')
+  await target.selectOption(host.id)
+  const hint = install.getByText(`Ports in use on this host: 8080/tcp (${instance.id}), 8081/tcp (other), 8082/tcp (other)`)
+  await hint.waitFor()
+  await target.selectOption(available.id)
+  await hint.waitFor({ state: 'hidden' })
+})
+
+browserTest('the install form shows port reservations for packages without config fields', async ({ page, open, handlers }) => {
+  const published = { ...instance, ports: [{ service: 'web', host: '127.0.0.1', published: 8081, target: 80, protocol: 'tcp' }] }
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [{ ...app, spec: { runtime: app.spec.runtime } }] }))
+  handlers.set(`GET /hosts/${host.id}/instances`, (route) => route.fulfill({ json: [published] }))
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const install = page.getByRole('dialog')
+  await install.getByLabel('Target host').selectOption(host.id)
+  await install.getByText(`Ports in use on this host: 8081/tcp (${instance.id})`).waitFor()
 })
 
 browserTest('a late unauthorized reply from before sign-in does not close the new session', async ({ page, open, handlers }) => {

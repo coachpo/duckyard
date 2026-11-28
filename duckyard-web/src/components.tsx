@@ -301,11 +301,14 @@ export function Panel({ heading, action, children, className = '' }: {
   </section>
 }
 
-export function PortsInUse({ hostId, except }: { hostId: string; except?: string }) {
-  const apps = useQuery<Instance[] | null>(`/hosts/${key(hostId)}/instances`, 3500, decodeConfigResponse)
-  const used = hostPorts((apps.data ?? []).filter((app) => app.id !== except))
-  if (!used.length) return null
-  return <small>Ports in use on this host: {used.map((port) => `${port.published}/${port.protocol} (${port.instance})`).join(', ')}</small>
+export function PortsInUse({ hostId, except, id }: { hostId: string; except?: string; id?: string }) {
+  const apps = useQuery<Instance[] | null>(hostId ? `/hosts/${key(hostId)}/instances` : '', 3500, decodeConfigResponse)
+  const used = hostPorts((apps.data ?? []).filter((app) => app.id !== except), true)
+  const labels = new Set(used.map((port) => `${port.published}/${port.protocol} (${port.instance})`))
+  if (!id && !labels.size) return null
+  return <small className="port-hint" id={id}>
+    {labels.size > 0 && `Ports in use on this host: ${[...labels].join(', ')}`}
+  </small>
 }
 
 export function Help({ children }: { children: ReactNode }) {
