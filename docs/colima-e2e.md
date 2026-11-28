@@ -880,6 +880,8 @@ H01 的 B mTLS 请求在 B 内执行，证书/私钥留在各自 VM。对 A 的�
 
 D01 复用运维的安装文件与命令。VM 内的 Agent 指向该 VM 的回环 Server。浏览器本地转发用 `ssh -F "$ssh_cfg" -S none -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<新Mac端口>:127.0.0.1:8443 "$ssh_alias"`，并在本轮 NSS profile 导入对应 CA。打开 Restart 测试时，可用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL duckyard-agent.service` 触发，Server 单元同理。自定义 TLS 测试签发证书应包含浏览器及 Agent 实际访问名，私钥放到单元用户可读的专用 `/etc/duckyard/` 路径。在 `server.env` 配置 `DUCKYARD_TLS_CERT` 和 `DUCKYARD_TLS_KEY`，Agent 的 `--ca` 切换到该签发链，保留原 Agent 身份。验证正式单元时分别记录 `User`、`StateDirectory`、`ProtectHome`、`SupplementaryGroups` 和 `NRestarts`。VM 无 systemd 或无法创建测试服务用户时，在获准的独立 Linux systemd VM 重跑此用例。[systemd 安装与路径](operations.md#systemd) · [Server 单元](../deploy/systemd/duckyard-server.service) · [Agent 单元](../deploy/systemd/duckyard-agent.service)
 
+D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SSH 认证 fixture](#ssh-认证-fixture)。Server 容器内的 `localhost` 是容器自身，Colima 下的 `host-gateway` 又解析到 Mac 的 `host.lima.internal`，两者都不能指向 VM 的 sshd。先用 `vm ip -4 -o addr show eth0` 取得 VM 地址，在 `compose.override.yaml` 的 `extra_hosts` 中把测试别名（如 `git-ssh.d02`）映射到该地址。`known_hosts` 按这个别名记录 VM 的 `/etc/ssh/ssh_host_ed25519_key.pub`，SSH 配置启用 `StrictHostKeyChecking yes`。这样别名误指其他主机时，同步会在认证前因主机密钥不符而失败。VM 重建后重新获取地址和主机公钥。[Docker Compose 部署](operations.md#docker-compose)
+
 ## 自动化落地
 
 1. **预检和数据**。先实现一条 Bash 驱动入口，接受显式 `--profile` 或创建唯一 profile，固定源码提交，调用准备步骤并输出版本/CA/端口门禁。预检生成版本、镜像 digest、可达性和操作预算。测试进程在专用环境缺关键依赖时给出 `BLOCKED` 和可复制的补齐步骤。
@@ -914,4 +916,4 @@ D01 复用运维的安装文件与命令。VM 内的 Agent 指向该 VM 的回�
 | --- | --- | --- | --- |
 | E01–E05、M01–M06、A01–A06、F01–F07、T01–T03、H01、D01 | `bea5b8ea26f4cbd36c43677d3612856488d2aed5` | 原登记未记录 | 通过。原登记未保留逐用例证据。 |
 | A07、F08 | 无 | — | 原登记之后新增，尚无通过记录。 |
-| D02 | 无 | — | 原登记之后新增，尚无通过记录。 |
+| D02 | `153f4b0b6c88f9d1c0b3944cf353c6de08d948e8` | 2026-11-28，Colima 0.10.3 专用 profile `duckyard-e2e-20261128161227-1d95`（VZ、aarch64），Engine 29.5.2，Agent 用系统级 Compose 2.39.4 | 通过。镜像 `sha-153f4b0`，digest `sha256:302a4d0f…6939d`。容器以 UID 10001 运行并为 `healthy`，tini 为 PID 1。Agent 正式单元 `systemd-analyze verify` 退出码 0，以取出的 CA 注册并保持 Online/Ready，`NRestarts=0`。Firefox 专用 NSS profile 校验证书后，经 UI 安装 Whoami（`202`，Operation `succeeded`，VM 内 HTTP 200）。HTTPS（`coachpo/duckyard-apps`）与 SSH（VM sshd 只读 fixture，经 `compose.override.yaml` 挂载配置）来源均返回 `201`。`restart` 和 `down`/`up -d` 后，Host、实例、来源与 CA 指纹不变，Agent 重连，表单登录成功，两个来源重新同步返回 `200`。改为 `DUCKYARD_TLS_NAMES=d02-b.test,d02-c.test` 并重建后，SAN 含新名称，旧名校验失败。经 UI 卸载后 Operation `succeeded`，项目容器与网络为空，端口返回 `curl exit 7`。 |
