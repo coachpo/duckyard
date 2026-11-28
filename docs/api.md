@@ -25,6 +25,8 @@ Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 
 
 更新 Host 时，省略标签会保留原标签，提供标签映射会整体替换，空映射会清空。系统资源只汇总在线 Host。内存和磁盘按字节计，缺少 CPU 或已用内存采样与实测为零含义不同。系统 CPU 使用率按有效采样的核心数加权，Host CPU 百分比超出 0 至 100 的采样不参与计算。[Host 请求与资源汇总](../internal/server/hosts.go)
 
+`GET /api/v1/hosts/{id}/retained-data?packageId={packageId}` 返回 `200` 和候选实例数组。每项包含 `instanceId`、`deploymentId`、`packageVersion` 和 `updatedAt`。候选实例须在该 Host、属于该包 ID、已卸载且尚未被其他部署接替。该实例或沿来源链向前查到的某个实例须有声明了存储的 Release。即使候选实例从未安装成功，数据仍可能保留在更早的部署中。没有候选时返回 `[]`，Host 不存在时返回 `404 NOT_FOUND`。[沿用已卸载实例的数据](#沿用已卸载实例的数据)
+
 ## 实例和生命周期
 
 安装须指定目标 Host。安装、修改配置、生命周期操作和卸载在持久受理后返回 `202 Accepted`，按 `Location` 查询 Operation 的最终结果。同一实例同时只能有一个排队或运行中的操作。Restart 要求实例的期望状态为运行中。[写入请求与限制](../internal/server/instances.go)
@@ -40,6 +42,24 @@ Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 
 期望状态、最近观测、应用健康和最近一次操作结果各有含义。任务失败时，实例仍可能健康运行。判断观测是否新鲜，须结合所属 Host 的连接和运行时状态。实例日志是周期采集的近期快照，可用 SSE 跟随更新。Operation 的事件流会在任务进入终态后关闭。[日志和任务事件接口](../internal/server/telemetry.go)
 
 托管启动的包需要目标 Host 上报 `managedStartupSupported`。Host 未宣告该能力时，提交部署返回 `409 AGENT_UPGRADE_REQUIRED`。实例详情的 `services` 可显示各服务状态，初始化任务成功退出时显示 `completed`，失败时显示 `failed` 及可用的 `exitCode`。操作和终态事件的 `failure` 可包含 `service`、`phase`、`reason`、`exitCode` 和经过脱敏的有限诊断。确认失败原因后，使用 Start 重试未完成的初始化。同一个安装幂等键仍查询原 Operation。[包的启动与重试契约](app-package.md#依赖与初始化)
+
+### 沿用已卸载实例的数据
+
+`POST /api/v1/instances` 可在 JSON 中传入 `inheritDataFrom`，值为已卸载的来源实例 ID。来源与新实例须在同一 Host 且包 ID 相同，包版本可以不同。省略该字段时，安装使用新实例自己的存储目录。
+
+安装一经受理，来源数据的归属即永久转给新部署。即使安装失败或接替实例后来卸载，原来源也不可再选。接替实例卸载后，可以从它继续沿用该数据。如果它卸载前尚未搬迁数据，Agent 会沿链寻找实际持有数据的部署。同一 `Idempotency-Key` 重发相同请求只返回原 Operation，跳过来源校验。
+
+| HTTP 状态及错误码 | 含义 |
+| --- | --- |
+| `404 INHERIT_SOURCE_NOT_FOUND` | 来源实例不存在。 |
+| `409 INHERIT_SOURCE_ACTIVE` | 来源实例尚未完成卸载。 |
+| `422 INHERIT_HOST_MISMATCH` | 来源实例不在目标 Host 上。 |
+| `422 INHERIT_PACKAGE_MISMATCH` | 来源实例与新实例的包 ID 不同。 |
+| `409 INHERIT_SOURCE_CLAIMED` | 来源部署已被接替，`detail` 指明直接接替它的实例。 |
+| `422 INHERIT_SOURCE_NO_DATA` | 来源链上没有声明了存储的 Release。 |
+| `409 AGENT_UPGRADE_REQUIRED` | 目标 Host 最近一次心跳未声明 `dataInheritanceSupported`。Agent 版本不支持，或其状态目录不满足[搬迁条件](operations.md#状态与重启)，后者的原因见 Agent 日志。只有沿用数据的安装要求此能力。 |
+
+受理前拒绝的安装不会创建实例或 Operation，也不会占用来源。受理后若数据不存在或无法移动，Operation 分别以 `INHERITED_DATA_MISSING` 或 `INHERITED_DATA_UNMOVABLE` 失败。详情见目标 Host 的 Agent 日志，修复后可对原实例执行 Start。[数据位置和挂载要求](operations.md#状态与重启) · [故障排查](operations.md#监控和排障)
 
 ## 实例终端
 
@@ -66,6 +86,10 @@ Agent 连接时按顺序尝试 `/bin/sh`、`/usr/bin/sh`、`/bin/bash`、`/usr/b
 GET 长轮询首次领取任务时会改变任务状态，HEAD 不领取。Server 优先重发该 Host 已领取但未结束的任务。当 Host 最近一次心跳报告 Docker 为 `not_ready` 时，Server 暂停向它派发部署任务，包括故障前已发出的长轮询。尚未领取的 Operation 保持 `queued`。Docker 恢复并上报后，原 Host 可以领取同一 Operation，管理员无需重新提交安装。
 
 Host 停止宣告 `managedStartupSupported` 时，尚未领取的托管启动任务继续排队，同一 Host 的后续兼容任务仍可领取。已经领取的托管启动任务保留优先级，Server 暂缓向该 Host 派发后续任务，直到兼容 Agent 上报能力并接续原 Operation。
+
+继承部署的非卸载任务携带 `inheritDeploymentIds`，按直接来源到最早来源的顺序列出部署 ID。能接管数据的 Agent 在心跳中上报 `dataInheritanceSupported: true`，Server 据此受理沿用数据的安装，继承部署的后续操作不再检查该字段。Server 仅根据本次 `GET /api/v1/agent/operations/next` 的 `dataInheritance=true` 判断调用是否支持领取继承任务。任务若还要求托管启动，Server 同时检查 Host 最近一次心跳的 `managedStartupSupported`。
+
+缺少所需能力的领取请求会跳过未领取的任务，同一 Host 的后续兼容任务仍可领取。若任务已是 `running`，Server 暂缓向该请求派发该任务和该 Host 的后续任务，直到符合条件的请求接续原 Operation。卸载任务省略来源链。
 
 事件和结果必须属于同一 Host 和部署代次。其他 Host 提交任务结果返回 `404`，过时代次返回 `409 STALE_GENERATION`。已结束的任务重复收到相符代次的结果会确认成功。
 

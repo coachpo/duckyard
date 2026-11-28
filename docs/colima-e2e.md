@@ -26,6 +26,7 @@
 | 内置包、搜索与来源/版本、包校验 | Go 包测试校验 schema、Compose、配置和渲染；浏览器规格模拟 Catalog 与来源安装选择 | M01、M02、A01、A04 |
 | Git 添加、ref、同步竞争、认证、快照保留、移除 | Server 测试使用临时 file Git、真实 smart HTTPS 与测试 helper；SSH 用替身验证 `ssh://` 与 `user@host:path` 拉取、Server SSH 环境和无终端；浏览器规格模拟 Marketplace 写入与失败 | M02–M06、A04、F02 |
 | 安装、幂等、配置与 Secret、停止、启动、重启、卸载、数据保留、Host 端口占用 | Server 测试覆盖任务/修订/幂等和端口保留；Agent 测试的 Compose 运行时为替身，覆盖回执、重放、回滚与数据路径；浏览器规格覆盖配置编辑及生命周期交互 | A01–A06、F01–F07 |
+| 同一 Host 沿用已卸载实例的数据 | Server 测试覆盖来源归属、候选筛选及受理和派发条件。Agent 测试覆盖来源链、搬迁和挂载点判定。浏览器规格覆盖安装时选择来源 | A08 |
 | 托管多容器启动、初始化失败重试和中断恢复 | Agent 运行时替身覆盖依赖等待、失败诊断、重试与接续。Server 测试覆盖按 Agent 能力受理和派发。[Agent 启动测试](../internal/agent/startup_test.go) · [Server 任务测试](../internal/server/server_test.go) | A07、F08 |
 | 状态筛选、Operation 历史和事件、健康、日志、资源 | Server 测试覆盖同代次报告、遥测保留和脱敏；Agent 测试使用探测 HTTP 服务和 Docker 替身；Web 使用 JSON 轮询 | E05、A01、A02、A05、A06、F01、F03、F05 |
 | 实例终端、安全边界、重连与回收 | Server 测试覆盖 HTTPS/WSS 与 Host/会话绑定；Agent 用 Unix socket 上的 Docker 替身；浏览器规格模拟 WS 帧 | T01–T03、H01 |
@@ -665,9 +666,9 @@ scp_url="$ssh_user@duckyard-e2e-ssh:$vm_root/ssh-market.git"
 
 1. 记录环境预检，跑 E01–E05 与 M01–M04。
 2. 用 Whoami 跑 A01–A03。用 HTTPS 来源的 A 快照安装 A04 的 Probe，保存来源、版本、初始 Release 和数据。
-3. 跑 M05、M06，完成 A04 中既有 Release 和 Secret 的断言。保留固定在 A 的 file 来源到故障用例结束。
+3. 跑 M05、M06，完成 A04 中既有 Release 和 Secret 的断言。保留固定在 A 的 file 来源供 F05、F06 和 A08 使用。
 4. 跑 A05 和 T01–T03，再跑 F01–F07。复核应用稳定后跑 A06。
-5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。H01、D01 可单独起状态运行。
+5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。用固定的 file 来源跑 A08。H01、D01 可单独起状态运行。
 
 用 `var/e2e/<run>/evidence/<case>/` 保存各表列出的证据。每条用例记录命令或 UI 动作、UTC 时间、退出码/HTTP 状态、目标 profile/Host、结论 `PASS`、`FAIL` 或 `BLOCKED`。写操作保存请求中的非敏感字段、响应 `operationId`、`Location` 与最终响应。只保留 Agent、Server、Docker 日志的相关片段。令牌、口令、会话 Cookie、环境明文、Agent journal、数据库与 TLS/SSH 私钥留在私有运行目录。屏幕截图避开输入或显示凭据的页面。
 
@@ -791,6 +792,7 @@ M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 
 | A05 日志、资源与事件流 | A04 运行。UI Logs 用 50/100/200、Refresh 与 Auto-refresh，Overview 刷新 Resources 和查看任务。API 同时读 `logs?tail=1`、`tail=0`、`stats`、`/operations?instanceId=…`，以及 `logs?follow=true` 和 Operation SSE。VM 请求 Probe `/emit` 生成日志 | UI/JSON/SSE 看到 `web` 的标记，`tail=0` 返回 `400 INVALID_LOG_TAIL`。日志 SSE 在新标记出现后收到 `event: log`；操作 SSE `event: operation` 的终态后关闭。以浏览器 Cookie 开的日志流在退出后关闭，独立 Basic 流可继续直到主动取消。资源数值或缺项符合采样语义，健康和任务独立呈现 | `A05/` 保存裁剪 SSE、API 与 UI、VM `/emit`。结束测试流并重新登录 |
 | A06 卸载与保留 | Whoami、Probe 和故障实例已完成其他用例。UI **Uninstall app** 后先 Cancel，复核无任务，再确认；API 对另一实例 DELETE。另试 `?purge=true`、已卸载实例 Start 与复用原实例 ID | `purge` `422 INVALID_ACTION`。正常卸载 `202→succeeded`，全局和 Host 列表移除，按 ID 查询 `uninstalled` 且历史保留。无项目容器与网络，端口连接失败，Probe 原 sentinel 在原目录。已卸载实例 Start `409 INSTANCE_UNINSTALLED`，新安装复用 ID `409 INSTANCE_EXISTS` | `A06/` 保存卸载回执/历史、列表差异、容器/网络空结果、连接退出码和保留数据。全轮验收后清理专用 VM |
 | A07 托管启动与普通重启 | 目标 Host 宣告 `managedStartupSupported`。从 Catalog 安装[托管启动测试包](#托管启动测试包)。确认 `db` 的健康检查为 `starting` 且下游尚未启动。先创建 `allow-migration` 和 `finish-migration`，再创建 `db-ready`。安装成功后在原实例执行 Restart | `db` 就绪后初始化才开始，`setup` 和 `migrate` 均以 0 退出并显示 `completed`。VM 请求 `/` 返回 200 及预期 message 和本轮 sentinel。Restart 后常驻服务重新启动，两个初始化容器的 ID、启动时间及各自的一条记录保持一致，HTTP 恢复 | `A07/` 保存来源 commit、安装和重启 Operation、门槛前后的 Engine 与服务状态、初始化日志行数及 HTTP。按正常入口卸载 |
+| A08 沿用已卸载实例的数据 | Host 宣告 `dataInheritanceSupported`。从固定的 file 来源依次在同一 Host 安装 Probe 实例 X、A、B，使用三个新 ID 和不同的 `RUN_MARKER`。每次传入仅用于测试的 `API_SECRET`，将 `HOST_PORT` 设置为 VM 中的空闲端口。先正常安装并卸载 X，再从安装表单选择 X 安装 A。卸载 A 后查询 `GET /api/v1/hosts/{id}/retained-data?packageId=e2e-probe`，用另一个新 ID 直接提交 `inheritDataFrom` 为 X 的安装请求，再从 A 沿用数据安装 B | X 卸载后可选。A 和 B 安装成功且 `/` 返回 X 写入的 sentinel，各自的 `data/data/sentinel` 内容与 X 相同，直接来源部署下的 `data/` 已移走。A 卸载后，候选列表包括 A 且排除 X，显式选择 X 返回 `409 INHERIT_SOURCE_CLAIMED`，`detail` 指明 A | `A08/` 保存表单中的选择、安装和卸载的 Operation、候选列表、拒绝响应、三个 `deploymentId`、VM HTTP、sentinel 及目录检查。按正常入口卸载 B |
 
 对正在执行的 Probe，可使用 `curl --no-buffer --max-time 60` 读取 `logs?follow=true&tail=5` 并另发 `/emit`，测试结束主动关闭。对 Operation 用 `-H 'Accept: text/event-stream'`。JSON 及 SSE 的事件字段和排序见 API；UI 的 **Logs** 和任务页实际轮询 JSON。[日志和任务 API](api.md#实例和生命周期) · [服务端遥测](../internal/server/telemetry.go) · [Web 实例页](../duckyard-web/src/instances.tsx)
 
@@ -885,7 +887,7 @@ D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SS
 ## 自动化落地
 
 1. **预检和数据**。先实现一条 Bash 驱动入口，接受显式 `--profile` 或创建唯一 profile，固定源码提交，调用准备步骤并输出版本/CA/端口门禁。预检生成版本、镜像 digest、可达性和操作预算。测试进程在专用环境缺关键依赖时给出 `BLOCKED` 和可复制的补齐步骤。
-2. **真实 Web 与 API**。复用 lockfile 中的 Playwright 及现有浏览器测试的语义定位器。沿用准备步骤的浏览器缓存和专用 CA profile，关闭手工 Firefox 后再运行自动化。Playwright 的 Node `APIRequestContext` 使用 Node 信任库，若自动化用它发 API 请求，启动 Node 时设 `NODE_EXTRA_CA_CERTS="$ca"`。保留 TLS 验证，使用真实 Origin、API 和 WebSocket。UI 至少执行 E02/E03、E05、M02/M03/M05/M06、A01/A02/A03/A06、T01/T02。其余按接口取证和精确控制故障。使用 `waitForResponse` 关联 `202`、用 `wait_op` 查终态，避免以固定等待代替判据。
+2. **真实 Web 与 API**。复用 lockfile 中的 Playwright 及现有浏览器测试的语义定位器。沿用准备步骤的浏览器缓存和专用 CA profile，关闭手工 Firefox 后再运行自动化。Playwright 的 Node `APIRequestContext` 使用 Node 信任库，若自动化用它发 API 请求，启动 Node 时设 `NODE_EXTRA_CA_CERTS="$ca"`。保留 TLS 验证，使用真实 Origin、API 和 WebSocket。UI 至少执行 E02/E03、E05、M02/M03/M05/M06、A01/A02/A03/A06/A08、T01/T02。其余按接口取证和精确控制故障。使用 `waitForResponse` 关联 `202`、用 `wait_op` 查终态，避免以固定等待代替判据。
 3. **独立断言**。每个写入由唯一 ID 和明确状态起点约束。驱动从 API 得到 deployment/project，再用 VM Engine 查询和真实 HTTP 独立判定。测试报表按用例链接脱敏文件，至少包含 API/UI 结果、运行时、HTTP 及清理结果。失败时先取证再清理。
 4. **分档运行**。单机无浏览器的 API+VM 可作为快速冒烟。完整真实浏览器与私有 Git、故障、终端放到可持有专用 profile 的 macOS arm64 runner。H01 需要两台同时可运行的 VM 与各自 Engine；D01、D02 在允许 systemd 和 Docker 的 Linux VM 上也可独立运行。F02/F07 的故障门槛用事件和本地轮询协调；自然会话过期、旧协议 Agent、特定反向代理和镜像架构作为明确记录环境要求的兼容档。仓库现有 Playwright specs 与 Go 测试继续提供快速回归，E2E 入口可在独立运行器稳定后接入 CI。
 

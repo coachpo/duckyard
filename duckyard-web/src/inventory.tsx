@@ -2,7 +2,7 @@ import { Boxes, Package, Plus, Search, Server, Unplug } from 'lucide-react'
 import { parse as parseJSON } from 'lossless-json'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, dateTime, hostPorts, key, missing, title, useQuery, write } from './api'
-import type { Accepted, AppPackage, Enrollment, Host, Instance } from './api'
+import type { Accepted, AppPackage, Enrollment, Host, Instance, RetainedData } from './api'
 import { ConfigInput, DetailLink, Empty, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, PortsInUse, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest } from './config'
 import type { Config, ConfigValue } from './config'
@@ -154,22 +154,28 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
   const hosts = hostQuery.data ?? []
   const [instanceId, setInstanceID] = useState(() => app.metadata.id.replace(/-+/g, '-').replace(/-$/, ''))
   const [hostId, setHostId] = useState('')
+  const [inheritDataFrom, setInheritDataFrom] = useState('')
   const [config, setConfig] = useState<Config>({})
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string>()
   const request = useRef<{ signature: string; token: string }>(undefined)
   const eligible = hosts.filter((host) => host.managementStatus === 'active')
   const host = hosts.find((entry) => entry.id === hostId)
+  const retained = useQuery<RetainedData[]>(hostId ? `/hosts/${key(hostId)}/retained-data?packageId=${key(app.metadata.id)}` : '')
 
   function update(name: string, value?: ConfigValue) {
     setConfig((prior) => ({ ...prior, [name]: value }))
   }
 
   async function install() {
+    if (retained.loading) return
     setWorking(true)
     setError(undefined)
     try {
-      const body = encodeConfigRequest({ sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config }, fields)
+      const body = encodeConfigRequest({
+        sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config,
+        ...(inheritDataFrom ? { inheritDataFrom } : {}),
+      }, fields)
       if (request.current?.signature !== body) request.current = { signature: body, token: crypto.randomUUID() }
       const accepted = await api<Accepted>('/instances', { method: 'POST', body, headers: { 'Idempotency-Key': request.current.token } })
       onClose()
@@ -189,7 +195,11 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
           <legend className="sr-only">Installation settings</legend>
           <div className="field">
             <label htmlFor="host-target">Target host</label>
-            <select id="host-target" aria-describedby="host-port-hint" required value={hostId} onChange={(event) => setHostId(event.target.value)}>
+            <select id="host-target" aria-describedby="host-port-hint" required value={hostId} onChange={(event) => {
+              setHostId(event.target.value)
+              setInheritDataFrom('')
+              retained.retry()
+            }}>
               <option value="">Select a host</option>
               {hosts.map((host) => <option value={host.id} key={host.id} disabled={host.managementStatus !== 'active'}>
                 {hostName(host, hosts)} · {title(host.connectionStatus)} · {title(host.runtimeStatus)}
@@ -207,12 +217,26 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
             <input id="instance-id" required maxLength={63} pattern="[a-z0-9]+(?:-[a-z0-9]+)*" value={instanceId} onChange={(event) => setInstanceID(event.target.value)} aria-describedby="instance-rule" />
             <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
           </div>
+          {retained.loading && <Loading label="Checking for retained data…" />}
+          {!retained.loading && retained.error && <Notice retry={retained.retry}>Could not load retained data. {retained.error}</Notice>}
+          {!retained.loading && !retained.error && !!retained.data?.length && <div className="field">
+            <label htmlFor="inherit-data">Reuse data</label>
+            <select id="inherit-data" name="inheritDataFrom" value={inheritDataFrom} onChange={(event) => setInheritDataFrom(event.target.value)}
+              aria-describedby={inheritDataFrom ? 'inherit-data-ownership' : undefined}>
+              <option value="">Start with empty data</option>
+              {retained.data.map((source) => <option key={source.instanceId} value={source.instanceId}>
+                {source.instanceId} · {source.packageVersion}
+              </option>)}
+            </select>
+            {inheritDataFrom && <small id="inherit-data-ownership">Queuing this installation assigns the data to the new instance, even if installation fails.</small>}
+          </div>}
           {fields.length > 0 && <fieldset><legend>Configuration</legend>
             {fields.map((field) => <ConfigInput key={field.key} field={field} value={Object.hasOwn(config, field.key) ? config[field.key] : field.default}
               onChange={(value) => update(field.key, value)} />)}
           </fieldset>}
         </fieldset>
-        <FormActions cancel={onClose} submit="Install application" working={working} disabled={!hostId || host?.managementStatus !== 'active'} />
+        <FormActions cancel={onClose} submit={inheritDataFrom ? 'Install and reuse data' : 'Install application'} working={working}
+          disabled={retained.loading || !hostId || host?.managementStatus !== 'active'} />
       </Form>
     </Modal>
   )

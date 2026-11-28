@@ -238,6 +238,7 @@ func (s *Server) routes() {
 	admin("GET "+api+"/hosts/{id}", s.getHost)
 	admin("GET "+api+"/hosts/{id}/stats", s.hostStats)
 	admin("GET "+api+"/hosts/{id}/instances", s.hostInstances)
+	admin("GET "+api+"/hosts/{id}/retained-data", s.hostRetainedData)
 	admin("PATCH "+api+"/hosts/{id}", s.modifyHost)
 	admin("POST "+api+"/hosts/enrollment-tokens", s.createToken)
 	admin("GET "+api+"/instances", s.listInstances)

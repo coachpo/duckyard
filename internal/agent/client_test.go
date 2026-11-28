@@ -1,12 +1,43 @@
 package agent
 
 import (
+	"context"
 	"encoding/pem"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestAgentPollAdvertisesDataInheritance(t *testing.T) {
+	a, _, _ := testAgent(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	requests := make(chan *http.Request, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r
+		w.WriteHeader(http.StatusNoContent)
+		cancel()
+	}))
+	defer server.Close()
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.client = controller{base: base, client: server.Client()}
+	a.operations(ctx)
+	select {
+	case req := <-requests:
+		if req.Method != http.MethodGet || req.URL.Path != agentAPI+"/operations/next" || req.URL.Query().Get("dataInheritance") != "true" {
+			t.Fatalf("Agent poll = %s %s", req.Method, req.URL)
+		}
+	default:
+		t.Fatal("the Agent did not poll for a task")
+	}
+}
 
 func TestControllerRejectsEmptyQueryInServerURL(t *testing.T) {
 	server := httptest.NewTLSServer(nil)

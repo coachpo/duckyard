@@ -19,27 +19,32 @@ import (
 var taskIdentifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,99}$`)
 
 var errorDetails = map[string]string{
-	"STALE_TASK":           "This deployment generation was already processed.",
-	"INVALID_TASK":         "The task failed local identity or placement checks.",
-	"INVALID_PACKAGE":      "The deployment definition failed Agent validation.",
-	"DEPLOYMENT_TOO_LARGE": "The rendered deployment exceeds the Agent's supported size.",
-	"AGENT_STORAGE_ERROR":  "The Agent could not prepare private deployment files.",
-	"DOCKER_UNAVAILABLE":   "The local Docker Engine or Compose plugin is unavailable.",
-	"PORT_CONFLICT":        "Docker could not bind the requested host port.",
-	"IMAGE_PULL_FAILED":    "Docker could not pull an image in this release.",
-	"COMPOSE_FAILED":       "Docker Compose could not apply the requested change.",
-	"HEALTH_CHECK_FAILED":  "The application did not become healthy within the verification window.",
-	"RESTART_UNCERTAIN":    "The Agent was interrupted during restart. Inspect the application before retrying.",
-	"ROLLBACK_FAILED":      "The Agent could not recover the deployment after the failed change.",
+	"STALE_TASK":               "This deployment generation was already processed.",
+	"INVALID_TASK":             "The task failed local identity or placement checks.",
+	"INVALID_PACKAGE":          "The deployment definition failed Agent validation.",
+	"DEPLOYMENT_TOO_LARGE":     "The rendered deployment exceeds the Agent's supported size.",
+	"AGENT_STORAGE_ERROR":      "The Agent could not prepare private deployment files.",
+	"INHERITED_DATA_MISSING":   "The Agent could not find inherited data. See the Agent logs on the target Host.",
+	"INHERITED_DATA_UNMOVABLE": "The Agent could not move inherited data. See the Agent logs on the target Host.",
+	"DOCKER_UNAVAILABLE":       "The local Docker Engine or Compose plugin is unavailable.",
+	"PORT_CONFLICT":            "Docker could not bind the requested host port.",
+	"IMAGE_PULL_FAILED":        "Docker could not pull an image in this release.",
+	"COMPOSE_FAILED":           "Docker Compose could not apply the requested change.",
+	"HEALTH_CHECK_FAILED":      "The application did not become healthy within the verification window.",
+	"RESTART_UNCERTAIN":        "The Agent was interrupted during restart. Inspect the application before retrying.",
+	"ROLLBACK_FAILED":          "The Agent could not recover the deployment after the failed change.",
 }
 
 type agent struct {
-	client    controller
-	hostID    string
-	store     *journal
-	runtime   composeRuntime
-	projects  string
-	terminals terminalSessions
+	client          controller
+	hostID          string
+	store           *journal
+	runtime         composeRuntime
+	projects        string
+	terminals       terminalSessions
+	readMountInfo   func() ([]byte, error)
+	readMountID     func(string) (string, error)
+	readExt4Options func(string) ([]byte, error)
 }
 
 type changeResult struct {
@@ -56,13 +61,18 @@ func validTask(task model.Task, hostID string) bool {
 		!taskIdentifier.MatchString(task.OperationID) {
 		return false
 	}
+	for _, source := range task.InheritDeploymentIDs {
+		if !taskIdentifier.MatchString(source) {
+			return false
+		}
+	}
 	switch task.Type {
 	case "install", "start", "restart":
 		return task.DesiredState == "running"
 	case "stop":
 		return task.DesiredState == "stopped"
 	case "uninstall":
-		return task.DesiredState == "uninstalled"
+		return task.DesiredState == "uninstalled" && len(task.InheritDeploymentIDs) == 0
 	case "apply_config":
 		return task.DesiredState == "running" || task.DesiredState == "stopped"
 	default:
@@ -198,6 +208,15 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 	phase := record.Operation.Phase
 	if err := privateDirectory(dir); err != nil {
 		return changeResult{code: "AGENT_STORAGE_ERROR"}, nil
+	}
+	// Stopping a materialized deployment touches no storage, so it stays possible
+	// when the inherited data directory is missing or unreadable.
+	stopping := task.Type == "stop" && record.Runtime != nil
+	if len(task.InheritDeploymentIDs) > 0 && !stopping {
+		if code, err := a.inheritData(dir, task.InheritDeploymentIDs); err != nil {
+			log.Printf("could not inherit data for deployment %s: %v", task.Deployment.ID, err)
+			return changeResult{code: code}, nil
+		}
 	}
 	change := changeResult{candidate: record.Runtime}
 	if task.Type == "install" || task.Type == "apply_config" || change.candidate == nil {

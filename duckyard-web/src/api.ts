@@ -148,6 +148,13 @@ export interface Accepted {
   status: string
 }
 
+export interface RetainedData {
+  instanceId: string
+  deploymentId: string
+  packageVersion: string
+  updatedAt: string
+}
+
 export interface Enrollment {
   token: string
   expiresAt: string
@@ -195,6 +202,7 @@ export function write<T>(path: string, method: 'POST' | 'PATCH' | 'DELETE', body
 
 interface QueryState<T> {
   path: string
+  request?: number
   data?: T
   error?: string
 }
@@ -211,12 +219,13 @@ export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder
     async function refresh() {
       try {
         const data = await api<T>(path, { signal: controller.signal }, decode)
-        if (!controller.signal.aborted) setState({ path, data })
+        if (!controller.signal.aborted) setState({ path, request, data })
       } catch (error) {
         if (!controller.signal.aborted) {
           setState((prior) => ({
             ...(prior.path === path ? prior : {}),
             path,
+            request,
             error: error instanceof Error ? error.message : 'The request failed.',
           }))
         }
@@ -232,8 +241,10 @@ export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder
     }
   }, [path, interval, request, decode])
 
+  const { request: settledRequest, ...result } = state
   return {
-    ...(state.path === path ? state : { path }),
+    ...(result.path === path ? result : { path }),
+    loading: !!path && (result.path !== path || settledRequest !== request),
     retry,
   }
 }

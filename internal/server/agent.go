@@ -65,6 +65,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, hostID string
 		h.AgentVersion = body.AgentVersion
 		h.TerminalSupported = body.TerminalSupported
 		h.ManagedStartupSupported = body.ManagedStartupSupported
+		h.DataInheritanceSupported = body.DataInheritanceSupported
 		h.Architecture = body.Architecture
 		h.OS = body.OS
 		h.Resources = normalizeHostResources(body.Resources)
@@ -91,7 +92,10 @@ func (s *Server) next(w http.ResponseWriter, r *http.Request, hostID string) err
 		return issue(405, "METHOD_NOT_ALLOWED", "Use GET to claim a task.")
 	}
 	wait := time.Duration(0)
-	if raw := r.URL.Query().Get("wait"); raw != "" {
+	query := r.URL.Query()
+	// A replacement Agent can poll before its first heartbeat.
+	dataInheritance := query.Get("dataInheritance") == "true"
+	if raw := query.Get("wait"); raw != "" {
 		var err error
 		wait, err = time.ParseDuration(raw)
 		if err != nil || wait < 0 || wait > 25*time.Second {
@@ -103,7 +107,7 @@ func (s *Server) next(w http.ResponseWriter, r *http.Request, hostID string) err
 	tick := time.NewTicker(350 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		body, err := s.claim(r.Context(), hostID)
+		body, err := s.claim(r.Context(), hostID, dataInheritance)
 		if err == nil {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(body)
@@ -156,6 +160,10 @@ func (s *Server) taskFor(tx *sql.Tx, op model.Operation, releaseID, desired stri
 		task.Plan = apppackage.Plan{Compose: apppackage.Composition{Services: services, Networks: rel.Plan.Compose.Networks}}
 		return task, nil
 	}
+	task.InheritDeploymentIDs, err = inheritanceSourceDeployments(tx, d.ID)
+	if err != nil {
+		return model.Task{}, err
+	}
 	if len(rel.Plan.SecretRefs) > 0 {
 		task.Secrets = make(map[string]string, len(rel.Plan.SecretRefs))
 	}
@@ -169,7 +177,7 @@ func (s *Server) taskFor(tx *sql.Tx, op model.Operation, releaseID, desired stri
 	return task, nil
 }
 
-func (s *Server) claimableTask(tx *sql.Tx, hostID string) (model.Operation, model.Task, error) {
+func (s *Server) claimableTask(tx *sql.Tx, hostID string, dataInheritance bool) (model.Operation, model.Task, error) {
 	var afterRowID int64
 	for {
 		var id, releaseID, desired string
@@ -193,7 +201,8 @@ func (s *Server) claimableTask(tx *sql.Tx, hostID string) (model.Operation, mode
 		if err != nil {
 			return model.Operation{}, model.Task{}, err
 		}
-		if managedStartupSupported || !task.Plan.RequiresManagedStartup() {
+		if (managedStartupSupported || !task.Plan.RequiresManagedStartup()) &&
+			(dataInheritance || len(task.InheritDeploymentIDs) == 0) {
 			return op, task, nil
 		}
 		// A running operation may have already changed the Host. Preserve its priority
@@ -204,12 +213,12 @@ func (s *Server) claimableTask(tx *sql.Tx, hostID string) (model.Operation, mode
 	}
 }
 
-func (s *Server) claim(ctx context.Context, hostID string) ([]byte, error) {
+func (s *Server) claim(ctx context.Context, hostID string, dataInheritance bool) ([]byte, error) {
 	for {
 		var body []byte
 		var skipped bool
 		err := s.store.transaction(ctx, func(tx *sql.Tx) error {
-			op, task, err := s.claimableTask(tx, hostID)
+			op, task, err := s.claimableTask(tx, hostID, dataInheritance)
 			if err != nil {
 				return err
 			}
@@ -255,18 +264,20 @@ var phases = map[string]string{
 }
 
 var taskErrors = map[string]string{
-	"STALE_TASK":           "The Agent already processed a newer deployment generation.",
-	"INVALID_TASK":         "The task did not match the Agent deployment.",
-	"INVALID_PACKAGE":      "The Agent rejected the deployment material.",
-	"DEPLOYMENT_TOO_LARGE": "The rendered deployment exceeds the Agent's supported size.",
-	"AGENT_STORAGE_ERROR":  "The Agent could not save its deployment state.",
-	"DOCKER_UNAVAILABLE":   "The Agent could not reach its local Docker runtime.",
-	"PORT_CONFLICT":        "The configured Host port is in use.",
-	"IMAGE_PULL_FAILED":    "The Agent could not pull a pinned image.",
-	"COMPOSE_FAILED":       "Docker Compose could not complete the operation.",
-	"HEALTH_CHECK_FAILED":  "The application did not become healthy.",
-	"RESTART_UNCERTAIN":    "The Agent could not verify whether the interrupted restart completed.",
-	"ROLLBACK_FAILED":      "The Agent could not recover the deployment after the failed change.",
+	"STALE_TASK":               "The Agent already processed a newer deployment generation.",
+	"INVALID_TASK":             "The task did not match the Agent deployment.",
+	"INVALID_PACKAGE":          "The Agent rejected the deployment material.",
+	"DEPLOYMENT_TOO_LARGE":     "The rendered deployment exceeds the Agent's supported size.",
+	"AGENT_STORAGE_ERROR":      "The Agent could not save its deployment state.",
+	"INHERITED_DATA_MISSING":   "The Agent could not find retained data. Check the Agent logs on the target Host.",
+	"INHERITED_DATA_UNMOVABLE": "The Agent could not move retained data. Check the Agent logs on the target Host.",
+	"DOCKER_UNAVAILABLE":       "The Agent could not reach its local Docker runtime.",
+	"PORT_CONFLICT":            "The configured Host port is in use.",
+	"IMAGE_PULL_FAILED":        "The Agent could not pull a pinned image.",
+	"COMPOSE_FAILED":           "Docker Compose could not complete the operation.",
+	"HEALTH_CHECK_FAILED":      "The application did not become healthy.",
+	"RESTART_UNCERTAIN":        "The Agent could not verify whether the interrupted restart completed.",
+	"ROLLBACK_FAILED":          "The Agent could not recover the deployment after the failed change.",
 }
 
 func ownedOperation(tx *sql.Tx, hostID, operationID string) (model.Operation, error) {

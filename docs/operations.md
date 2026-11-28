@@ -214,7 +214,9 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | 镜像拉取失败（`IMAGE_PULL_FAILED`） | 在 Operation 中核对 `pulling_images` 阶段的诊断以及记录的服务名（如有）。到目标 Host 检查包的镜像引用、Agent 服务用户及其 Docker 配置和镜像仓库访问权限。Git 来源访问在 [Server 的 Marketplace 配置](#marketplace-来源)中单独验证。[Agent 使用的 Docker 配置](../internal/agent/agent.go) |
 | 端口冲突（`PORT_CONFLICT`） | 提交时返回 `409` 表示端口被同一 Host 上 `detail` 所指的实例保留。可换一个端口，或先卸载该实例。停止实例后端口仍保留。Operation 以此失败表示 Docker 未能绑定端口，可在目标 Host 用 `ss -ltnup` 和 `docker ps` 核对实际占用。解决占用后，失败安装用原实例 Start 重试，失败的配置更新按当前修订号重新提交。Host 详情列出各实例当前 Release 的绑定。 |
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
-| `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。缩小包或可修改的配置后重试。旧实例也可卸载，再用新 ID 安装修正后的包。保留的数据仍在旧部署目录。 |
+| `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。提交时被拒绝的安装可缩小配置或包后重提。实例已受理时，可按当前修订号提交更小的可修改配置。若需换包版本，先卸载再用新 ID 安装。刚卸载的实例有可沿用的数据时，可将它选为来源。 |
+| `INHERITED_DATA_MISSING` | 到目标 Host 查看 Agent 日志中的部署 ID，按[数据位置](#状态与重启)核对候选目录，恢复数据目录访问。对安装失败的实例执行 Start。 |
+| `INHERITED_DATA_UNMOVABLE` | 到目标 Host 查看 Agent 日志中的文件系统、挂载或移动错误。按[挂载要求](#状态与重启)检查源和目标是否在同一受支持的挂载上，并确认数据目录可见。对安装失败的实例执行 Start。 |
 
 - **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
 - **托管启动失败。** 查看实例的 `services` 和操作的 `failure`，核对服务、阶段、原因、退出码或诊断。Agent 保留初始化状态和容器诊断。排除原因后在原实例执行 Start，继续未完成的任务。对照[依赖与初始化](app-package.md#依赖与初始化)区分 Start、Restart 和中断恢复。
@@ -243,9 +245,9 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 ## 状态与重启
 
-- **Server。** 使用原状态目录，保留 `duckyard.db` 及其 WAL、`secrets.key` 和含 CA 私钥的 `authority.pem`。只分发公开的 `ca.crt`。已有数据库缺少原加密密钥时，先恢复原密钥再启动。已登记 Host 却缺少原 CA 私钥时，Server 会拒绝启动并保留公开证书，须先恢复原 `authority.pem`。
+- **Server。** 使用原状态目录，保留 `duckyard.db` 及其 WAL、`secrets.key` 和含 CA 私钥的 `authority.pem`。只分发公开的 `ca.crt`。已有数据库缺少原加密密钥时，先恢复原密钥再启动。已登记 Host 却缺少原 CA 私钥时，Server 会拒绝启动并保留公开证书，须先恢复原 `authority.pem`。沿用数据的安装尚未成功时，不要把 Server 降级到没有数据沿用功能的版本，否则新实例会以空目录启动。
 - **Agent。** 使用原私有状态目录的绝对路径重启，以便复用身份、接续任务和补报结果。Compose 文件和执行记录可能含敏感值，诊断时使用实例 API、任务事件和已脱敏的应用日志。
-- **实例数据。** 数据保留在原 Host 的 `<Agent 状态目录>/deployments/<deploymentId>/data/<storage-id>`。镜像以非 root UID 写入时，按镜像要求检查数据目录的所有者和权限。声明式挂载要求真实目录，不能用符号链接替代。
+- **实例数据。** 数据位于原 Host 的 `<Agent 状态目录>/deployments/<deploymentId>/data/<storage-id>`。沿用数据时，Agent 在同一挂载内移动整个 `data/`。支持启用写屏障的 XFS，以及启用日志和写屏障的 ext4。Agent 必须能读取内核提供的挂载和 ext4 选项来确认这些条件。状态目录不满足条件时，Host 不上报 `dataInheritanceSupported`，沿用数据的安装返回 `409 AGENT_UPGRADE_REQUIRED`，原因写在 Agent 日志。若需使用另一块盘，应挂载整个 Agent 状态目录或整个 `deployments/`。单个部署目录及其下任何路径都不能是挂载点，包括 `data/` 和各存储目录。手工定位时，从实例详情或 `retained-data` 的候选列表取得 `deploymentId`。在 Server 的 `duckyard.db` 中只读查询 `inherited_data`，由 `deployment_id` 逐级查到 `source_deployment_id`。按新到旧检查原 Host 上的部署目录，第一个含 `data/` 的部署即为数据所在位置。镜像以非 root UID 写入时，按镜像要求检查数据目录的所有者和权限。声明式挂载要求真实目录，不能用符号链接替代。[来源归属](api.md#沿用已卸载实例的数据)
 
 ## 测试环境验证
 

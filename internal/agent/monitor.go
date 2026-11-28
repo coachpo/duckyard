@@ -43,12 +43,19 @@ type monitor struct {
 func (a *agent) heartbeats(ctx context.Context, config Config) {
 	monitor := &monitor{}
 	disconnected := false
+	reuseRefused := false
 	ticker := time.NewTicker(config.HeartbeatInterval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		moveErr := a.checkDataMoves()
+		if moveErr != nil && !reuseRefused {
+			log.Printf("Retained data cannot be reused on this Host: %v", moveErr)
+		}
+		reuseRefused = moveErr != nil
 		heartbeat := model.Heartbeat{
 			RuntimeStatus: "not_ready", AgentVersion: version, Architecture: runtime.GOARCH, OS: runtime.GOOS,
 			Resources: monitor.resources(config.StateDir), TerminalSupported: true, ManagedStartupSupported: true,
+			DataInheritanceSupported: moveErr == nil,
 		}
 		if ready, detail := a.ready(ctx); ready {
 			heartbeat.RuntimeStatus = "ready"

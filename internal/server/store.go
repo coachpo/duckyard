@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS deployments (
  host_id TEXT NOT NULL REFERENCES hosts(id), generation INTEGER NOT NULL, project TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS host_deployments ON deployments(host_id);
+CREATE TABLE IF NOT EXISTS inherited_data (
+ deployment_id TEXT PRIMARY KEY REFERENCES deployments(id),
+ source_deployment_id TEXT NOT NULL UNIQUE REFERENCES deployments(id)
+);
 CREATE TABLE IF NOT EXISTS releases (
  id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id), body BLOB NOT NULL
 );

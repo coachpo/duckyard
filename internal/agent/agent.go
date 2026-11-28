@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -93,6 +94,9 @@ func Run(ctx context.Context, config Config) error {
 	a := &agent{
 		client: client, hostID: id.HostID, store: journal,
 		runtime: runtime, projects: projects,
+		readMountInfo:   func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") },
+		readMountID:     directoryMountID,
+		readExt4Options: ext4MountOptions,
 	}
 	log.Printf("Agent registered as %s", a.hostID)
 	var workers sync.WaitGroup
@@ -127,7 +131,7 @@ func (a *agent) operations(ctx context.Context) {
 			continue
 		}
 		var task model.Task
-		status, err := a.client.request(ctx, http.MethodGet, "/operations/next?wait=20s", nil, &task)
+		status, err := a.client.request(ctx, http.MethodGet, "/operations/next?wait=20s&dataInheritance=true", nil, &task)
 		if err != nil {
 			wait(ctx, delay)
 			delay = min(delay*2, 15*time.Second)

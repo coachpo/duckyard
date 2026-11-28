@@ -39,6 +39,7 @@ const responses = {
   '/hosts': [host],
   [`/hosts/${host.id}`]: host,
   [`/hosts/${host.id}/instances`]: [instance],
+  [`/hosts/${host.id}/retained-data`]: [],
   '/apps': [app],
   '/instances': [instance],
   [`/instances/${instance.id}`]: instance,
@@ -918,6 +919,58 @@ browserTest('install suggests a valid instance ID for a package with consecutive
   await install.getByLabel('Target host').selectOption(host.id)
   await install.getByRole('button', { name: 'Install application' }).click()
   assert.deepEqual(await posted.promise, { sourceId: app.source.id, appId, version: '1.0.0', instanceId: 'probe-tools', hostId: host.id, config: {} })
+})
+
+browserTest('installation can reuse data from an uninstalled instance on the selected host', async ({ page, open, handlers }) => {
+  const otherHost = { ...host, id: 'host_2', name: 'Other host' }
+  const source = { instanceId: 'retired-fixture', deploymentId: 'dep_retired', packageVersion: '0.9.0', updatedAt: instance.updatedAt }
+  const loadCandidates = deferred()
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [host, otherHost] }))
+  handlers.set(`GET /hosts/${host.id}/retained-data`, async (route) => {
+    assert.equal(new URL(route.request().url()).searchParams.get('packageId'), app.metadata.id)
+    await loadCandidates.promise
+    return route.fulfill({ json: [source] })
+  })
+  handlers.set(`GET /hosts/${otherHost.id}/retained-data`, (route) => route.fulfill({ json: [] }))
+  handlers.set(`GET /hosts/${otherHost.id}/instances`, (route) => route.fulfill({ json: [] }))
+  const posted = deferred()
+  handlers.set('POST /instances', (route) => {
+    posted.resolve(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog', { name: `Install ${app.metadata.name}` })
+  const target = install.getByLabel('Target host')
+  const reuse = install.getByLabel('Reuse data')
+  assert.equal(await reuse.count(), 0)
+  await target.selectOption(host.id)
+  try {
+    await install.getByRole('status').filter({ hasText: 'Checking for retained data…' }).waitFor()
+    assert.equal(await install.getByRole('button', { name: 'Install application' }).isDisabled(), true)
+    assert.equal(await reuse.count(), 0)
+  } finally {
+    loadCandidates.resolve()
+  }
+  await reuse.waitFor()
+  assert.equal(await reuse.inputValue(), '')
+  await reuse.selectOption({ label: `${source.instanceId} · ${source.packageVersion}` })
+  const loadedOther = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1/hosts/${otherHost.id}/retained-data`)
+  await target.selectOption(otherHost.id)
+  await loadedOther
+  await reuse.waitFor({ state: 'detached' })
+  await target.selectOption(host.id)
+  await reuse.waitFor()
+  assert.equal(await reuse.inputValue(), '')
+  await reuse.selectOption(source.instanceId)
+  assert.equal(await reuse.getAttribute('aria-describedby'), 'inherit-data-ownership')
+  await install.getByText('Queuing this installation assigns the data to the new instance, even if installation fails.').waitFor()
+  await install.getByRole('button', { name: 'Install and reuse data' }).press('Enter')
+  assert.deepEqual(await posted.promise, {
+    sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId: app.metadata.id,
+    hostId: host.id, inheritDataFrom: source.instanceId, config: {},
+  })
 })
 
 browserTest('Marketplaces preserve keyboard focus and report the current sync result', async ({ page, open, handlers }) => {

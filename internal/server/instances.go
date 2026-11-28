@@ -17,12 +17,13 @@ import (
 )
 
 type installRequest struct {
-	SourceID   string         `json:"sourceId,omitempty"`
-	AppID      string         `json:"appId"`
-	Version    string         `json:"version"`
-	InstanceID string         `json:"instanceId"`
-	HostID     string         `json:"hostId"`
-	Config     map[string]any `json:"config"`
+	SourceID        string         `json:"sourceId,omitempty"`
+	AppID           string         `json:"appId"`
+	Version         string         `json:"version"`
+	InstanceID      string         `json:"instanceId"`
+	HostID          string         `json:"hostId"`
+	Config          map[string]any `json:"config"`
+	InheritDataFrom string         `json:"inheritDataFrom,omitempty"`
 }
 
 func getInstanceRow(tx *sql.Tx, id string) (model.Instance, error) {
@@ -83,6 +84,13 @@ func (s *Server) install(w http.ResponseWriter, r *http.Request) error {
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		var sourceDeploymentID string
+		if body.InheritDataFrom != "" {
+			sourceDeploymentID, err = validateInheritanceSource(tx, body.InheritDataFrom, host.ID, p.Manifest.Metadata.ID)
+			if err != nil {
+				return err
+			}
+		}
 
 		now := time.Now().UTC()
 		dep := model.Deployment{ID: randomID("dep_"), InstanceID: body.InstanceID, HostID: body.HostID, ComposeProject: randomID("dy-"), Generation: 1}
@@ -96,6 +104,11 @@ func (s *Server) install(w http.ResponseWriter, r *http.Request) error {
 		}
 		if _, err := tx.Exec("INSERT INTO deployments VALUES(?,?,?,?,?)", dep.ID, instance.ID, dep.HostID, dep.Generation, dep.ComposeProject); err != nil {
 			return err
+		}
+		if sourceDeploymentID != "" {
+			if _, err := tx.Exec("INSERT INTO inherited_data(deployment_id,source_deployment_id) VALUES(?,?)", dep.ID, sourceDeploymentID); err != nil {
+				return err
+			}
 		}
 		rel, err := s.prepareRelease(tx, p, &source, instance.ID, 1, body.Config, nil)
 		if err != nil {
@@ -263,13 +276,20 @@ func (s *Server) enqueue(tx *sql.Tx, i *model.Instance, rel, kind, desired strin
 	if err != nil {
 		return op, err
 	}
-	if task.Plan.RequiresManagedStartup() {
+	managedStartup := task.Plan.RequiresManagedStartup()
+	// The Host capability says whether it can take over retained data, which only
+	// a new reuse needs. Claiming holds back Agents that ignore source chains.
+	inheritance := kind == "install" && len(task.InheritDeploymentIDs) != 0
+	if managedStartup || inheritance {
 		host, err := scanJSON[model.Host](tx.QueryRow("SELECT body FROM hosts WHERE id=?", i.HostID))
 		if err != nil {
 			return op, err
 		}
-		if !host.ManagedStartupSupported {
+		if managedStartup && !host.ManagedStartupSupported {
 			return op, issue(409, "AGENT_UPGRADE_REQUIRED", "The target Host must report support for managed application startup.")
+		}
+		if inheritance && !host.DataInheritanceSupported {
+			return op, issue(409, "AGENT_UPGRADE_REQUIRED", "The target Host must report support for data inheritance. Upgrade its Agent, or check the Agent log for why it cannot move data.")
 		}
 	}
 	if kind == "install" || kind == "apply_config" {
