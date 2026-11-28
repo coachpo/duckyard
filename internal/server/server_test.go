@@ -389,6 +389,67 @@ func TestPendingOperationPrecedesMutationStateConflicts(t *testing.T) {
 	check(http.MethodPost, instance+"/actions", start, "INSTANCE_UNINSTALLED")
 }
 
+func TestHostPortsStayReservedUntilUninstall(t *testing.T) {
+	f := newFixture(t)
+	hostA, cert := f.enroll("Host A")
+	hostB, _ := f.enroll("Host B")
+	agent := f.tlsClient(cert)
+	install := func(id, host string, port, status int) []byte {
+		t.Helper()
+		in := installRequest{AppID: "whoami", InstanceID: id, HostID: host, Config: map[string]any{"API_TOKEN": "test-value", "HOST_PORT": port}}
+		return f.request(f.client, true, http.MethodPost, "/instances", in, "", status)
+	}
+	configure := func(id string, revision int64, port, status int) []byte {
+		t.Helper()
+		body := map[string]any{"expectedRevision": revision, "config": map[string]any{"HOST_PORT": port}}
+		return f.request(f.client, true, http.MethodPatch, "/instances/"+id+"/config", body, "", status)
+	}
+	conflict := func(raw []byte, holder string) {
+		t.Helper()
+		problem := extract[apiError](t, raw)
+		if problem.Code != "PORT_CONFLICT" || !strings.Contains(problem.Detail, holder) {
+			t.Fatalf("got %s %q, want PORT_CONFLICT held by %s", problem.Code, problem.Detail, holder)
+		}
+	}
+	finish := func(success bool) {
+		t.Helper()
+		task := extract[model.Task](t, f.request(agent, false, http.MethodGet, "/agent/operations/next", nil, "", http.StatusOK))
+		result := model.TaskResult{Generation: task.Deployment.Generation, Success: success}
+		f.request(agent, false, http.MethodPost, "/agent/operations/"+task.OperationID+"/complete", result, "", http.StatusNoContent)
+	}
+
+	install("first", hostA, 18081, http.StatusAccepted)
+	conflict(install("second", hostA, 18081, http.StatusConflict), "first")
+	install("elsewhere", hostB, 18081, http.StatusAccepted)
+	finish(true)
+	first := extract[model.Instance](t, f.request(f.client, true, http.MethodGet, "/instances/first", nil, "", http.StatusOK))
+	want := model.PublishedPort{Service: "web", Port: apppackage.Port{Host: "127.0.0.1", Published: 18081, Target: 80, Protocol: "tcp"}}
+	if len(first.Ports) != 1 || first.Ports[0] != want {
+		t.Fatalf("ports = %+v", first.Ports)
+	}
+
+	f.request(f.client, true, http.MethodPost, "/instances/first/actions", map[string]string{"action": "stop"}, "", http.StatusAccepted)
+	finish(true)
+	conflict(install("second", hostA, 18081, http.StatusConflict), "first")
+	f.request(f.client, true, http.MethodGet, "/instances/second", nil, "", http.StatusNotFound)
+	install("second", hostA, 18082, http.StatusAccepted)
+	finish(true)
+	conflict(configure("second", 1, 18081, http.StatusConflict), "first")
+
+	// Until the change finishes, either release may hold the ports.
+	configure("first", 1, 18083, http.StatusAccepted)
+	conflict(install("third", hostA, 18081, http.StatusConflict), "first")
+	conflict(install("third", hostA, 18083, http.StatusConflict), "first")
+	finish(false)
+	install("third", hostA, 18083, http.StatusAccepted)
+	finish(true)
+
+	f.request(f.client, true, http.MethodDelete, "/instances/first", nil, "", http.StatusAccepted)
+	conflict(install("fourth", hostA, 18081, http.StatusConflict), "first")
+	finish(true)
+	install("fourth", hostA, 18081, http.StatusAccepted)
+}
+
 func TestAgentDispatchWaitsForRuntimeRecovery(t *testing.T) {
 	f := newFixture(t)
 	hostID, cert := f.enroll("Host")
@@ -594,12 +655,12 @@ func TestClaimSkipsOversizedLegacyOperation(t *testing.T) {
 	// This fixture deliberately reads full-sized SQLite records with race instrumentation.
 	agent.Timeout = 20 * time.Second
 	f.client.Timeout = 20 * time.Second
-	submit := func(id string) string {
-		input := installRequest{AppID: "whoami", InstanceID: id, HostID: hostID, Config: map[string]any{"API_TOKEN": "test-value"}}
+	submit := func(id string, port int) string {
+		input := installRequest{AppID: "whoami", InstanceID: id, HostID: hostID, Config: map[string]any{"API_TOKEN": "test-value", "HOST_PORT": port}}
 		return extract[map[string]string](t, f.request(f.client, true, http.MethodPost, "/instances", input, "", 202))["operationId"]
 	}
-	legacy := submit("old-app")
-	next := submit("next-app")
+	legacy := submit("old-app", 18081)
+	next := submit("next-app", 18082)
 	db := f.server.store.db
 	rel, err := scanJSON[release](db.QueryRow(`SELECT r.body FROM releases r
 		JOIN operations o ON r.id=o.release_id WHERE o.id=?`, legacy))

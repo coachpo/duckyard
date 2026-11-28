@@ -1,9 +1,9 @@
 import { AlertCircle, ArrowLeft, ChevronRight, CircleHelp, RotateCw, X } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ClipboardEvent, FormEvent, ReactNode } from 'react'
-import { bytes, missing, title } from './api'
-import type { Resources } from './api'
-import { ConfigTextHistory, configInputValue, configTextForTextarea, isSecret, replaceConfigText } from './config'
+import { bytes, hostPorts, key, missing, title, useQuery } from './api'
+import type { Instance, Resources } from './api'
+import { ConfigTextHistory, configInputValue, configTextForTextarea, decodeConfigResponse, isSecret, replaceConfigText } from './config'
 import type { ConfigField, ConfigValue } from './config'
 
 export function DuckMark() {
@@ -299,6 +299,13 @@ export function Panel({ heading, action, children, className = '' }: {
     <div className="panel-heading"><h2>{heading}</h2>{action}</div>
     {children}
   </section>
+}
+
+export function PortsInUse({ hostId, except }: { hostId: string; except?: string }) {
+  const apps = useQuery<Instance[] | null>(`/hosts/${key(hostId)}/instances`, 3500, decodeConfigResponse)
+  const used = hostPorts((apps.data ?? []).filter((app) => app.id !== except))
+  if (!used.length) return null
+  return <small>Ports in use on this host: {used.map((port) => `${port.published}/${port.protocol} (${port.instance})`).join(', ')}</small>
 }
 
 export function Help({ children }: { children: ReactNode }) {

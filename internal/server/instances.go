@@ -1,11 +1,14 @@
 package server
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,6 +101,9 @@ func (s *Server) install(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		if err := checkHostPorts(tx, dep.HostID, instance.ID, rel.Plan); err != nil {
+			return err
+		}
 		applyRelease(&instance, rel)
 		op, err = s.enqueue(tx, &instance, rel.ID, "install", "running")
 		if err != nil {
@@ -125,10 +131,69 @@ func applyRelease(i *model.Instance, rel release) {
 	}
 	i.CurrentReleaseID = rel.ID
 	i.Revision = rel.Revision
-	i.EndpointPort = 0
-	if rel.Plan.Health != nil {
-		i.EndpointPort = rel.Plan.Health.Port
+	i.Ports = nil
+	for name, service := range rel.Plan.Compose.Services {
+		for _, port := range service.Ports {
+			i.Ports = append(i.Ports, model.PublishedPort{Service: name, Port: port})
+		}
 	}
+	slices.SortFunc(i.Ports, func(a, b model.PublishedPort) int {
+		return cmp.Or(cmp.Compare(a.Published, b.Published), cmp.Compare(a.Protocol, b.Protocol), cmp.Compare(a.Service, b.Service))
+	})
+}
+
+type hostPort struct {
+	number   int
+	protocol string
+}
+
+// checkHostPorts rejects a plan that publishes a port another instance on the
+// Host still reserves. Stopped and failed instances keep their ports so they can
+// start again. A queued or running change reserves the ports of both its current
+// and target release, because either may hold them when the change finishes.
+// The supported bind addresses overlap, so ownership is per port and protocol.
+func checkHostPorts(tx *sql.Tx, hostID, instanceID string, plan apppackage.Plan) error {
+	wanted := make(map[hostPort]bool)
+	for _, service := range plan.Compose.Services {
+		for _, port := range service.Ports {
+			wanted[hostPort{port.Published, port.Protocol}] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	type reservation struct {
+		instanceID string
+		release    release
+	}
+	rows, err := tx.Query(`SELECT r.instance_id, r.body FROM releases r
+		JOIN instances i ON i.id=r.instance_id
+		JOIN deployments d ON d.instance_id=i.id
+		WHERE d.host_id=? AND i.id<>? AND i.retired=0 AND (
+			r.id=json_extract(CAST(i.body AS TEXT),'$.currentReleaseId')
+			OR r.id IN (SELECT release_id FROM operations WHERE instance_id=i.id AND status IN ('queued','running')))
+		ORDER BY r.instance_id`, hostID, instanceID)
+	reservations, err := collectRows(rows, err, func(row scanner) (reservation, error) {
+		var r reservation
+		var body []byte
+		if err := row.Scan(&r.instanceID, &body); err != nil {
+			return r, err
+		}
+		return r, decode(body, &r.release)
+	})
+	if err != nil {
+		return err
+	}
+	for _, r := range reservations {
+		for _, service := range r.release.Plan.Compose.Services {
+			for _, port := range service.Ports {
+				if wanted[hostPort{port.Published, port.Protocol}] {
+					return issue(409, "PORT_CONFLICT", fmt.Sprintf("Port %d/%s on this Host is reserved by instance %s.", port.Published, port.Protocol, r.instanceID))
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func configError() error {
@@ -357,6 +422,9 @@ func (s *Server) mutate(w http.ResponseWriter, r *http.Request, kind string, rev
 		case "apply_config":
 			rel, err := s.changedConfig(tx, i, patch)
 			if err != nil {
+				return err
+			}
+			if err := checkHostPorts(tx, i.HostID, i.ID, rel.Plan); err != nil {
 				return err
 			}
 			releaseID = rel.ID

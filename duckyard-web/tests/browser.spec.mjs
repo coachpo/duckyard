@@ -708,6 +708,31 @@ browserTest('resource definitions include the value and its capacity or core cou
   assert.deepEqual(values.slice(0, 3), ['10% 4 cores', '1 KiB of 2 KiB', '2 KiB of 4 KiB'])
 })
 
+browserTest('published ports appear on the instance, its Host and the install form', async ({ page, open, handlers }) => {
+  const published = { ...instance, ports: [
+    { service: 'dns', host: '127.0.0.1', published: 5353, target: 53, protocol: 'udp' },
+    { service: 'web', host: '0.0.0.0', published: 8081, target: 80, protocol: 'tcp' },
+  ] }
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: published }))
+  handlers.set(`GET /hosts/${host.id}/instances`, (route) => route.fulfill({ json: [published] }))
+
+  await open(`instances/${instance.id}`)
+  const deployment = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Deployment' }) })
+  await deployment.getByText('127.0.0.1:5353 → dns:53/udp').waitFor()
+  await deployment.getByText('0.0.0.0:8081 → web:80/tcp').waitFor()
+
+  await open(`hosts/${host.id}`)
+  const ports = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Published ports' }) })
+  await ports.locator('tbody th').first().waitFor()
+  assert.deepEqual(await ports.locator('tbody th').allInnerTexts(), ['5353/udp', '8081/tcp'])
+
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const install = page.getByRole('dialog')
+  await install.getByLabel('Target host').selectOption(host.id)
+  await install.getByText(`Ports in use on this host: 5353/udp (${instance.id}), 8081/tcp (${instance.id})`).waitFor()
+})
+
 browserTest('a late unauthorized reply from before sign-in does not close the new session', async ({ page, open, handlers }) => {
   await page.clock.install()
   const sent = deferred()

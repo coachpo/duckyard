@@ -212,6 +212,7 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .key-values > div + div { border-top: 1px solid var(--line); }
 .key-values dt { flex: 0 0 auto; max-width: 45%; color: var(--muted); overflow-wrap: anywhere; }
 .key-values dd { min-width: 0; margin: 0; text-align: right; overflow-wrap: anywhere; }
+.port-binding { display: block; }
 .service-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .service-pages small { margin-inline-end: auto; }
 .host-labels { margin-top: 7px; border-top: 1px solid var(--line); }

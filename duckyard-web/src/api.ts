@@ -76,8 +76,21 @@ export interface Instance {
   configuredSecrets: string[] | null
   operationId?: string
   operationStatus?: string
-  endpointPort?: number
+  ports?: PublishedPort[]
   updatedAt: string
+}
+
+export interface PublishedPort {
+  service: string
+  host: string
+  published: number
+  target: number
+  protocol: string
+}
+
+export function hostPorts(apps: Instance[]) {
+  return apps.flatMap((app) => (app.ports ?? []).map((port) => ({ ...port, instance: app.id })))
+    .sort((a, b) => a.published - b.published || a.protocol.localeCompare(b.protocol))
 }
 
 export interface ServiceReport {

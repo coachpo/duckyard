@@ -1,9 +1,9 @@
 import { Boxes, Package, Plus, Search, Server, Unplug } from 'lucide-react'
 import { parse as parseJSON } from 'lossless-json'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { api, dateTime, key, missing, title, useQuery, write } from './api'
+import { api, dateTime, hostPorts, key, missing, title, useQuery, write } from './api'
 import type { Accepted, AppPackage, Enrollment, Host, Instance } from './api'
-import { ConfigInput, DetailLink, Empty, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, ResourceView, Status } from './components'
+import { ConfigInput, DetailLink, Empty, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, PortsInUse, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest } from './config'
 import type { Config, ConfigValue } from './config'
 import { sourceLabel } from './marketplaces'
@@ -207,6 +207,7 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
             <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
           </div>
           {fields.length > 0 && <fieldset><legend>Configuration</legend>
+            {hostId && fields.some((field) => field.type === 'integer') && <PortsInUse hostId={hostId} />}
             {fields.map((field) => <ConfigInput key={field.key} field={field} value={Object.hasOwn(config, field.key) ? config[field.key] : field.default}
               onChange={(value) => update(field.key, value)} />)}
           </fieldset>}
@@ -334,9 +335,30 @@ export function HostPage({ id }: { id: string }) {
         {apps.data === undefined && !apps.error && <Loading label="Loading applications…" />}
         {apps.data !== undefined && (apps.data?.length ? <InstanceTable apps={apps.data} hosts={[host]} /> : <p className="inline-empty">No applications are assigned to this host.</p>)}
       </Panel>
+      {!!apps.data?.length && <HostPorts apps={apps.data} />}
       {editing && <HostEditDialog host={host} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); query.retry() }} />}
     </>}
   </>
+}
+
+function HostPorts({ apps }: { apps: Instance[] }) {
+  const ports = hostPorts(apps)
+  if (!ports.length) return null
+  return <Panel heading="Published ports" className="panel-table">
+    <div className="table-wrap">
+      <table>
+        <thead><tr><th>Port</th><th>Address</th><th>Application</th><th>Target</th></tr></thead>
+        <tbody>
+          {ports.map((port) => <tr key={`${port.instance}/${port.service}/${port.published}/${port.protocol}`}>
+            <th scope="row" className="mono">{port.published}/{port.protocol}</th>
+            <td data-label="Address" className="mono">{port.host}</td>
+            <td data-label="Application"><a className="text-link" href={`#/instances/${key(port.instance)}`}>{port.instance}</a></td>
+            <td data-label="Target" className="mono">{port.service}:{port.target}</td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+  </Panel>
 }
 
 function HostEditDialog({ host, onClose, onSaved }: { host: Host; onClose: () => void; onSaved: () => void }) {

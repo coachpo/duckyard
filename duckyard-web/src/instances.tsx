@@ -2,7 +2,7 @@ import { Activity, ChevronRight, CircleDot, Play, RotateCcw, RotateCw, Square, T
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, dateTime, key, missing, pending, title, useQuery, write } from './api'
 import type { Accepted, Host, Instance, LogLine, Operation, OperationEvent, Resources, ServiceReport } from './api'
-import { ConfigInput, DetailLink, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, ResourceView, Status } from './components'
+import { ConfigInput, DetailLink, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, PortsInUse, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest, isSecret } from './config'
 import type { Config, ConfigField, ConfigValue } from './config'
 import { ContainerTerminal } from './terminal'
@@ -101,7 +101,11 @@ export function InstancePage({ id, hosts, hostStatusUnavailable }: {
               <div><dt>Compose project</dt><dd className="mono">{instance.composeProject}</dd></div>
               <div><dt>Release</dt><dd className="mono">{instance.currentReleaseId || missing}</dd></div>
               <div><dt>Generation</dt><dd>{instance.deploymentGeneration}</dd></div>
-              {instance.endpointPort !== undefined && <div><dt>Published port</dt><dd>{instance.endpointPort}</dd></div>}
+              {!!instance.ports?.length && <div><dt>Published ports</dt><dd className="mono">
+                {instance.ports.map((port) => <span className="port-binding" key={`${port.service}/${port.published}/${port.protocol}`}>
+                  {port.host}:{port.published} → {port.service}:{port.target}/{port.protocol}
+                </span>)}
+              </dd></div>}
               <div><dt>Last update</dt><dd>{dateTime(instance.updatedAt)}</dd></div>
             </dl>
           </Panel>
@@ -250,6 +254,8 @@ function ConfigEditor({ instance, disabled, working, setWorking, onQueued }: {
       {fields.length ? <Form onSubmit={save} error={error}>
         <fieldset disabled={disabled || working}>
           <legend className="sr-only">Configuration fields</legend>
+          {!!instance.ports?.length && fields.some((field) => field.type === 'integer' && !field.immutable)
+            && <PortsInUse hostId={instance.hostId} except={instance.id} />}
           {fields.map((field) => {
             const secret = isSecret(field)
             return <ConfigInput key={field.key} field={field} current={base[field.key]} value={draft.config[field.key] ?? (secret ? undefined : base[field.key] ?? field.default)}

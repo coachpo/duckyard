@@ -169,6 +169,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | 一直排队 | 检查指定 Host 的连接和 Docker 状态。已排队的任务等待原 Host 恢复。若安装请求被拒，另查 Host 是否处于维护状态。 |
 | 任务失败 | 查看 Operation 的错误码、事件和应用日志。用实例的 Compose Project 筛选 `docker ps --all`，核对实际容器。 |
 | 镜像拉取失败（`IMAGE_PULL_FAILED`） | 在 Operation 中核对 `pulling_images` 阶段的诊断以及记录的服务名（如有）。到目标 Host 检查包的镜像引用、Agent 服务用户及其 Docker 配置和镜像仓库访问权限。Git 来源访问在 [Server 的 Marketplace 配置](#marketplace-来源)中单独验证。[Agent 使用的 Docker 配置](../internal/agent/agent.go) |
+| 端口冲突（`PORT_CONFLICT`） | 提交时返回 `409` 表示端口被同一 Host 上 `detail` 所指的实例保留，可换一个端口，或先卸载该实例；停止实例并不释放端口。Operation 以此失败表示 Host 上有不受 Duckyard 管理的进程占用端口，用 `ss -ltnup` 找到并释放后，在原实例执行 Start。Host 详情列出各实例已发布的端口。 |
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。缩小包或可修改的配置后重试。旧实例也可卸载，再用新 ID 安装修正后的包。保留的数据仍在旧部署目录。 |
 

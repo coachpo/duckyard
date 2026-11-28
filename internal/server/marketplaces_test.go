@@ -104,9 +104,12 @@ func TestMarketplaceSnapshotsAndAgentTasks(t *testing.T) {
 	client := f.tlsClient(cert)
 	f.request(client, false, "GET", "/agent/operations/next", nil, "", 204)
 
-	install := func(id, sourceID, version string) string {
+	install := func(id, sourceID, version string, port ...int) string {
 		t.Helper()
 		in := installRequest{SourceID: sourceID, AppID: "bark", Version: version, InstanceID: id, HostID: host}
+		if len(port) > 0 {
+			in.Config = map[string]any{"HOST_PORT": port[0]}
+		}
 		raw := f.request(f.client, true, "POST", "/instances", in, "install-"+id, 202)
 		return extract[map[string]string](t, raw)["operationId"]
 	}
@@ -229,7 +232,8 @@ exec "$dir/real-bin/git" "$@"
 	if len(sources) != 2 || sources[0].ID != left.ID || sources[0].Commit != newCommit || sources[0].SyncError != failed.Detail {
 		t.Fatalf("restart lost the last valid snapshot or the sync error: %+v", sources)
 	}
-	checkSnapshot(finish(install("bark-new-version", left.ID, "1.1.0"), "running"), left.ID, newCommit, "/old", 8211)
+	// The 1.1.0 snapshot defaults to the Host port that bark-during-sync holds.
+	checkSnapshot(finish(install("bark-new-version", left.ID, "1.1.0", 8231), "running"), left.ID, newCommit, "/old", 8231)
 
 	f.request(f.client, true, "DELETE", "/marketplaces/"+left.ID, nil, "", 204)
 	getApp(left.ID, "1.0.0", 404)
