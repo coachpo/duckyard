@@ -59,7 +59,7 @@ Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 
 | `422 INHERIT_SOURCE_NO_DATA` | 来源链上没有声明了存储的 Release。 |
 | `409 AGENT_UPGRADE_REQUIRED` | 目标 Host 最近一次心跳未声明 `dataInheritanceSupported`。Agent 版本不支持，或其状态目录不满足[搬迁条件](operations.md#状态与重启)，后者的原因见 Agent 日志。只有沿用数据的安装要求此能力。 |
 
-受理前拒绝的安装不会创建实例或 Operation，也不会占用来源。受理后若数据不存在或无法移动，Operation 分别以 `INHERITED_DATA_MISSING` 或 `INHERITED_DATA_UNMOVABLE` 失败。详情见目标 Host 的 Agent 日志，修复后可对原实例执行 Start。[数据位置和挂载要求](operations.md#状态与重启) · [故障排查](operations.md#监控和排障)
+受理前拒绝的安装不会创建实例或 Operation，也不会占用来源。受理后，找不到来源数据时 Operation 返回 `INHERITED_DATA_MISSING`，挂载不满足搬迁条件时返回 `INHERITED_DATA_UNMOVABLE`，路径检查、目录读写或同步失败时返回 `AGENT_STORAGE_ERROR`。详情见目标 Host 的 Agent 日志，修复后可对原实例执行 Start。[数据位置和挂载要求](operations.md#状态与重启) · [故障排查](operations.md#监控和排障)
 
 ## 实例终端
 

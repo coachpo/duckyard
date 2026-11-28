@@ -12,15 +12,23 @@ import (
 
 func (a *agent) inheritData(dir string, sources []string) (string, error) {
 	destination := filepath.Join(dir, "data")
-	if exists, err := dataDirectoryExists(destination); err != nil {
+	if exists, err := realDirectoryExists(destination); err != nil {
 		return "AGENT_STORAGE_ERROR", err
 	} else if exists {
 		return "", nil
 	}
 	for _, id := range sources {
 		sourceDir := filepath.Join(a.projects, id)
+		// A retired deployment must still refer to its own directory.
+		exists, err := realDirectoryExists(sourceDir)
+		if err != nil {
+			return "AGENT_STORAGE_ERROR", err
+		}
+		if !exists {
+			continue
+		}
 		source := filepath.Join(sourceDir, "data")
-		exists, err := dataDirectoryExists(source)
+		exists, err = realDirectoryExists(source)
 		if err != nil {
 			return "AGENT_STORAGE_ERROR", err
 		}
@@ -49,7 +57,7 @@ func (a *agent) inheritData(dir string, sources []string) (string, error) {
 	return "INHERITED_DATA_MISSING", fmt.Errorf("no data directory in source deployments %v", sources)
 }
 
-func dataDirectoryExists(path string) (bool, error) {
+func realDirectoryExists(path string) (bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -58,7 +66,7 @@ func dataDirectoryExists(path string) (bool, error) {
 		return false, err
 	}
 	if !info.IsDir() {
-		return false, fmt.Errorf("%q must be a real data directory", path)
+		return false, fmt.Errorf("%q must be a real directory", path)
 	}
 	return true, nil
 }
@@ -68,7 +76,8 @@ type inheritanceMount struct {
 	point      string
 	fileSystem string
 	device     string
-	options    string
+	readOnly   bool
+	superOpts  string
 }
 
 // checkDataMoves reports why deployments under the state directory cannot take
@@ -106,15 +115,25 @@ func (a *agent) checkInheritanceMount(source, destination string) (string, error
 	if err != nil {
 		return "AGENT_STORAGE_ERROR", fmt.Errorf("read mount information: %w", err)
 	}
-	mount, nested, err := deploymentMount(source, sourceID, info)
+	mounts, err := parseMountInfo(info)
 	if err != nil {
 		return "AGENT_STORAGE_ERROR", err
 	}
-	if nested != "" {
-		return "INHERITED_DATA_UNMOVABLE", fmt.Errorf("source deployment contains mount point %q", nested)
+	for _, deployment := range []string{source, destination} {
+		nested, err := nestedDeploymentMount(deployment, mounts)
+		if err != nil {
+			return "AGENT_STORAGE_ERROR", err
+		}
+		if nested != "" {
+			return "INHERITED_DATA_UNMOVABLE", fmt.Errorf("deployment %q contains mount point %q", deployment, nested)
+		}
 	}
 	if sourceID != destinationID {
 		return "INHERITED_DATA_UNMOVABLE", errors.New("source and destination deployments are on different mounts")
+	}
+	mount, err := findMount(mounts, sourceID)
+	if err != nil {
+		return "AGENT_STORAGE_ERROR", err
 	}
 	if err := a.requireDurableRename(mount); err != nil {
 		return "INHERITED_DATA_UNMOVABLE", err
@@ -129,14 +148,18 @@ func parseMountInfo(mountInfo []byte) ([]inheritanceMount, error) {
 	var mounts []inheritanceMount
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(mountInfo), "\n"), "\n") {
 		mountFields, superFields, foundSeparator := strings.Cut(line, " - ")
-		fields := strings.SplitN(mountFields, " ", 6)
+		fields := strings.SplitN(mountFields, " ", 7)
 		super := strings.SplitN(superFields, " ", 3)
 		if !foundSeparator || len(fields) < 6 || len(super) < 3 {
 			return nil, errors.New("invalid mount information record")
 		}
+		// Linux reports bind-mount and filesystem access independently.
+		mountAccess, _, _ := strings.Cut(fields[5], ",")
+		filesystemAccess, _, _ := strings.Cut(super[2], ",")
 		mounts = append(mounts, inheritanceMount{
 			id: fields[0], point: mountInfoEscapes.Replace(fields[4]),
-			fileSystem: super[0], device: fields[2], options: super[2],
+			fileSystem: super[0], device: fields[2], superOpts: super[2],
+			readOnly: mountAccess == "ro" || filesystemAccess == "ro",
 		})
 	}
 	return mounts, nil
@@ -151,29 +174,26 @@ func findMount(mounts []inheritanceMount, id string) (inheritanceMount, error) {
 	return inheritanceMount{}, fmt.Errorf("cannot find mount ID %s in mount information", id)
 }
 
-// deploymentMount returns the first mount point at or under dir, or else the
-// mount that holds dir.
-func deploymentMount(dir, mountID string, mountInfo []byte) (inheritanceMount, string, error) {
+// nestedDeploymentMount returns the first mount point at or under dir.
+func nestedDeploymentMount(dir string, mounts []inheritanceMount) (string, error) {
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return inheritanceMount{}, "", err
-	}
-	mounts, err := parseMountInfo(mountInfo)
-	if err != nil {
-		return inheritanceMount{}, "", err
+		return "", err
 	}
 	prefix := resolved + string(filepath.Separator)
 	for _, mount := range mounts {
 		if mount.point == resolved || strings.HasPrefix(mount.point, prefix) {
-			return inheritanceMount{}, mount.point, nil
+			return mount.point, nil
 		}
 	}
-	mount, err := findMount(mounts, mountID)
-	return mount, "", err
+	return "", nil
 }
 
 func (a *agent) requireDurableRename(mount inheritanceMount) error {
-	for option := range strings.SplitSeq(mount.options, ",") {
+	if mount.readOnly {
+		return fmt.Errorf("mount %q is read-only", mount.point)
+	}
+	for option := range strings.SplitSeq(mount.superOpts, ",") {
 		if option == "nobarrier" || option == "barrier=0" {
 			return fmt.Errorf("filesystem %s on %s has write barriers disabled", mount.fileSystem, mount.device)
 		}

@@ -918,4 +918,5 @@ D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SS
 | --- | --- | --- | --- |
 | E01–E05、M01–M06、A01–A06、F01–F07、T01–T03、H01、D01 | `bea5b8ea26f4cbd36c43677d3612856488d2aed5` | 原登记未记录 | 通过。原登记未保留逐用例证据。 |
 | A07、F08 | 无 | — | 原登记之后新增，尚无通过记录。 |
+| A08 | 无 | — | 尚无通过记录。 |
 | D02 | `153f4b0b6c88f9d1c0b3944cf353c6de08d948e8` | 2026-11-28，Colima 0.10.3 专用 profile `duckyard-e2e-20261128161227-1d95`（VZ、aarch64），Engine 29.5.2，Agent 用系统级 Compose 2.39.4 | 通过。镜像 `sha-153f4b0`，digest `sha256:302a4d0f…6939d`。容器以 UID 10001 运行并为 `healthy`，tini 为 PID 1。Agent 正式单元 `systemd-analyze verify` 退出码 0，以取出的 CA 注册并保持 Online/Ready，`NRestarts=0`。Firefox 专用 NSS profile 校验证书后，经 UI 安装 Whoami（`202`，Operation `succeeded`，VM 内 HTTP 200）。HTTPS（`coachpo/duckyard-apps`）与 SSH（VM sshd 只读 fixture，经 `compose.override.yaml` 挂载配置）来源均返回 `201`。`restart` 和 `down`/`up -d` 后，Host、实例、来源与 CA 指纹不变，Agent 重连，表单登录成功，两个来源重新同步返回 `200`。改为 `DUCKYARD_TLS_NAMES=d02-b.test,d02-c.test` 并重建后，SAN 含新名称，旧名校验失败。经 UI 卸载后 Operation `succeeded`，项目容器与网络为空，端口返回 `curl exit 7`。 |

@@ -202,7 +202,43 @@ func TestInheritedDataRejectsMountedSource(t *testing.T) {
 	}
 }
 
-func TestDeploymentMountResolvesPathAndDecodesMountInfo(t *testing.T) {
+func TestInheritedDataRejectsSymlinkedSourceDeployment(t *testing.T) {
+	a, docker, task := inheritanceAgent(t)
+	task.InheritDeploymentIDs = []string{"dep_source"}
+	unrelated := filepath.Join(a.projects, "dep_unrelated")
+	stored := writeStoredFile(t, unrelated, "data")
+	if err := os.Symlink(unrelated, filepath.Join(a.projects, "dep_source")); err != nil {
+		t.Fatal(err)
+	}
+	if result := runTask(t, a, task); result.ErrorCode != "AGENT_STORAGE_ERROR" || len(docker.commands) != 0 {
+		t.Fatalf("install = %+v, commands = %v", result, docker.commands)
+	}
+	requireStoredFile(t, stored, "data")
+	requireMissingPath(t, filepath.Join(a.projects, task.Deployment.ID, "data"))
+}
+
+func TestInheritedDataRejectsMountUnderDestination(t *testing.T) {
+	a, docker, task := inheritanceAgent(t)
+	task.InheritDeploymentIDs = []string{"dep_source"}
+	stored := writeStoredFile(t, filepath.Join(a.projects, "dep_source"), "data")
+	destination := filepath.Join(a.projects, task.Deployment.ID)
+	nested := filepath.Join(destination, "existing", "mount")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.readMountInfo = mountInfoFixture("/", resolved)
+	if result := runTask(t, a, task); result.ErrorCode != "INHERITED_DATA_UNMOVABLE" || len(docker.commands) != 0 {
+		t.Fatalf("install = %+v, commands = %v", result, docker.commands)
+	}
+	requireStoredFile(t, stored, "data")
+	requireMissingPath(t, filepath.Join(destination, "data"))
+}
+
+func TestNestedDeploymentMountResolvesPathAndDecodesMountInfo(t *testing.T) {
 	root := t.TempDir()
 	actual := filepath.Join(root, "has space", "dep_source")
 	if err := os.MkdirAll(actual, 0700); err != nil {
@@ -217,14 +253,17 @@ func TestDeploymentMountResolvesPathAndDecodesMountInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	point := filepath.Join(resolved, "data", "contains\u00a0unicode\tand\nbackslash\\040")
-	read := mountInfoFixture(filepath.Dir(resolved), resolved+"-sibling", point)
-	mountInfo, _ := read()
-	if _, mount, err := deploymentMount(filepath.Join(alias, "dep_source"), "100", mountInfo); mount != point || err != nil {
+	ancestor := filepath.Dir(resolved)
+	sibling := resolved + "-sibling"
+	mountInfo, _ := mountInfoFixture(ancestor, sibling, point)()
+	mounts, err := parseMountInfo(mountInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mount, err := nestedDeploymentMount(filepath.Join(alias, "dep_source"), mounts); mount != point || err != nil {
 		t.Fatalf("mount = %q, %v; want %q", mount, err, point)
 	}
-	read = mountInfoFixture(filepath.Dir(resolved), resolved+"-sibling")
-	mountInfo, _ = read()
-	if _, mount, err := deploymentMount(filepath.Join(alias, "dep_source"), "100", mountInfo); mount != "" || err != nil {
+	if mount, err := nestedDeploymentMount(filepath.Join(alias, "dep_source"), mounts[:2]); mount != "" || err != nil {
 		t.Fatalf("ancestor and sibling mounts blocked inheritance: %q, %v", mount, err)
 	}
 }
@@ -232,6 +271,7 @@ func TestDeploymentMountResolvesPathAndDecodesMountInfo(t *testing.T) {
 func TestInheritedDataRequiresCrashAtomicMove(t *testing.T) {
 	for _, tc := range []struct {
 		name, fileSystem, mountOptions, ext4Options string
+		readOnlyMount, readOnlyFileSystem           bool
 		optionsUnavailable                          bool
 		allowed                                     bool
 	}{
@@ -245,13 +285,23 @@ func TestInheritedDataRequiresCrashAtomicMove(t *testing.T) {
 		{name: "ext4 missing live options", fileSystem: "ext4", mountOptions: ",data=ordered", optionsUnavailable: true},
 		{name: "xfs", fileSystem: "xfs", allowed: true},
 		{name: "xfs without barriers", fileSystem: "xfs", mountOptions: ",nobarrier"},
+		{name: "xfs on a read-only bind mount", fileSystem: "xfs", readOnlyMount: true},
+		{name: "read-only xfs filesystem", fileSystem: "xfs", readOnlyFileSystem: true},
 		{name: "unverified btrfs profile", fileSystem: "btrfs"},
 		{name: "unverified overlay", fileSystem: "overlay"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, docker, task := inheritanceAgent(t)
 			a.readMountInfo = func() ([]byte, error) {
-				return []byte("100 99 8:1 / / rw - " + tc.fileSystem + " /dev/test rw" + tc.mountOptions + "\n"), nil
+				access, fsAccess := "rw", "rw"
+				if tc.readOnlyMount {
+					access = "ro"
+				}
+				if tc.readOnlyFileSystem {
+					fsAccess = "ro"
+				}
+				return fmt.Appendf(nil, "100 99 8:1 / / %s,relatime shared:12 - %s /dev/test %s%s\n",
+					access, tc.fileSystem, fsAccess, tc.mountOptions), nil
 			}
 			a.readExt4Options = func(device string) ([]byte, error) {
 				if device != "8:1" || tc.fileSystem != "ext4" {
@@ -381,10 +431,14 @@ func TestStoppingInheritingDeploymentDoesNotNeedItsData(t *testing.T) {
 
 func TestHeartbeatReportsDataInheritanceOnlyWhereDataCanMove(t *testing.T) {
 	for _, tc := range []struct {
-		fileSystem string
-		want       bool
-	}{{fileSystem: "xfs", want: true}, {fileSystem: "btrfs"}} {
-		t.Run(tc.fileSystem, func(t *testing.T) {
+		name, fileSystem, options string
+		want                      bool
+	}{
+		{name: "writable xfs", fileSystem: "xfs", options: "rw", want: true},
+		{name: "read-only xfs mount", fileSystem: "xfs", options: "ro"},
+		{name: "btrfs", fileSystem: "btrfs", options: "rw"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			a, _, _ := inheritanceAgent(t)
 			resolved, err := filepath.EvalSymlinks(a.projects)
 			if err != nil {
@@ -392,7 +446,7 @@ func TestHeartbeatReportsDataInheritanceOnlyWhereDataCanMove(t *testing.T) {
 			}
 			// The deployments directory may be its own disk.
 			a.readMountInfo = func() ([]byte, error) {
-				return fmt.Appendf(nil, "100 99 8:1 / %s rw - %s /dev/test rw\n", escapeMountInfo.Replace(resolved), tc.fileSystem), nil
+				return fmt.Appendf(nil, "100 99 8:1 / %s %s - %s /dev/test rw\n", escapeMountInfo.Replace(resolved), tc.options, tc.fileSystem), nil
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
