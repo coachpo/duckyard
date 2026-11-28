@@ -20,17 +20,43 @@ DUCKYARD_ENROLLMENT_TOKEN_FILE=/path/to/enrollment-token \
 
 ## Marketplace 来源
 
-在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。来源接受 `https://`、`ssh://` 和 Server 可读取的绝对 `file:///` Git URL。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
+在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。来源接受 `https://`、`ssh://`、`user@host:path` 形式的 SSH 地址，以及 Server 可读取的绝对 `file:///` Git URL。SSH 地址可以直接粘贴托管平台给出的克隆地址。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
 
-Server 通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。Git 拉取使用独立的配置和工作目录。为需要鉴权的来源配置只读凭据并限制凭据文件的读取权限。HTTPS 可使用限定到仓库 URL 的 `credential` helper，用 `useHttpPath = true` 区分同一站点的仓库。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
+Server 通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。Git 拉取使用独立的配置和工作目录，不读取 Server 用户自己的 Git 配置。HTTPS 来源的凭据写在专用配置中：用限定到仓库 URL 的 `credential` helper 提供只读凭据，用 `useHttpPath = true` 区分同一站点的仓库，并限制凭据文件的读取权限。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
 
-所有 `ssh://` 来源（含公开仓库）都要求在专用 Git 配置中显式设置 `core.sshCommand`。用专用 SSH 配置指定仓库的只读密钥、`IdentitiesOnly yes`、`BatchMode yes` 和可信的 `known_hosts`。
+SSH 来源使用 Server 进程自身的 SSH 环境，包括服务用户 `~/.ssh` 中的配置、密钥和 `known_hosts`，以及 `SSH_AUTH_SOCK` 指向的 ssh-agent。Server 环境中的 `GIT_SSH_COMMAND`、`GIT_SSH`，或专用 Git 配置中的 `core.sshCommand`，可以指定 SSH 命令，环境变量优先。拉取不连接终端，SSH 无法询问口令或确认主机密钥，因此主机须已在 `known_hosts` 中，密钥须无口令或已加载到 agent。
 
-`systemd` 安装时，在 Server 的 `server.env` 指定配置文件路径。配置和所引用的凭据须可由服务用户访问，并放在 `ProtectHome=true` 可访问的位置，例如 `/etc/duckyard/`。修改 Server 启动选项后重启服务。此后添加、同步或移除 Marketplace 通过 Web 即时生效。
+`systemd` 安装时，在 Server 的 `server.env` 指定 Git 配置文件路径。配置和所引用的凭据须可由服务用户访问，并放在 `ProtectHome=true` 可访问的位置，例如 `/etc/duckyard/`。服务用户没有家目录，SSH 来源要在 `server.env` 中设置 `GIT_SSH_COMMAND="ssh -F /etc/duckyard/marketplace-ssh.config"`，或在专用 Git 配置中设置等价的 `core.sshCommand`。在该 SSH 配置中指定仓库的只读密钥、`IdentitiesOnly yes` 和可信的 `UserKnownHostsFile`。修改 Server 启动选项或环境后重启服务。此后添加、同步或移除 Marketplace 通过 Web 即时生效。
 
-从 Git 托管平台复制到 `git@host:owner/repo.git` 时，在 **Add Marketplace** 中填写 `ssh://git@host/owner/repo.git`。即使个人终端能克隆仓库，也要核对 Server 服务用户能否读取专用 Git 配置、密钥和 `known_hosts`。通过 Web 添加或同步来源，验证 Server 自己的访问权限。
+### 拉取失败
 
-同步失败时查看该来源的错误，核实 Git URL、ref、凭据或错误指出的索引和包文件，修复后重新同步。Server 数据库保留最后成功的 commit 和包。恢复控制端状态时使用原状态目录，其中包含 Marketplace 快照、实例 Release 和其他持久状态。
+同步失败时，来源保留最后成功的 commit 和包，并显示失败原因。索引或包无效时，错误逐项列出所有无效的条目。恢复控制端状态时使用原状态目录，其中包含 Marketplace 快照、实例 Release 和其他持久状态。
+
+Web 只显示归类后的 Git 诊断，不转发 Git 的原始输出，因为其中可能含有凭据 helper 打印的内容。
+
+| 诊断 | 检查 |
+| --- | --- |
+| `the repository does not have Git ref …`、`the repository does not have the requested ref` | ref 的拼写。分支和标签同名时填写完整 ref。 |
+| `the repository did not serve the requested commit` | 远端须允许按 commit 拉取，例如 `uploadpack.allowReachableSHA1InWant`。否则改填分支或标签。 |
+| `Git authentication or authorization failed …` | HTTPS 检查专用配置中的 credential helper 和凭据权限。SSH 检查 Server 使用的密钥，以及它是否无口令或已加载到 agent。 |
+| `Git could not verify the HTTPS certificate` | Server 信任的 CA。私有 CA 可在专用配置中用 `http.<url>.sslCAInfo` 指定。 |
+| `Git could not verify the SSH host key` | 主机是否在 SSH 实际使用的 `known_hosts` 中。 |
+| `Git could not resolve the repository host`、`Git could not connect to the repository host` | Server 上的 DNS、网络和防火墙。 |
+| `Git could not find the repository …` | 地址拼写和读取权限。很多托管平台对无权读取的私有仓库也报告不存在。 |
+| `Git transport is not allowed for this repository URL` | 专用配置中的 `insteadOf` 是否把来源改写成了其他协议。 |
+| `Git could not read the repository …` | 用下面的命令查看 Git 的原始输出。 |
+| `marketplace.yaml: …`、`<包目录>: …` | 索引或包文件。发布前用 [`duckyard-server validate`](app-package.md#发布到-git-marketplace) 检查。 |
+
+个人终端能克隆，不代表 Server 也能读取。需要原始输出时，在 Server 上以服务用户身份、用与拉取相同的环境运行 `git ls-remote`。输出只在自己的终端查看。`setsid` 让命令脱离终端，与 Server 一样无法交互。
+
+```sh
+sudo -u duckyard-server setsid -w env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LC_ALL=C \
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/etc/duckyard/marketplace.gitconfig \
+  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 SSH_ASKPASS_REQUIRE=never \
+  git ls-remote -- https://git.example.com/team/apps.git
+```
+
+`GIT_CONFIG_GLOBAL` 填实际的专用配置路径，未配置时填 `/dev/null`。SSH 来源把 `GIT_ALLOW_PROTOCOL` 换成 `ssh`，并加上 `server.env` 中的 `GIT_SSH_COMMAND`。
 
 ## systemd
 

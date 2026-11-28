@@ -26,6 +26,9 @@ func env(name, fallback string) string {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "validate" {
+		os.Exit(validate(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		slog.Error("duckyard-server", "error", err)
 		os.Exit(1)

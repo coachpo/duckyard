@@ -61,7 +61,7 @@ function AddMarketplace({ onClose, onAdd }: { onClose: () => void; onAdd: () => 
     <Form onSubmit={add} error={error}>
       <div className="field">
         <label htmlFor="marketplace-url">Git repository URL</label>
-        <input ref={urlInput} id="marketplace-url" name="repositoryUrl" type="url" required readOnly={working}
+        <input ref={urlInput} id="marketplace-url" name="repositoryUrl" type="text" inputMode="url" required readOnly={working}
           autoCorrect="off" autoCapitalize="none" spellCheck={false} value={repositoryUrl}
           onChange={(event) => setRepositoryURL(event.target.value)} />
       </div>

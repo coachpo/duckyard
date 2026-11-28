@@ -46,9 +46,9 @@ Host 显示 **Online** 和 **Ready** 后，在 Catalog 选择 **Whoami**，选�
 
 ## 添加 Marketplace
 
-管理员在 **Catalog → Marketplaces → Add Marketplace** 输入 Git 仓库 URL，可选填分支、标签或 commit。返回 **Catalog** 即可看到新来源的包，选择包和目标 Host 后提交安装。Server 需要 `git` 命令来拉取 Marketplace。
+管理员在 **Catalog → Marketplaces → Add Marketplace** 输入 Git 仓库地址（如 `https://…` 或 `git@host:owner/repo.git`），可选填分支、标签或 commit。返回 **Catalog** 即可看到新来源的包，选择包和目标 Host 后提交安装。Server 需要 `git` 命令来拉取 Marketplace。
 
-Marketplace 可手动同步或移除。仓库需要根目录索引，私有来源使用单独配置的 Server 只读凭据。[包作者指南](docs/app-package.md#发布到-git-marketplace) · [Marketplace 运维](docs/operations.md#marketplace-来源)
+Marketplace 可手动同步或移除。仓库需要根目录索引，发布前可用 `duckyard-server validate` 检查。私有 HTTPS 来源使用 Server 专用 Git 配置中的只读凭据，SSH 来源使用 Server 自身的 SSH 环境。[包作者指南](docs/app-package.md#发布到-git-marketplace) · [Marketplace 运维](docs/operations.md#marketplace-来源)
 
 ## 文档
 

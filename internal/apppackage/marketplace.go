@@ -1,12 +1,12 @@
 package apppackage
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +29,58 @@ type marketplaceManifest struct {
 	Packages []string `json:"packages"`
 }
 
+const marketplaceIndex = "marketplace.yaml"
+
+// Problem is one reason a marketplace cannot be imported. Path names the
+// index, a package directory, or a file inside the marketplace.
+type Problem struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+func (p Problem) Error() string { return p.Path + ": " + p.Message }
+
+// Problems lists every invalid entry found in one marketplace snapshot.
+type Problems []Problem
+
+func (p Problems) Error() string {
+	messages := make([]string, len(p))
+	for i, problem := range p {
+		messages[i] = problem.Error()
+	}
+	return strings.Join(messages, "; ")
+}
+
+// RepositoryProtocol returns the Git transport for a Marketplace address: an
+// https://, ssh://, or absolute file:/// URL, or the SSH form user@host:path.
+// It rejects addresses that carry a password, a query, or a fragment.
+func RepositoryProtocol(address string) (string, bool) {
+	if strings.ContainsAny(address, "?#") {
+		return "", false
+	}
+	if !strings.Contains(address, "://") {
+		// Git reads host:path as SSH only when no slash precedes the colon.
+		login, path, ok := strings.Cut(address, ":")
+		user, host, hasUser := strings.Cut(login, "@")
+		return "ssh", ok && hasUser && user != "" && host != "" && path != "" && !strings.ContainsAny(login, "/") && !strings.Contains(host, "@")
+	}
+	u, err := url.Parse(address)
+	if err != nil || u.ForceQuery {
+		return "", false
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Scheme, u.Hostname() != "" && u.User == nil
+	case "ssh":
+		_, password := u.User.Password()
+		return u.Scheme, u.Hostname() != "" && !password
+	case "file":
+		return u.Scheme, u.Host == "" && u.User == nil && filepath.IsAbs(u.Path) && strings.HasPrefix(address, "file:///")
+	default:
+		return "", false
+	}
+}
+
 // FetchMarketplace reads regular blobs from one Git commit without checking out the repository.
 func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string) (Marketplace, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -39,9 +91,10 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 	}
 	defer os.RemoveAll(dir)
 
-	protocol, address, _ := strings.Cut(repositoryURL, "://")
-	protocol = strings.ToLower(protocol)
-	repositoryURL = protocol + "://" + address
+	protocol, _ := RepositoryProtocol(repositoryURL)
+	if scheme, address, ok := strings.Cut(repositoryURL, "://"); ok {
+		repositoryURL = strings.ToLower(scheme) + "://" + address
+	}
 	if configFile == "" {
 		configFile = os.DevNull
 	}
@@ -52,10 +105,20 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 		"GIT_ALLOW_PROTOCOL=" + protocol, "GIT_TERMINAL_PROMPT=0",
 		"SSH_ASKPASS_REQUIRE=never",
 	}
+	// SSH uses the Server's own SSH environment. OpenSSH finds ~/.ssh from the
+	// service user's passwd entry rather than HOME, so only the agent socket and
+	// Git's SSH command overrides need to pass through.
+	for _, name := range []string{"SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "GIT_SSH"} {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
 	git := func(args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir, cmd.Env = dir, env
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		// Without a controlling terminal, SSH fails instead of prompting for a
+		// passphrase or an unknown host key.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		cmd.WaitDelay = 2 * time.Second
 		cmd.Cancel = func() error {
 			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); !errors.Is(err, syscall.ESRCH) {
@@ -90,13 +153,6 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 			return Marketplace{}, fmt.Errorf("check Git ref %q: %w", ref, err)
 		}
 	}
-	if protocol == "ssh" {
-		command, err := git("config", "--global", "--includes", "--get", "core.sshCommand")
-		if err != nil || len(bytes.TrimSpace(command)) == 0 {
-			return Marketplace{}, errors.New("SSH requires core.sshCommand in the Server's Marketplace Git configuration")
-		}
-	}
-
 	fetchRef := ref
 	if fetchRef == "" {
 		fetchRef = "HEAD"
@@ -153,10 +209,10 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 		fields := strings.Fields(metadata)
 		if name != path+"\x00" || len(fields) != 4 ||
 			(fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
-			return nil, fmt.Errorf("%s must be a regular file in the Git commit", path)
+			return nil, Problem{path, "must be a regular file in the Git commit"}
 		}
 		if size, err := strconv.ParseInt(fields[3], 10, 64); err != nil || size > MaxPackageFileBytes {
-			return nil, fmt.Errorf("%s exceeds 1 MiB", path)
+			return nil, Problem{path, "exceeds 1 MiB"}
 		}
 		out, err = git("cat-file", "blob", fields[2])
 		if err != nil {
@@ -164,44 +220,108 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 		}
 		return out, nil
 	}
-
-	data, err := read("marketplace.yaml")
+	snapshot.Name, snapshot.Packages, err = readMarketplace(read)
 	if err != nil {
 		return Marketplace{}, err
 	}
+	return snapshot, nil
+}
+
+// ValidateMarketplace checks a marketplace directory with the rules an import
+// applies to a Git commit. It reads the working tree, so the result covers
+// uncommitted changes and files that Git ignores.
+func ValidateMarketplace(root string) error {
+	_, _, err := readMarketplace(func(name string) ([]byte, error) {
+		// Like a Git tree, parents must be real directories and the file a
+		// regular file; symbolic links are not followed.
+		path := root
+		parts := strings.Split(name, "/")
+		for i, part := range parts {
+			path = filepath.Join(path, part)
+			info, err := os.Lstat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, Problem{name, "not found"}
+			}
+			if err != nil {
+				return nil, err
+			}
+			last := i == len(parts)-1
+			if last && !info.Mode().IsRegular() || !last && !info.IsDir() {
+				return nil, Problem{name, "must be a regular file"}
+			}
+			if last && info.Size() > MaxPackageFileBytes {
+				return nil, Problem{name, "exceeds 1 MiB"}
+			}
+		}
+		return os.ReadFile(path)
+	})
+	return err
+}
+
+// readMarketplace checks the index and each package it lists on its own. It
+// returns Problems when entries are invalid and any other error when a file
+// cannot be read.
+func readMarketplace(read func(string) ([]byte, error)) (string, []*Package, error) {
+	var problem Problem
+	data, err := read(marketplaceIndex)
+	if errors.As(err, &problem) {
+		return "", nil, Problems{problem}
+	}
+	if err != nil {
+		return "", nil, err
+	}
 	var manifest marketplaceManifest
 	if err := decodeYAML(data, &manifest, nil); err != nil {
-		return Marketplace{}, fmt.Errorf("marketplace.yaml: %w", err)
+		return "", nil, Problems{{marketplaceIndex, err.Error()}}
 	}
-	snapshot.Name = strings.TrimSpace(manifest.Name)
-	if snapshot.Name == "" || len(snapshot.Name) > 128 || manifest.Packages == nil {
-		return Marketplace{}, errors.New("marketplace.yaml requires a name of up to 128 bytes and a packages list")
+	name := strings.TrimSpace(manifest.Name)
+	if name == "" || len(name) > 128 || manifest.Packages == nil {
+		return "", nil, Problems{{marketplaceIndex, "requires a name of up to 128 bytes and a packages list"}}
 	}
+	var problems Problems
+	var packages []*Package
 	versions := make(map[[2]string]bool)
 	for _, path := range manifest.Packages {
 		if path == "." || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00") {
-			return Marketplace{}, fmt.Errorf("marketplace.yaml: invalid package path %q", path)
+			problems = append(problems, Problem{marketplaceIndex, fmt.Sprintf("invalid package path %q", path)})
+			continue
 		}
-		app, err := read(path + "/app.yaml")
-		if err != nil {
-			return Marketplace{}, err
+		p, err := readMarketplacePackage(read, path)
+		if errors.As(err, &problem) {
+			problems = append(problems, problem)
+			continue
 		}
-		compose, err := read(path + "/compose.yaml")
 		if err != nil {
-			return Marketplace{}, err
-		}
-		p, err := Parse(app, compose)
-		if err != nil {
-			return Marketplace{}, fmt.Errorf("package %s: %w", path, err)
+			return "", nil, err
 		}
 		key := [2]string{p.Manifest.Metadata.ID, p.Manifest.Metadata.Version}
 		if versions[key] {
-			return Marketplace{}, fmt.Errorf("duplicate package %s %s", key[0], key[1])
+			problems = append(problems, Problem{path, fmt.Sprintf("duplicate package %s %s", key[0], key[1])})
+			continue
 		}
 		versions[key] = true
-		snapshot.Packages = append(snapshot.Packages, p)
+		packages = append(packages, p)
 	}
-	return snapshot, nil
+	if problems != nil {
+		return "", nil, problems
+	}
+	return name, packages, nil
+}
+
+func readMarketplacePackage(read func(string) ([]byte, error), dir string) (*Package, error) {
+	app, err := read(dir + "/app.yaml")
+	if err != nil {
+		return nil, err
+	}
+	compose, err := read(dir + "/compose.yaml")
+	if err != nil {
+		return nil, err
+	}
+	p, err := Parse(app, compose)
+	if err != nil {
+		return nil, Problem{dir, err.Error()}
+	}
+	return p, nil
 }
 
 func gitObjectFormat(ref string) string {

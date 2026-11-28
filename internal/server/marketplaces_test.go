@@ -357,36 +357,72 @@ func TestMarketplaceShortRefKeepsItsNamespace(t *testing.T) {
 	}
 }
 
-func TestMarketplaceSSHUsesOnlyExplicitConfiguration(t *testing.T) {
+func TestMarketplaceSSHUsesServerSSHEnvironment(t *testing.T) {
 	f := newFixture(t)
+	repo, _, commit := newMarketplaceRepository(t, "SSH", "8211", "/ping")
+	home, name := filepath.Dir(repo), filepath.Base(repo)
 	parent := t.TempDir()
 	gitFixture(t, parent, "init", "--bare", "--template=")
 	gitFixture(t, parent, "config", "--local", "core.sshCommand", "mock-ambient-ssh")
 	t.Setenv("TMPDIR", parent)
 	dir := t.TempDir()
-	ssh := filepath.Join(dir, "ssh")
-	trace := filepath.Join(dir, "ssh-called")
-	writeFixture(t, ssh, []byte("#!/bin/sh\n: > \"$(dirname \"$0\")/ssh-called\"\nexit 1\n"))
-	if err := os.Chmod(ssh, 0700); err != nil {
-		t.Fatal(err)
+	// The fake SSH serves the remote command locally from home, as sshd would
+	// for the login user, and records whether it could reach a terminal.
+	writeFixture(t, filepath.Join(dir, "ssh"), []byte(`#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$@" > "$dir/ssh-args"
+if : </dev/tty 2>/dev/null; then : > "$dir/ssh-tty"; fi
+for last; do :; done
+eval "set -- $last"
+cd '`+home+`' && exec env -u GIT_DIR git upload-pack "$2"
+`))
+	writeFixture(t, filepath.Join(dir, "override"), []byte("#!/bin/sh\n: > \"$(dirname \"$0\")/override-called\"\nexit 1\n"))
+	for _, script := range []string{"ssh", "override"} {
+		if err := os.Chmod(filepath.Join(dir, script), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	post := func(repositoryURL string) apiError {
+	post := func(repositoryURL string, status int) []byte {
 		t.Helper()
-		return extract[apiError](t, f.request(f.client, true, "POST", "/marketplaces", map[string]string{"repositoryUrl": repositoryURL}, "", 422))
+		return f.request(f.client, true, "POST", "/marketplaces", map[string]string{"repositoryUrl": repositoryURL}, "", status)
 	}
-	if failed := post("ssh://example.invalid/repo"); !strings.Contains(failed.Detail, "SSH requires core.sshCommand") {
-		t.Errorf("SSH accepted configuration outside the dedicated file: %s", failed.Detail)
+
+	for _, address := range []string{"git@example.invalid:" + name, "ssh://git@example.invalid" + repo} {
+		source := extract[marketplace](t, post(address, 201))
+		args, err := os.ReadFile(filepath.Join(dir, "ssh-args"))
+		if err != nil || source.Commit != commit || source.RepositoryURL != address || !strings.Contains(string(args), "git@example.invalid\n") {
+			t.Fatalf("%s: SSH fetch went wrong: source=%+v args=%q err=%v", address, source, args, err)
+		}
 	}
+	if _, err := os.Stat(filepath.Join(dir, "ssh-tty")); !os.IsNotExist(err) {
+		t.Errorf("SSH could open a terminal for prompts or its marker could not be checked: %v", err)
+	}
+	for _, address := range []string{"example.invalid:" + name, "git@example.invalid:", "git@example.invalid:" + name + "#main", "./git@example.invalid:" + name} {
+		if failed := extract[apiError](t, post(address, 422)); failed.Code != "INVALID_REPOSITORY_URL" {
+			t.Errorf("%s: expected an invalid address, got %+v", address, failed)
+		}
+	}
+
+	t.Setenv("GIT_SSH_COMMAND", filepath.Join(dir, "override"))
+	post("git@example.invalid:"+name, 422)
+	if _, err := os.Stat(filepath.Join(dir, "override-called")); err != nil {
+		t.Errorf("GIT_SSH_COMMAND from the Server environment was not used: %v", err)
+	}
+	os.Unsetenv("GIT_SSH_COMMAND")
+
 	f.stop()
 	f.config.MarketplaceGitConfig = filepath.Join(dir, "marketplace.config")
 	writeFixture(t, f.config.MarketplaceGitConfig, []byte("[url \"ssh://example.invalid/\"]\n  insteadOf = https://example.invalid/\n"))
 	f.start()
-	if failed := post("https://example.invalid/repo"); !strings.Contains(failed.Detail, "Git transport") {
+	if err := os.Remove(filepath.Join(dir, "ssh-args")); err != nil {
+		t.Fatal(err)
+	}
+	if failed := extract[apiError](t, post("https://example.invalid/repo", 422)); !strings.Contains(failed.Detail, "Git transport") {
 		t.Errorf("expected the URL transport to be enforced: %s", failed.Detail)
 	}
-	if _, err := os.Stat(trace); !os.IsNotExist(err) {
-		t.Errorf("ambient SSH was invoked or its marker could not be checked: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "ssh-args")); !os.IsNotExist(err) {
+		t.Errorf("a rewritten HTTPS address reached SSH or its marker could not be checked: %v", err)
 	}
 }
 

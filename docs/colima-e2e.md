@@ -24,7 +24,7 @@
 | Host 注册、mTLS、身份重放、Online/Ready | Go 测试发真实 TLS/CSR 请求，Agent 行为由测试客户端驱动；浏览器规格覆盖令牌和复制反馈 | E03、E04、F01、F03、H01 |
 | Host 列表/详情、标签、维护、系统/Host 资源、Host 实例视图与隔离 | API 定义标签替换与 Online 聚合；浏览器规格覆盖标签表单、资源显示和未知状态；Server 测试覆盖按 Host 领取 | E05、A01、F01、F03、H01 |
 | 内置包、搜索与来源/版本、包校验 | Go 包测试校验 schema、Compose、配置和渲染；浏览器规格模拟 Catalog 与来源安装选择 | M01、M02、A01、A04 |
-| Git 添加、ref、同步竞争、认证、快照保留、移除 | Server 测试使用临时 file Git、真实 smart HTTPS 与测试 helper；SSH 有配置隔离测试，使用替身；浏览器规格模拟 Marketplace 写入与失败 | M02–M06、A04、F02 |
+| Git 添加、ref、同步竞争、认证、快照保留、移除 | Server 测试使用临时 file Git、真实 smart HTTPS 与测试 helper；SSH 用替身验证 `ssh://` 与 `user@host:path` 拉取、Server SSH 环境和无终端；浏览器规格模拟 Marketplace 写入与失败 | M02–M06、A04、F02 |
 | 安装、幂等、配置与 Secret、停止、启动、重启、卸载、数据保留 | Server 测试覆盖任务/修订/幂等；Agent 测试的 Compose 运行时为替身，覆盖回执、重放、回滚与数据路径；浏览器规格覆盖配置编辑及生命周期交互 | A01–A06、F01–F07 |
 | 托管多容器启动、初始化失败重试和中断恢复 | Agent 运行时替身覆盖依赖等待、失败诊断、重试与接续。Server 测试覆盖按 Agent 能力受理和派发。[Agent 启动测试](../internal/agent/startup_test.go) · [Server 任务测试](../internal/server/server_test.go) | A07、F08 |
 | 状态筛选、Operation 历史和事件、健康、日志、资源 | Server 测试覆盖同代次报告、遥测保留和脱敏；Agent 测试使用探测 HTTP 服务和 Docker 替身；Web 使用 JSON 轮询 | E05、A01、A02、A05、A06、F01、F03、F05 |
@@ -639,7 +639,9 @@ vm mv "$vm_root/market.git" "$vm_root/ssh-market.git"
 vm cat /etc/ssh/ssh_host_ed25519_key.pub |
   awk -v host="[127.0.0.1]:$ssh_port" '{print host,$1,$2}' >"$fixture/git-known-hosts"
 cat >"$fixture/git-ssh.config" <<CONF
-Host 127.0.0.1
+Host 127.0.0.1 duckyard-e2e-ssh
+  HostName 127.0.0.1
+  Port $ssh_port
   IdentityFile "$fixture/git-ssh-key"
   IdentityAgent none
   IdentitiesOnly yes
@@ -649,6 +651,7 @@ Host 127.0.0.1
 CONF
 g config --file "$git_cfg" core.sshCommand "ssh -F \"$fixture/git-ssh.config\""
 ssh_url="ssh://$ssh_user@127.0.0.1:$ssh_port$vm_root/ssh-market.git"
+scp_url="$ssh_user@duckyard-e2e-ssh:$vm_root/ssh-market.git"
 ```
 
 若生成的配置路径或绑定地址不同，从该 profile 的 Lima 配置取得实际值再继续。VM 重建后重取其主机公钥、端口及用户。SSH fixture 的读权限只有本轮专用 key，不依赖个人 SSH agent 或任何 GitHub 账户。[Git URL 与配置](operations.md#marketplace-来源)
@@ -766,9 +769,9 @@ E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$c
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
 | --- | --- | --- | --- |
 | M01 内置 Catalog 与校验 | E01。搜索 Whoami，清空和搜索无命中。API 查 `GET /api/v1/apps/whoami`，用 `POST /api/v1/apps/validate` 分别校验原 Whoami、Probe 和带越权字段的 Compose | UI 与 API 都出现内置 Whoami `1.0.0`，搜索结果正确。两个有效包 `200 valid=true`，坏包 `422 INVALID_PACKAGE`。校验前后 Catalog、实例及项目无变化 | `M01/` 保存 Catalog、校验问题码和资源对照。删除临时无效文件 |
-| M02 file 来源、ref 与来源身份 | fixture A。UI 添加 `$file_url`，Ref `fixture-a`，再以 A 完整 commit 注册一个来源。负例用 `same`、不存在的 ref、含 HTTPS userinfo 或 scp 式 SSH 地址。用 API 按来源/版本查询同 ID Whoami | 两条正确来源都到 A，短 tag 保存为 `refs/tags/fixture-a`，commit 固定。`same` 报有歧义，`refs/heads/same` 可用。不存在的 ref `422 MARKETPLACE_IMPORT_FAILED`，不支持的 URL `422 INVALID_REPOSITORY_URL`。Git 详情遗漏版本 `400 VERSION_REQUIRED`，错误组合 `404 APP_NOT_FOUND`；内置和 Git 来源的不同默认值可见 | `M02/` 保存来源 ID、规范化 ref、commit 和校验响应。保留一个 pin A 的 file 来源供 F05/F06，移除其余临时来源 |
+| M02 file 来源、ref 与来源身份 | fixture A。UI 添加 `$file_url`，Ref `fixture-a`，再以 A 完整 commit 注册一个来源。负例用 `same`、不存在的 ref、含 HTTPS userinfo 的地址。用 API 按来源/版本查询同 ID Whoami | 两条正确来源都到 A，短 tag 保存为 `refs/tags/fixture-a`，commit 固定。`same` 报有歧义，`refs/heads/same` 可用。不存在的 ref `422 MARKETPLACE_IMPORT_FAILED`，不支持的 URL `422 INVALID_REPOSITORY_URL`。Git 详情遗漏版本 `400 VERSION_REQUIRED`，错误组合 `404 APP_NOT_FOUND`；内置和 Git 来源的不同默认值可见 | `M02/` 保存来源 ID、规范化 ref、commit 和校验响应。保留一个 pin A 的 file 来源供 F05/F06，移除其余临时来源 |
 | M03 私有 HTTPS | E01 与 smart HTTPS fixture，helper 先读错密码。UI 添加 `$https_url`，Ref 留空；用 API 核对来源列表。切换为正确测试密码后从 UI 重试 | 错密码 UI 显示 Git 鉴权错误，API 等价为 `422 MARKETPLACE_IMPORT_FAILED`，来源无记录，测试口令无回显。正确密码添加 `201`，来源在 A，Catalog 可按来源辨认。`git http-backend` 实际收到 upload-pack | `M03/` 保存错误/成功响应、两次列表和 fixture 的脱敏日志，保留正确凭据和来源给 A04/M05 |
-| M04 私有 SSH | 本轮 VM 只读仓库、专用 key 和 known_hosts。UI 输入 `$ssh_url` 添加。需要验证错误 key 时生成同轮未授权 key，暂换 SSH 配置的 IdentityFile，或用同一来源的 Sync 验证 | 真实 sshd 拉取 A。未授权 key 拒绝，失败诊断不包含密钥或原始远端输出；恢复 key 后可再次同步。`git@host:path` 的拒绝由 M02 覆盖 | `M04/` 保存 URL、commit、成功/失败状态和 sshd 脱敏片段，移除 SSH 来源，保留 VM 凭据仅供本轮 |
+| M04 私有 SSH | 本轮 VM 只读仓库、专用 key 和 known_hosts。UI 输入 `$ssh_url` 添加，移除后再输入 `$scp_url` 添加。需要验证错误 key 时生成同轮未授权 key，暂换 SSH 配置的 IdentityFile，或用同一来源的 Sync 验证 | 两种写法都经真实 sshd 拉取 A，来源列表保存所填写法。未授权 key 拒绝，失败诊断不包含密钥或原始远端输出；恢复 key 后可再次同步 | `M04/` 保存 URL、commit、成功/失败状态和 sshd 脱敏片段，移除 SSH 来源，保留 VM 凭据仅供本轮 |
 | M05 同步、并发和坏快照 | A04 已从 HTTPS A 安装 Probe。提交 B，UI Sync。再提交坏快照，以 `hold-sync` 门槛并发发两次 Sync。在第一请求挂起时查询 Catalog，再释放门槛。提交修复 C 并同步 | B 更新来源 commit 和可选包版本。阻塞期间仍读到 B；并发第二请求 `409 MARKETPLACE_SYNC_IN_PROGRESS`；第一请求校验失败 `422 MARKETPLACE_SYNC_FAILED`，`commit`、`syncedAt`、包仍为 B，`syncError` 更新。修复后 commit 到 C 且错误清除。已安装 A 实例始终保留其版本、响应和 Release | `M05/` 保存 A/B/坏/C SHA、两次响应、同步前/中/后快照和 A 实例探测。移除门槛文件，保留修复后的 fixture |
 | M06 移除来源 | M05、Probe 仍由 A Release 运行。UI Remove HTTPS 来源并确认，对比 `GET /marketplaces`、Catalog 和固定 file 来源。用已移除来源的 ID 请求包详情/安装 | 删除 `204`，已移除来源和包从列表消失，旧来源查包/新安装返回 `404 APP_NOT_FOUND`。其他来源可用，Probe 仍响应，A04 后半段可继续改配置/重启 | `M06/` 保存删除响应、列表和 Probe HTTP，固定 file 来源留待 F05/F06 |
 

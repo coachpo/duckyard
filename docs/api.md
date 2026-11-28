@@ -19,7 +19,7 @@ JSON 请求使用 `Content-Type: application/json`。业务失败以 `applicatio
 | `POST /marketplaces/{id}/sync` | 拉取并验证配置指向的 ref，原子替换快照，返回 `200` 和新来源。 |
 | `DELETE /marketplaces/{id}` | `204`，移除该来源及其可安装包。 |
 
-添加失败返回 `422 MARKETPLACE_IMPORT_FAILED`，此时来源尚未注册。同步失败返回 `422 MARKETPLACE_SYNC_FAILED`，`detail` 给出失败原因，`commit` 和 `syncedAt` 保持为上次成功值。对同一来源重复发起正在执行的同步会返回 `409 MARKETPLACE_SYNC_IN_PROGRESS`。已提交的安装和后续实例操作使用 Release 中保存的包。包的校验和发布方法见 [App Package](app-package.md#验证包)。
+添加失败返回 `422 MARKETPLACE_IMPORT_FAILED`，此时来源尚未注册。同步失败返回 `422 MARKETPLACE_SYNC_FAILED`，`detail` 给出失败原因，索引或包无效时逐项列出所有无效的条目，`commit` 和 `syncedAt` 保持为上次成功值。对同一来源重复发起正在执行的同步会返回 `409 MARKETPLACE_SYNC_IN_PROGRESS`。已提交的安装和后续实例操作使用 Release 中保存的包。包的校验和发布方法见 [App Package](app-package.md#验证包)。
 
 Host 的连接状态反映 Server 多久前收到心跳，运行时状态反映 Agent 最后一次报告的 Docker 就绪情况，首个心跳前为未知。维护状态由管理员设置，决定是否接受新安装。处于 Active 的 Host 即使暂时离线或 Docker 未就绪也可以排队，任务等待原 Host 执行。
 

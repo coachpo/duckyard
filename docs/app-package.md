@@ -18,7 +18,15 @@ packages:
   - packages/bark
 ```
 
-每项路径从仓库根目录开始，使用 `/` 分隔。索引与包文件须为同一 Git commit 中的普通文件。索引仅接受一个 YAML 对象，`name` 最多 128 字节，`packages` 明确列出目录（允许空列表）。Server 校验索引中每个目录内的 `app.yaml` 和 `compose.yaml`。任一包无效时整次同步失败，管理员仍可安装上一份快照中的包。要同时发布同一包的多个版本，请为每个版本声明一个目录。
+每项路径从仓库根目录开始，使用 `/` 分隔。索引与包文件须为同一 Git commit 中的普通文件。索引仅接受一个 YAML 对象，`name` 最多 128 字节，`packages` 明确列出目录（允许空列表）。Server 校验索引中每个目录内的 `app.yaml` 和 `compose.yaml`。任一包无效时整次同步失败，错误列出所有无效的条目，管理员仍可安装上一份快照中的包。要同时发布同一包的多个版本，请为每个版本声明一个目录。
+
+推送前，在仓库根目录用 Server 的二进制检查 Marketplace：
+
+```sh
+duckyard-server validate .
+```
+
+命令按导入时的规则逐个检查索引列出的包，列出全部问题。参数可以是仓库目录或其中的 `marketplace.yaml`，`--json` 输出 `valid` 和 `problems`（每项含 `path`、`message`）。退出码 `0` 表示通过，`1` 表示有问题，`2` 表示无法检查，此时 stdout 无输出。命令读取工作区，未提交的改动也会被检查，而 Server 导入的是推送后的 commit。
 
 ## 受控 Compose
 

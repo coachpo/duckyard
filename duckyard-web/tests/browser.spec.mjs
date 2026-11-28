@@ -769,7 +769,7 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
     id: 'mkt_primary', name: 'Duckyard Apps', repositoryUrl: 'file:///fixtures/primary', commit: 'a'.repeat(40),
     syncedAt: '2026-11-25T10:00:00Z',
   }
-  const secondary = { ...primary, id: 'mkt_secondary', repositoryUrl: 'file:///fixtures/secondary', ref: 'release' }
+  const secondary = { ...primary, id: 'mkt_secondary', repositoryUrl: 'git@git.example.invalid:fixtures/secondary.git', ref: 'release' }
   let sources = [primary]
   const bark = (source) => ({ ...app, source, metadata: { id: 'bark', name: 'Bark', version: '2.3.9' } })
   handlers.set('GET /marketplaces', (route) => route.fulfill({ json: sources }))

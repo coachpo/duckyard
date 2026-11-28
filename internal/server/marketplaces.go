@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"net/url"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -48,8 +46,8 @@ func (s *Server) addMarketplace(w http.ResponseWriter, r *http.Request) error {
 	}
 	repositoryURL := strings.TrimSpace(body.RepositoryURL)
 	ref := strings.TrimSpace(body.Ref)
-	if !validRepositoryURL(repositoryURL) {
-		return issue(422, "INVALID_REPOSITORY_URL", "Use an HTTPS, SSH, or absolute file:/// Git repository URL without a password, query, or fragment.")
+	if _, ok := apppackage.RepositoryProtocol(repositoryURL); !ok {
+		return issue(422, "INVALID_REPOSITORY_URL", "Use an HTTPS, SSH, user@host:path, or absolute file:/// Git repository address without a password, query, or fragment.")
 	}
 
 	m := marketplace{packageSource: packageSource{
@@ -71,27 +69,6 @@ func (s *Server) addMarketplace(w http.ResponseWriter, r *http.Request) error {
 	}
 	reply(w, 201, m)
 	return nil
-}
-
-func validRepositoryURL(repositoryURL string) bool {
-	u, err := url.Parse(repositoryURL)
-	if err != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(repositoryURL, "#") {
-		return false
-	}
-	if _, _, ok := strings.Cut(repositoryURL, "://"); !ok {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return u.Hostname() != "" && u.User == nil
-	case "ssh":
-		_, password := u.User.Password()
-		return u.Hostname() != "" && !password
-	case "file":
-		return u.Host == "" && u.User == nil && filepath.IsAbs(u.Path) && strings.HasPrefix(repositoryURL, "file:///")
-	default:
-		return false
-	}
 }
 
 func (s *Server) syncMarketplace(w http.ResponseWriter, r *http.Request) error {
