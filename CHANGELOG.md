@@ -6,6 +6,7 @@
 - 支持通过 HTTPS 注册 Linux Agent、查看 Host 连接与 Docker 状态、管理标签和维护状态，以及查看应用健康、日志和资源。
 - 支持安装、配置更新、启动、停止、重启和卸载。管理员可查看操作进度和历史。卸载后保留声明式数据。
 - 提供 `homelab.dev/v1` App Package、JSON Schema、固定镜像内容的 Whoami 示例，以及 Server 和 Agent 的 systemd 单元。
+- Server 提供 `linux/amd64` 和 `linux/arm64` 容器镜像及 Compose 文件。镜像包含 Web 和内置 Catalog，由 GitHub Actions 在 main 分支和版本标签上发布到 GHCR。
 - 管理员可在 Web 添加、同步和移除 Git Marketplace，来源可填写 HTTPS、`ssh://` 或托管平台给出的 `git@host:path` 地址，包括配置了只读访问的私有来源。SSH 来源使用 Server 自身的 SSH 环境。添加来源后即可在 Catalog 安装其中的包。
 - 包作者可用 `duckyard-server validate` 在推送前检查 Marketplace 仓库。检查和同步失败时都会列出所有无效的条目。
 - 实例详情提供容器 Web Terminal，支持自动选择 shell，也可手动选择 `sh`、`bash` 或 `ash`。

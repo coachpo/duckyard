@@ -26,6 +26,8 @@ packages:
 duckyard-server validate .
 ```
 
+没有本地二进制时，可以用 [Server 镜像](operations.md#docker-compose)检查：`docker run --rm -v "$PWD:/repo:ro" ghcr.io/coachpo/duckyard-server:latest validate /repo`。
+
 命令按导入时的规则逐个检查索引列出的包，列出全部问题。参数可以是仓库目录或其中的 `marketplace.yaml`，`--json` 输出 `valid` 和 `problems`（每项含 `path`、`message`）。退出码 `0` 表示通过，`1` 表示有问题，`2` 表示无法检查，此时 stdout 无输出。命令读取工作区，未提交的改动也会被检查，而 Server 导入的是推送后的 commit。
 
 ## 受控 Compose

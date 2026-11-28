@@ -1,0 +1,31 @@
+# Duckyard Server. Values come from .env next to this file; the Agent keeps
+# running on each Linux Host. See docs/operations.md#docker-compose.
+name: duckyard
+
+services:
+  server:
+    image: ${DUCKYARD_IMAGE:-ghcr.io/coachpo/duckyard-server:latest}
+    restart: unless-stopped
+    ports:
+      - ${DUCKYARD_PUBLISH:-127.0.0.1:8443}:8443
+    environment:
+      DUCKYARD_TLS_NAMES: ${DUCKYARD_TLS_NAMES:-}
+      DUCKYARD_ADMIN_PASSWORD_FILE: /run/secrets/admin-password
+    secrets:
+      - admin-password
+    volumes:
+      - state:/var/lib/duckyard-server
+    healthcheck:
+      # Liveness only: the built-in certificate is signed by the Server's own CA.
+      test: ["CMD", "wget", "-q", "--spider", "--no-check-certificate", "https://127.0.0.1:8443/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+secrets:
+  admin-password:
+    file: ./admin-password
+
+volumes:
+  state:

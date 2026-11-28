@@ -44,6 +44,8 @@ DUCKYARD_ENROLLMENT_TOKEN='<enrollment-token>' ./bin/duckyard-agent \
 
 Host 显示 **Online** 和 **Ready** 后，在 Catalog 选择 **Whoami**，选择这台 Host 并填写实例 ID。实例详情会显示任务和健康状态。安装成功后，在所选 Host 上执行 `curl -fsS http://127.0.0.1:8081/`。
 
+Server 也可以用发布到 GHCR 的镜像以 Docker Compose 运行，Agent 仍直接运行在 Host 上，见[容器部署](docs/operations.md#docker-compose)。
+
 ## 添加 Marketplace
 
 管理员在 **Catalog → Marketplaces → Add Marketplace** 输入 Git 仓库地址（如 `https://…` 或 `git@host:owner/repo.git`），可选填分支、标签或 commit。返回 **Catalog** 即可看到新来源的包，选择包和目标 Host 后提交安装。Server 需要 `git` 命令来拉取 Marketplace。

@@ -58,6 +58,49 @@ sudo -u duckyard-server setsid -w env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=
 
 `GIT_CONFIG_GLOBAL` 填实际的专用配置路径，未配置时填 `/dev/null`。SSH 来源把 `GIT_ALLOW_PROTOCOL` 换成 `ssh`，并加上 `server.env` 中的 `GIT_SSH_COMMAND`。
 
+## Docker Compose
+
+Server 可以作为容器运行。镜像 `ghcr.io/coachpo/duckyard-server` 由 [GitHub Actions](../.github/workflows/server-image.yml) 在测试通过后构建，包含 Web 和内置 Catalog，支持 `linux/amd64` 与 `linux/arm64`。推送版本标签 `vX.Y.Z` 时发布 `X.Y.Z`、`X.Y` 和 `latest`，main 分支发布 `edge`，每次发布另带 `sha-<短哈希>`。容器内的 Server 不访问 Docker。Agent 仍按 [systemd](#systemd) 安装在各 Linux Host 上，因为它调用本机 Compose，实例数据路径也要与 Docker Engine 看到的 Host 路径一致。
+
+在 Server Host 上复制 [Compose 目录](../deploy/compose/)，在其中创建管理员密码文件。容器以 UID `10001` 运行，密码文件须能被该 UID 读取。
+
+```sh
+(umask 077; openssl rand -hex 24 > admin-password)
+sudo chown 10001:10001 admin-password
+```
+
+在同一目录的 `.env` 中按需覆盖默认值。
+
+```ini
+DUCKYARD_IMAGE=ghcr.io/coachpo/duckyard-server:1.0.0
+DUCKYARD_PUBLISH=0.0.0.0:8443
+DUCKYARD_TLS_NAMES=homelab.home.arpa
+```
+
+`DUCKYARD_IMAGE` 默认为 `latest`。`DUCKYARD_PUBLISH` 默认只发布到 Host 回环 `127.0.0.1:8443`，同机 Agent 可用 `https://localhost:8443` 连接。远程注册时改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 等 Host 防火墙规则，需要限制来源时按 Docker 的防火墙文档另行配置。
+
+```sh
+docker compose up -d
+docker compose ps
+docker compose cp server:/var/lib/duckyard-server/ca.crt ./ca.crt
+```
+
+`docker compose ps` 显示 `healthy` 后，按[同机启动](../README.md#同机启动)或[注册远程 Host](#注册远程-host) 使用取出的 `ca.crt`。日志用 `docker compose logs server` 查看。
+
+控制端状态位于命名卷 `duckyard_state`，内容与 [Server 状态目录](#状态与重启)相同。不要用 `docker compose down -v` 删除它。改用 Host 目录挂载时，目录所有者须为 `10001`，权限为 `0700`。升级时修改 `DUCKYARD_IMAGE`，再运行 `docker compose pull` 和 `docker compose up -d`。
+
+其他 [Server 选项](../cmd/duckyard-server/main.go)写在同目录的 `compose.override.yaml` 中。以下示例为 Marketplace 提供专用 Git 配置和 SSH 配置。`marketplace/` 下的文件，包括 SSH 私钥和 `known_hosts`，须由 UID `10001` 所有，私钥权限为 `0600`。配置内引用的路径使用容器内的 `/etc/duckyard/`。自定义证书同理，挂载证书和私钥后设置 `DUCKYARD_TLS_CERT` 与 `DUCKYARD_TLS_KEY`。
+
+```yaml
+services:
+  server:
+    environment:
+      DUCKYARD_MARKETPLACE_GIT_CONFIG: /etc/duckyard/marketplace.gitconfig
+      GIT_SSH_COMMAND: ssh -F /etc/duckyard/marketplace-ssh.config
+    volumes:
+      - ./marketplace:/etc/duckyard:ro
+```
+
 ## systemd
 
 在各组件所在的 Linux Host 上安装对应的[单元文件](../deploy/systemd/)。在 Server Host 上运行以下命令，`var/admin-password` 来自同机启动步骤。
@@ -163,7 +206,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 | 现象 | 检查 |
 | --- | --- |
-| Server 无法访问 | 用 `GET /healthz` 检查 Server 和 SQLite。检查 `systemctl status duckyard-server` 和 `journalctl -u duckyard-server`。 |
+| Server 无法访问 | 用 `GET /healthz` 检查 Server 和 SQLite。检查 `systemctl status duckyard-server` 和 `journalctl -u duckyard-server`，容器部署检查 `docker compose ps` 和 `docker compose logs server`。 |
 | Host 为 `offline` | 比较 `lastSeen` 与离线阈值。通过 `systemctl status duckyard-agent` 和 `journalctl -u duckyard-agent` 检查进程、Server 地址、CA 和连接。 |
 | Host 为 `online` 但 Docker `not_ready` | 查看 Host 的 `runtimeDetail`。用 `docker compose version` 和 `docker info` 核对插件和 Engine，同时检查 Agent 服务用户是否可访问配置的 socket，插件是否安装在系统目录。 |
 | 一直排队 | 检查指定 Host 的连接和 Docker 状态。已排队的任务等待原 Host 恢复。若安装请求被拒，另查 Host 是否处于维护状态。 |

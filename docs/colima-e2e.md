@@ -16,11 +16,11 @@
 
 ## 覆盖矩阵
 
-现有覆盖一栏表示仓库中可直接读到的测试边界。真实环境用例均需实跑。完整验收包括主体 `E/M/A/F/T`、双 VM 的 `H01`、Linux 单元的 `D01` 和需要精确控制时序的 `F07`。资源或依赖不足时按用例记录 `BLOCKED` 及缺失条件。
+现有覆盖一栏表示仓库中可直接读到的测试边界。真实环境用例均需实跑。完整验收包括主体 `E/M/A/F/T`、双 VM 的 `H01`、Linux 单元的 `D01`、Compose 部署的 `D02` 和需要精确控制时序的 `F07`。资源或依赖不足时按用例记录 `BLOCKED` 及缺失条件。
 
 | 流程 | 实现与现有覆盖 | 真实用例 |
 | --- | --- | --- |
-| 启动、HTTPS、登录、退出与授权 | Server 托管构建后的 Web；Go 测试使用 TLS/SQLite 测试服务，验证 CA 恢复约束、Cookie 退出/到期与日志流；浏览器规格模拟 API | E01、E02、F02、D01 |
+| 启动、HTTPS、登录、退出与授权 | Server 托管构建后的 Web；Go 测试使用 TLS/SQLite 测试服务，验证 CA 恢复约束、Cookie 退出/到期与日志流；浏览器规格模拟 API | E01、E02、F02、D01、D02 |
 | Host 注册、mTLS、身份重放、Online/Ready | Go 测试发真实 TLS/CSR 请求，Agent 行为由测试客户端驱动；浏览器规格覆盖令牌和复制反馈 | E03、E04、F01、F03、H01 |
 | Host 列表/详情、标签、维护、系统/Host 资源、Host 实例视图与隔离 | API 定义标签替换与 Online 聚合；浏览器规格覆盖标签表单、资源显示和未知状态；Server 测试覆盖按 Host 领取 | E05、A01、F01、F03、H01 |
 | 内置包、搜索与来源/版本、包校验 | Go 包测试校验 schema、Compose、配置和渲染；浏览器规格模拟 Catalog 与来源安装选择 | M01、M02、A01、A04 |
@@ -29,7 +29,7 @@
 | 托管多容器启动、初始化失败重试和中断恢复 | Agent 运行时替身覆盖依赖等待、失败诊断、重试与接续。Server 测试覆盖按 Agent 能力受理和派发。[Agent 启动测试](../internal/agent/startup_test.go) · [Server 任务测试](../internal/server/server_test.go) | A07、F08 |
 | 状态筛选、Operation 历史和事件、健康、日志、资源 | Server 测试覆盖同代次报告、遥测保留和脱敏；Agent 测试使用探测 HTTP 服务和 Docker 替身；Web 使用 JSON 轮询 | E05、A01、A02、A05、A06、F01、F03、F05 |
 | 实例终端、安全边界、重连与回收 | Server 测试覆盖 HTTPS/WSS 与 Host/会话绑定；Agent 用 Unix socket 上的 Docker 替身；浏览器规格模拟 WS 帧 | T01–T03、H01 |
-| 前台部署、容器真实运行、组件及 Engine 重启、Linux 服务安装 | 前台与 systemd 两种入口；故障恢复现有 Go 测试以本地替身为主 | E01–E04、F01–F07、D01 |
+| 前台部署、容器真实运行、组件及 Engine 重启、Linux 服务安装 | 前台、systemd 与 Server 容器三种入口；故障恢复现有 Go 测试以本地替身为主 | E01–E04、F01–F07、D01、D02 |
 
 仓库验证入口为 `go test -race ./...`、`go vet ./...`、`npm --prefix duckyard-web test`、`npm --prefix duckyard-web run test:browser` 和 Web build。`test:browser` 使用 Playwright 和 Vite，统一替换 `/api/v1/**`，终端使用 `routeWebSocket`。这些测试适合先定位协议或界面回归，真实 HTTPS、WSS、Agent、Engine 和 App 证据由本方案采集。[贡献指南](../CONTRIBUTING.md#本仓库验证入口) · [浏览器规格](../duckyard-web/tests/browser.spec.mjs) · [Server 队列与修订](../internal/server/server_test.go) · [Git 测试](../internal/server/marketplaces_test.go) · [Agent 生命周期与回执](../internal/agent/operations_test.go) · [Agent 遥测](../internal/agent/monitor_test.go) · [会话](../internal/server/session_test.go) · [PKI](../internal/server/pki_test.go) · [Server 终端](../internal/server/terminal_test.go) · [Docker 终端替身](../internal/agent/terminal_docker_test.go)
 
@@ -874,6 +874,7 @@ print(json.dumps({
 | --- | --- | --- | --- |
 | H01 两台真实 Host 与身份隔离 | 按准备步骤创建第二个专用 Colima profile，B 使用自己的 Engine、Agent 状态、令牌和 ID，连接同一 Mac Server。暂停 A Agent，提交 A 任务；B 无待办时用其 mTLS 调用领取和提交 A 结果；对 A 操作做 HEAD。再恢复 A，分别安装给 A/B 的实例，可在各 VM 用相同端口 | B 的 GET `/agent/operations/next?wait=1s` 返回 `204`，B 对 A 的结果提交 `404 NOT_FOUND`；A 的 HEAD 返回 `405` 且任务未领取。恢复后各自实际领到自己的任务，每个项目在另一 Engine 不存在，HTTP 响应能区分 A/B。UI Host 实例视图归属一致，系统计数与在线资源聚合符合状态 | `H01/` 保存两 VM 的 profile、Host ID、API 结果、交叉项目列表和 HTTP。分别卸载，停止测试 B，再清理独立的 B profile |
 | D01 仓库提供的 systemd 部署 | 新专用 Linux VM，PID 1 为 systemd，Agent/Server 用 Linux 架构构建。在 VM 内按运维安装两个真实服务单元、用户、Web/Catalog 及状态路径，执行 `systemd-analyze verify`。Server VM 本地回环 HTTPS，Mac 用独立 SSH 本地转发；通过 UI 安装 Whoami 并执行卸载。分别停/启服务，另测试 `Restart=on-failure` | 两个单元成功加载，Server 可通过 `LoadCredential` 使用测试密码，Agent 服务用户通过 `docker` 组访问 socket 并找到系统级 Compose v2。日志、身份和状态保留，健康端点及 Whoami HTTP 正常，卸载后项目清除。显式故障退出后在 `RestartSec=3` 与启动预算内服务恢复。自定义 TLS 子项使用 `--tls-cert`/`--tls-key` 和测试签发链，确认管理员/Agent 验证服务端后，Agent 仍用原 Server CA 签发身份 | `D01/` 保存 verify/status/show/journal 白名单、浏览器操作、Operation、VM Engine 与 HTTP。停止/禁用本轮服务，清理本轮 VM、测试 CA 与转发 |
+| D02 仓库提供的 Server 镜像与 Compose | 新专用 Linux VM，在 VM 内用受验提交执行 `docker build -t duckyard-server:e2e .`，或拉取该提交对应的 `sha-<短哈希>` 镜像并记录 digest。按运维的 Docker Compose 步骤准备密码文件和 `.env`，`DUCKYARD_IMAGE` 指向该镜像，发布到 VM 回环。Agent 按 D01 的 systemd 单元安装在同一 VM，指向 `https://localhost:8443`。通过 UI 安装 Whoami 并卸载。另添加一个 HTTPS 和一个 SSH Marketplace 来源，SSH 使用 `compose.override.yaml` 挂载的配置。执行 `docker compose restart`、`docker compose down` 后再 `up -d` | 容器以 UID `10001` 运行并变为 `healthy`，`docker compose cp` 取出的 CA 可让 Agent 和浏览器验证服务端。Whoami 安装、HTTP 和卸载与 D01 一致。两个 Marketplace 来源同步成功。`down`/`up` 后登录、Host 身份、实例与来源保留。修改 `DUCKYARD_TLS_NAMES` 并重建容器后，新名称出现在服务端证书的 SAN 中 | `D02/` 保存镜像 ID 或 digest、`docker compose ps`/`logs` 白名单、证书 SAN、Operation、VM Engine 与 HTTP。`docker compose down -v` 删除本轮状态卷，清理本轮镜像、VM 与转发 |
 
 H01 的 B mTLS 请求在 B 内执行，证书/私钥留在各自 VM。对 A 的结果提交用 `POST /api/v1/agent/operations/$op/complete`，正文 `{"deploymentGeneration":<A的代次>,"success":true}`。A 暂停时可在 A 用原证书发 HEAD 验证队列仍为 `queued`。针对测试数据还可发送一次相同代次的已完成结果，期望 `204`、无重复完成事件；旧代次 `409 STALE_GENERATION`。测试态证书应配合 `--cacert "$vm_root/ca.crt"`，避免读出私钥。
 
@@ -884,7 +885,7 @@ D01 复用运维的安装文件与命令。VM 内的 Agent 指向该 VM 的回�
 1. **预检和数据**。先实现一条 Bash 驱动入口，接受显式 `--profile` 或创建唯一 profile，固定源码提交，调用准备步骤并输出版本/CA/端口门禁。预检生成版本、镜像 digest、可达性和操作预算。测试进程在专用环境缺关键依赖时给出 `BLOCKED` 和可复制的补齐步骤。
 2. **真实 Web 与 API**。复用 lockfile 中的 Playwright 及现有浏览器测试的语义定位器。沿用准备步骤的浏览器缓存和专用 CA profile，关闭手工 Firefox 后再运行自动化。Playwright 的 Node `APIRequestContext` 使用 Node 信任库，若自动化用它发 API 请求，启动 Node 时设 `NODE_EXTRA_CA_CERTS="$ca"`。保留 TLS 验证，使用真实 Origin、API 和 WebSocket。UI 至少执行 E02/E03、E05、M02/M03/M05/M06、A01/A02/A03/A06、T01/T02。其余按接口取证和精确控制故障。使用 `waitForResponse` 关联 `202`、用 `wait_op` 查终态，避免以固定等待代替判据。
 3. **独立断言**。每个写入由唯一 ID 和明确状态起点约束。驱动从 API 得到 deployment/project，再用 VM Engine 查询和真实 HTTP 独立判定。测试报表按用例链接脱敏文件，至少包含 API/UI 结果、运行时、HTTP 及清理结果。失败时先取证再清理。
-4. **分档运行**。单机无浏览器的 API+VM 可作为快速冒烟。完整真实浏览器与私有 Git、故障、终端放到可持有专用 profile 的 macOS arm64 runner。H01 需要两台同时可运行的 VM 与各自 Engine；D01 在允许 systemd 和 Docker 的 Linux VM 上也可独立运行。F02/F07 的故障门槛用事件和本地轮询协调；自然会话过期、旧协议 Agent、特定反向代理和镜像架构作为明确记录环境要求的兼容档。仓库现有 Playwright specs 与 Go 测试继续提供快速回归，E2E 入口可在独立运行器稳定后接入 CI。
+4. **分档运行**。单机无浏览器的 API+VM 可作为快速冒烟。完整真实浏览器与私有 Git、故障、终端放到可持有专用 profile 的 macOS arm64 runner。H01 需要两台同时可运行的 VM 与各自 Engine；D01、D02 在允许 systemd 和 Docker 的 Linux VM 上也可独立运行。F02/F07 的故障门槛用事件和本地轮询协调；自然会话过期、旧协议 Agent、特定反向代理和镜像架构作为明确记录环境要求的兼容档。仓库现有 Playwright specs 与 Go 测试继续提供快速回归，E2E 入口可在独立运行器稳定后接入 CI。
 
 ## 重跑与清理
 
@@ -913,3 +914,4 @@ D01 复用运维的安装文件与命令。VM 内的 Agent 指向该 VM 的回�
 | --- | --- | --- | --- |
 | E01–E05、M01–M06、A01–A06、F01–F07、T01–T03、H01、D01 | `bea5b8ea26f4cbd36c43677d3612856488d2aed5` | 原登记未记录 | 通过。原登记未保留逐用例证据。 |
 | A07、F08 | 无 | — | 原登记之后新增，尚无通过记录。 |
+| D02 | 无 | — | 原登记之后新增，尚无通过记录。 |

@@ -1,0 +1,10 @@
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!schemas/
+!catalog/
+!duckyard-web/
+duckyard-web/node_modules/
+duckyard-web/dist/
