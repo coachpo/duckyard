@@ -371,11 +371,13 @@ func TestMarketplaceSSHUsesServerSSHEnvironment(t *testing.T) {
 	t.Setenv("TMPDIR", parent)
 	dir := t.TempDir()
 	// The fake SSH serves the remote command locally from home, as sshd would
-	// for the login user, and records whether it could reach a terminal.
+	// for the login user, and records whether it could reach a terminal. The
+	// probe uses true, not the special built-in ":", whose failed redirection
+	// makes POSIX shells such as dash exit.
 	writeFixture(t, filepath.Join(dir, "ssh"), []byte(`#!/bin/sh
 dir=$(dirname "$0")
 printf '%s\n' "$@" > "$dir/ssh-args"
-if : </dev/tty 2>/dev/null; then : > "$dir/ssh-tty"; fi
+if true 2>/dev/null </dev/tty; then : > "$dir/ssh-tty"; fi
 for last; do :; done
 eval "set -- $last"
 cd '`+home+`' && exec env -u GIT_DIR git upload-pack "$2"
