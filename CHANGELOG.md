@@ -1,6 +1,6 @@
 # 变更记录
 
-## Unreleased
+## 0.1.0 - 2026-11-28
 
 - 单管理员可以在 Applications 中管理多台 Host 上的实例，在 Catalog 安装应用时选择目标 Host。
 - 支持通过 HTTPS 注册 Linux Agent、查看 Host 连接与 Docker 状态、管理标签和维护状态，以及查看应用健康、日志和资源。

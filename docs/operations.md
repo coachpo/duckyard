@@ -72,7 +72,7 @@ sudo chown 10001:10001 admin-password
 在同一目录的 `.env` 中按需覆盖默认值。
 
 ```ini
-DUCKYARD_IMAGE=ghcr.io/coachpo/duckyard-server:1.0.0
+DUCKYARD_IMAGE=ghcr.io/coachpo/duckyard-server:0.1.0
 DUCKYARD_PUBLISH=0.0.0.0:8443
 DUCKYARD_TLS_NAMES=homelab.home.arpa
 ```
