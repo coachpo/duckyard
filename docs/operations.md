@@ -179,7 +179,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 ## 测试环境验证
 
-使用专用 Colima VM 验证完整用户流程时，按 [Duckyard v1 端到端测试方案](e2e-test-plan.md) 准备环境、执行用例和取证。
+使用专用 Colima VM 验证完整用户流程时，按 [Duckyard v1 端到端测试方案](colima-e2e.md) 准备环境、执行用例和取证。
 
 先完成同机安装，再注册第二台 Host 并安装另一实例。核对目标 Host 的容器标签、HTTP 响应、健康和日志。以下服务停止命令仅用于已授权的测试环境。
 
