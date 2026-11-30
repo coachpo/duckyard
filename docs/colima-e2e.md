@@ -832,7 +832,7 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
   "http://localhost/exec/$exec_id/json" | jq '{ID,ContainerID,Running,ExitCode}'
 ```
 
-终端用 Cookie、同源 WSS 和目标 Host 的 mTLS 双链路。断开用例要分别证明 guard、TTY 均退出和应用 HTTP 仍符合预期。会话自然过期可延长到 12 小时单独运行。反向代理部署另验证 Host/Origin、WSS upgrade 与 Agent mTLS，默认 Mac 直连拓扑不经过代理。[终端契约](api.md#实例终端) · [运维实机验证](operations.md#测试环境验证) · [Docker exec](../internal/agent/terminal_docker.go)
+终端用 Cookie、同源 WSS 和目标 Host 的 mTLS 双链路。断开用例要分别证明 guard、TTY 均退出和应用 HTTP 仍符合预期。会话自然过期可延长到 12 小时单独运行。反向代理部署另验证 Host/Origin、WSS upgrade 与 Agent mTLS，默认 Mac 直连拓扑不经过代理。[终端契约](api.md#实例终端) · [Docker exec](../internal/agent/terminal_docker.go)
 
 ### 失败与恢复
 
