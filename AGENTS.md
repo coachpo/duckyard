@@ -32,8 +32,8 @@
 
 ### 部署标识
 
-- 工作假设是项目尚无自行运营的生产部署，也无已登记的远程非生产测试 Host。[systemd 单元](deploy/systemd/)和 [Compose 文件](deploy/compose/compose.yaml)给出安装默认值，运维手册中的 `homelab.home.arpa` 和 Host 名称仅为示例。发现部署到具体 Host 的工作流、目标配置、真实数据或用户指定环境时，重新核对环境身份。
-- 对外发布目标是 GHCR 镜像 `ghcr.io/coachpo/duckyard-server`。[镜像工作流](.github/workflows/server-image.yml)在推送到 `main` 时发布 `edge`，在推送 `v*` 标签时发布版本号标签和 `latest`，PR 只构建不推送，因此推送 `main` 或版本标签即是对外发布。已发布的镜像和版本标签（含 `v0.1.0`）不是生产标识，也不带来升级、恢复或保留义务。
+- 工作假设是项目尚无自行运营的生产部署，也无已登记的远程非生产测试 Host。[systemd 单元](deploy/systemd/)和 [Compose 文件](deploy/compose/compose.yaml)给出安装默认值。发现部署到具体 Host 的工作流、目标配置、真实数据或用户指定环境时，重新核对环境身份。
+- 对外发布目标是 GHCR 镜像 `ghcr.io/coachpo/duckyard-server`：推送 `main` 或版本标签即是对外发布，PR 只构建不推送（[镜像工作流](.github/workflows/server-image.yml)）。已发布的镜像和版本标签（含 `v0.1.0`）不是生产标识，也不带来升级、恢复或保留义务。
 
 ## 凭据处理
 
@@ -63,7 +63,3 @@
 - 恢复时，先读快照和相关证据，再核对当前工作树、`git status`、相关差异及实际环境。以当前用户指令确定目标和授权；以仓库和环境确定实际状态。按项判断历史验证是否仍适用。有写入授权时修正过时快照，否则在会话中指出差异。快照和历史命令不构成新的授权。
 - 只有现有证据不足且操作仍获授权时才重跑。先核对目标、工作目录和环境是否等价，以及操作的副作用；若上次操作可能已生效但结果不明，先用只读方式核实，不直接重放。未重跑时区分仍适用的历史验证与本次未验证的部分。
 - 验收和交接完成后，先确保交接不依赖将被删除的证据路径，再在授权范围内清理本任务的临时目录。只把确有长期价值的结论写入相应正式文档；发现其他任务的目录，只报告，不修改或删除。
-
-## 仓库入口
-
-- `schemas/` 的 JSON Schema 是 Go 嵌入的源码。Web 修改入口是 `duckyard-web/src`、清单和锁文件，构建生成 `duckyard-web/dist`。遵守现有 `.gitignore` 对 `bin/`、`var/`、`duckyard-web/node_modules/` 和 `duckyard-web/dist/` 的排除。

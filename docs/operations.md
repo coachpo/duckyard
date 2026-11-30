@@ -30,7 +30,7 @@ SSH 来源使用 Server 进程自身的 SSH 环境，包括服务用户 `~/.ssh`
 
 ### 拉取失败
 
-同步失败时，来源保留最后成功的 commit 和包，并显示失败原因。索引或包无效时，错误逐项列出所有无效的条目。恢复控制端状态时使用原状态目录，其中包含 Marketplace 快照、实例 Release 和其他持久状态。
+同步失败时，来源保留最后成功的 commit 和包，并显示失败原因。索引或包无效时，错误逐项列出所有无效的条目。
 
 Web 只显示归类后的 Git 诊断，不转发 Git 的原始输出，因为其中可能含有凭据 helper 打印的内容。
 
@@ -77,7 +77,7 @@ DUCKYARD_PUBLISH=0.0.0.0:8443
 DUCKYARD_TLS_NAMES=homelab.home.arpa
 ```
 
-`DUCKYARD_IMAGE` 默认为跟随 main 分支的 `edge`，需要固定版本时改为版本或 `sha-<短哈希>` 标签。`DUCKYARD_PUBLISH` 默认只发布到 Host 回环 `127.0.0.1:8443`，同机 Agent 可用 `https://localhost:8443` 连接。远程注册时改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 等 Host 防火墙规则，需要限制来源时按 Docker 的防火墙文档另行配置。
+需要固定版本时，把 `DUCKYARD_IMAGE` 改为版本或 `sha-<短哈希>` 标签。默认发布只在 Host 回环上，同机 Agent 可用 `https://localhost:8443` 连接；远程注册时把 `DUCKYARD_PUBLISH` 改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 等 Host 防火墙规则，需要限制来源时按 Docker 的防火墙文档另行配置。
 
 ```sh
 docker compose up -d
@@ -241,7 +241,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 注销、登录过期、连接中断和实例生命周期变更都会结束会话。仅断开终端时，Agent 回收交互 shell，容器主进程继续运行。已进入独立进程组的后台作业可能继续运行。需要结束这类作业时，单独核对其进程状态。
 
-终端流量不进入 Duckyard 的日志或持久化存储。终端忽略镜像提供的 `BASH_ENV`、`ENV`、`HISTFILE`、`PROMPT_COMMAND` 和 `SHELLOPTS`。Bash 交互会话跳过 profile 和 Bash rc 文件。Server、Web 和 Agent 需使用同一终端协议版本。
+终端流量不进入 Duckyard 的日志或持久化存储。Server、Web 和 Agent 需使用同一终端协议版本。
 
 ## 状态与重启
 

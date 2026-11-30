@@ -23,7 +23,7 @@ flowchart LR
 
 ## Catalog 和 Release
 
-Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Git commit 读取索引与包文件。完整验证成功后，通过一个 SQLite 事务替换该来源的包与 commit。拉取和校验期间，安装仍可读取当前快照。Server 重启时，已注册的来源和上一份可用快照从持久存储恢复。
+Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Git commit 读取索引与包文件。完整验证成功后，原子替换该来源的包与 commit。拉取和校验期间，安装仍可读取当前快照。Server 重启时，已注册的来源和上一份可用快照从持久存储恢复。
 
 安装事务从选定的来源、包 ID 和版本解析包，将归一化包文件、来源和实际 commit 保存到 Release，再为指定 Host 写入任务。实例后续操作读取自己的 Release，配置更新沿用其包快照和来源。Agent 只接收部署任务及所需配置。
 
@@ -31,7 +31,7 @@ Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Gi
 
 Server 持久记录安装任务后返回 Operation ID。目标 Agent 主动领取任务，检查部署材料并在本机执行，随后向 Server 提交执行结果和实例观测。管理员可以分别查看任务进度和应用健康。
 
-多容器包定义服务就绪条件和初始化任务，应用负责初始化逻辑及其结果。Agent 根据依赖条件安排启动，保留初始化结果，并在失败时报告服务和原因。随 Release 固定的配置文件按服务只读交付，应用生成的配置留在实例自己的持久目录中。[依赖与初始化](docs/app-package.md#依赖与初始化)
+多容器包定义服务就绪条件和初始化任务，应用负责初始化逻辑及其结果。Agent 根据依赖条件安排启动，保留初始化结果，并在失败时报告服务和原因。[依赖与初始化](docs/app-package.md#依赖与初始化)
 
 Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有结果。控制端断连期间，Docker 继续管理已部署的容器，Server 上的观测可能过时。Docker 不可用时，连接正常的 Agent 仍能报告故障。
 

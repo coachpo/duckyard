@@ -1,6 +1,6 @@
 # Duckyard v1 端到端测试方案
 
-[覆盖矩阵](#覆盖矩阵) · [环境准备](#拓扑与环境准备) · [测试数据](#测试数据) · [用例](#用例) · [自动化](#自动化落地) · [清理](#重跑与清理) · [当前验收记录](#当前验收记录)
+[覆盖矩阵](#覆盖矩阵) · [环境准备](#拓扑与环境准备) · [测试数据](#测试数据) · [用例](#用例) · [清理](#重跑与清理) · [当前验收记录](#当前验收记录)
 
 ## 验收范围
 
@@ -16,35 +16,23 @@
 
 ## 覆盖矩阵
 
-现有覆盖一栏表示仓库中可直接读到的测试边界。真实环境用例均需实跑。完整验收包括主体 `E/M/A/F/T`、双 VM 的 `H01`、Linux 单元的 `D01`、Compose 部署的 `D02` 和需要精确控制时序的 `F07`。资源或依赖不足时按用例记录 `BLOCKED` 及缺失条件。
+完整验收包括主体 `E/M/A/F/T`、双 VM 的 `H01`、Linux 单元的 `D01`、Compose 部署的 `D02` 和需要精确控制时序的 `F07`。资源或依赖不足时按用例记录 `BLOCKED` 及缺失条件。
 
-| 流程 | 实现与现有覆盖 | 真实用例 |
-| --- | --- | --- |
-| 启动、HTTPS、登录、退出与授权 | Server 托管构建后的 Web；Go 测试使用 TLS/SQLite 测试服务，验证 CA 恢复约束、Cookie 退出/到期与日志流；浏览器规格模拟 API | E01、E02、F02、D01、D02 |
-| Host 注册、mTLS、身份重放、Online/Ready | Go 测试发真实 TLS/CSR 请求，Agent 行为由测试客户端驱动；浏览器规格覆盖令牌和复制反馈 | E03、E04、F01、F03、H01 |
-| Host 列表/详情、标签、维护、系统/Host 资源、Host 实例视图与隔离 | API 定义标签替换与 Online 聚合；浏览器规格覆盖标签表单、资源显示和未知状态；Server 测试覆盖按 Host 领取 | E05、A01、F01、F03、H01 |
-| 内置包、搜索与来源/版本、包校验 | Go 包测试校验 schema、Compose、配置和渲染；浏览器规格模拟 Catalog 与来源安装选择 | M01、M02、A01、A04 |
-| Git 添加、ref、同步竞争、认证、快照保留、移除 | Server 测试使用临时 file Git、真实 smart HTTPS 与测试 helper；SSH 用替身验证 `ssh://` 与 `user@host:path` 拉取、Server SSH 环境和无终端；浏览器规格模拟 Marketplace 写入与失败 | M02–M06、A04、F02 |
-| 安装、幂等、配置与 Secret、停止、启动、重启、卸载、数据保留、Host 端口占用 | Server 测试覆盖任务/修订/幂等和端口保留；Agent 测试的 Compose 运行时为替身，覆盖回执、重放、回滚与数据路径；浏览器规格覆盖配置编辑及生命周期交互 | A01–A06、F01–F07 |
-| 同一 Host 沿用已卸载实例的数据 | Server 测试覆盖来源归属、候选筛选及受理和派发条件。Agent 测试覆盖来源链、搬迁和挂载点判定。浏览器规格覆盖安装时选择来源 | A08 |
-| 托管多容器启动、初始化失败重试和中断恢复 | Agent 运行时替身覆盖依赖等待、失败诊断、重试与接续。Server 测试覆盖按 Agent 能力受理和派发。[Agent 启动测试](../internal/agent/startup_test.go) · [Server 任务测试](../internal/server/server_test.go) | A07、F08 |
-| 状态筛选、Operation 历史和事件、健康、日志、资源 | Server 测试覆盖同代次报告、遥测保留和脱敏；Agent 测试使用探测 HTTP 服务和 Docker 替身；Web 使用 JSON 轮询 | E05、A01、A02、A05、A06、F01、F03、F05 |
-| 实例终端、安全边界、重连与回收 | Server 测试覆盖 HTTPS/WSS 与 Host/会话绑定；Agent 用 Unix socket 上的 Docker 替身；浏览器规格模拟 WS 帧 | T01–T03、H01 |
-| 前台部署、容器真实运行、组件及 Engine 重启、Linux 服务安装 | 前台、systemd 与 Server 容器三种入口；故障恢复现有 Go 测试以本地替身为主 | E01–E04、F01–F07、D01、D02 |
+| 流程 | 真实用例 |
+| --- | --- |
+| 启动、HTTPS、登录、退出与授权 | E01、E02、F02、D01、D02 |
+| Host 注册、mTLS、身份重放、Online/Ready | E03、E04、F01、F03、H01 |
+| Host 列表/详情、标签、维护、系统/Host 资源、Host 实例视图与隔离 | E05、A01、F01、F03、H01 |
+| 内置包、搜索与来源/版本、包校验 | M01、M02、A01、A04 |
+| Git 添加、ref、同步竞争、认证、快照保留、移除 | M02–M06、A04、F02 |
+| 安装、幂等、配置与 Secret、停止、启动、重启、卸载、数据保留、Host 端口占用 | A01–A06、F01–F07 |
+| 同一 Host 沿用已卸载实例的数据 | A08 |
+| 托管多容器启动、初始化失败重试和中断恢复 | A07、F08 |
+| 状态筛选、Operation 历史和事件、健康、日志、资源 | E05、A01、A02、A05、A06、F01、F03、F05 |
+| 实例终端、安全边界、重连与回收 | T01–T03、H01 |
+| 前台部署、容器真实运行、组件及 Engine 重启、Linux 服务安装 | E01–E04、F01–F07、D01、D02 |
 
-仓库验证入口为 `go test -race ./...`、`go vet ./...`、`npm --prefix duckyard-web test`、`npm --prefix duckyard-web run test:browser` 和 Web build。`test:browser` 使用 Playwright 和 Vite，统一替换 `/api/v1/**`，终端使用 `routeWebSocket`。这些测试适合先定位协议或界面回归，真实 HTTPS、WSS、Agent、Engine 和 App 证据由本方案采集。[贡献指南](../CONTRIBUTING.md#本仓库验证入口) · [浏览器规格](../duckyard-web/tests/browser.spec.mjs) · [Server 队列与修订](../internal/server/server_test.go) · [Git 测试](../internal/server/marketplaces_test.go) · [Agent 生命周期与回执](../internal/agent/operations_test.go) · [Agent 遥测](../internal/agent/monitor_test.go) · [会话](../internal/server/session_test.go) · [PKI](../internal/server/pki_test.go) · [Server 终端](../internal/server/terminal_test.go) · [Docker 终端替身](../internal/agent/terminal_docker_test.go)
-
-## 本机参考环境
-
-以下参考值来自源码 `1cf34d844071b1cb171bd51b8c0390bf84b5435f` 和 2026-11-26 的本地只读核对。原记录的 `7f977cd` 在仓库历史重建后不可达，它与该提交只差 `.md` 文件。每次新运行都采集自己 profile 的结果。
-
-| 项目 | 已核实 | 新运行的进入条件 |
-| --- | --- | --- |
-| 构建与浏览器工具 | macOS arm64，Go `1.26.4`、Node `24.17.0`、npm `11.13.0`、Git、jq、curl、Python 和 NSS `certutil` 可找到。工作区 Playwright `1.63.0` 与 lockfile 一致，可找到缓存的 Firefox `1543` 可执行文件 | 源码与工具满足仓库要求。模块、npm 包、VM 镜像、浏览器及测试镜像可安装或已缓存。Firefox 的证书信任与 UI/WSS 路径仍需实跑 |
-| Colima | `0.10.1`。`default` 与 `duckyard-remote` 停止，现有 `duckyard-local` 正在运行，使用 VZ 和 Docker，`colima list` 的 Address 为空 | 使用新 profile。现有 profile 只承担基线读操作，专用 VM 的创建与配置留到执行阶段 |
-| VM 与服务 | `duckyard-local` 内 `uname -sm` 为 `Linux aarch64`，PID 1 为 systemd，`docker.service`、`docker.socket`、`ssh.service` 均 active。`sudo -n -N true` 成功 | 新 VM 同样核对 PID 1、实际架构、服务状态、可用磁盘及 `sudo -n`。Go 的 `GOARCH` 对应 `arm64` |
-| Docker 与 Compose | Mac 转发 socket 可查询到 Engine `29.2.1 linux/arm64`。VM 中 `/var/run/docker.sock` 为 `root:docker`、`0660`，当前 VM 用户属于 `docker`。用隔离 HOME/config 和显式 VM socket 验证 Compose `2.39.4`、Engine `29.2.1`，VM 另有 Buildx `0.31.1`。Mac CLI 的 Compose 为 `5.1.3` | Agent 实际用户和干净 CLI 环境找到**系统级 v2** 插件，VM 可以构建夹具镜像。当前 readiness 源码接受 2 和 5，仓库实机口径指定 v2。[Agent Docker 入口](../internal/agent/docker.go) |
-| Mac 与 VM 的连接 | Mac `8443` 有 SSH 监听，`8444` 有现有 Duckyard；`18443`、`19443` 核对时未见监听。`duckyard-local` 将 `host.lima.internal` 解析为 `192.168.5.2`，使用 `--connect-to localhost:8444:host.lima.internal:8444` 和现有公开 CA 从 VM 请求 `/healthz` 返回 `{"status":"ok"}`。Mac 可连现有 VM 的 Lima SSH 回环端口；VM 内现有 Whoami 的 `127.0.0.1:8081` 返回 HTTP 200 | 对新 Server 用 Agent 实际 URL 重新验证 DNS、TCP、TLS SAN 和 CA。新 App 发布端口及 Mac 可选转发由 A01 验证。现有探测只证明这条链路在当前 profile 可用 |
+仓库测试适合先定位协议或界面回归，真实 HTTPS、WSS、Agent、Engine 和 App 证据由本方案采集。[贡献指南](../CONTRIBUTING.md#本仓库验证入口)
 
 ## 拓扑与环境准备
 
@@ -211,6 +199,8 @@ openBrowser().catch(error => {
 JS
 browser_pid=$!
 ```
+
+Playwright 的 Node `APIRequestContext` 使用 Node 信任库，若自动化用它发 API 请求，启动 Node 时设 `NODE_EXTRA_CA_CERTS="$ca"`。
 
 ### 3. 注册并启动 VM 内 Agent
 
@@ -617,7 +607,7 @@ git_pid=$!
 printf '%s\n' "$git_pid" >"$run_root/git.pid"
 ```
 
-先用错密码执行 M03。进入正例前用 `install -m 0600 "$fixture/git-server-password" "$fixture/git-client-password"`，helper 会在下一次 Git 进程中读取正确密码。此夹具从开始到清理都只监听回环。
+先用错密码执行 M03。进入正例前用 `install -m 0600 "$fixture/git-server-password" "$fixture/git-client-password"`，helper 会在下一次 Git 进程中读取正确密码。
 
 ### SSH 认证 fixture
 
@@ -656,7 +646,7 @@ ssh_url="ssh://$ssh_user@127.0.0.1:$ssh_port$vm_root/ssh-market.git"
 scp_url="$ssh_user@duckyard-e2e-ssh:$vm_root/ssh-market.git"
 ```
 
-若生成的配置路径或绑定地址不同，从该 profile 的 Lima 配置取得实际值再继续。VM 重建后重取其主机公钥、端口及用户。SSH fixture 的读权限只有本轮专用 key，不依赖个人 SSH agent 或任何 GitHub 账户。[Git URL 与配置](operations.md#marketplace-来源)
+若生成的配置路径或绑定地址不同，从该 profile 的 Lima 配置取得实际值再继续。VM 重建后重取其主机公钥、端口及用户。[Git URL 与配置](operations.md#marketplace-来源)
 
 ## 执行与取证约定
 
@@ -777,7 +767,7 @@ E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$c
 | M05 同步、并发和坏快照 | A04 已从 HTTPS A 安装 Probe。提交 B，UI Sync。再提交坏快照，以 `hold-sync` 门槛并发发两次 Sync。在第一请求挂起时查询 Catalog，再释放门槛。提交修复 C 并同步 | B 更新来源 commit 和可选包版本。阻塞期间仍读到 B；并发第二请求 `409 MARKETPLACE_SYNC_IN_PROGRESS`；第一请求校验失败 `422 MARKETPLACE_SYNC_FAILED`，`commit`、`syncedAt`、包仍为 B，`syncError` 更新。修复后 commit 到 C 且错误清除。已安装 A 实例始终保留其版本、响应和 Release | `M05/` 保存 A/B/坏/C SHA、两次响应、同步前/中/后快照和 A 实例探测。移除门槛文件，保留修复后的 fixture |
 | M06 移除来源 | M05、Probe 仍由 A Release 运行。UI Remove HTTPS 来源并确认，对比 `GET /marketplaces`、Catalog 和固定 file 来源。用已移除来源的 ID 请求包详情/安装 | 删除 `204`，已移除来源和包从列表消失，旧来源查包/新安装返回 `404 APP_NOT_FOUND`。其他来源可用，Probe 仍响应，A04 后半段可继续改配置/重启 | `M06/` 保存删除响应、列表和 Probe HTTP，固定 file 来源留待 F05/F06 |
 
-M05 使用 `POST /api/v1/marketplaces/$source_id/sync`。创建 `$fixture/hold-sync` 前清掉本轮旧的 `sync-entered` 标志。后台启动第一次请求，观察新的 `sync-entered` 后在 25 秒内读取快照并发第二次请求，记下 HTTP 状态，移除 `hold-sync`，最后等待第一次请求。若门槛没命中，记录夹具失败并重跑，避免把两次串行响应当成并发已验证。M02 的 SHA-256 可在本机 Git 支持时追加同样的文件夹具，以 `git init --object-format=sha256` 生成完整 64 位 SHA，验证选中相同格式而无需远端。Git 提供方及 ACL 的差异由使用相应授权测试仓库的兼容测试验证。
+M05 使用 `POST /api/v1/marketplaces/$source_id/sync`。创建 `$fixture/hold-sync` 前清掉本轮旧的 `sync-entered` 标志。后台启动第一次请求，观察新的 `sync-entered` 后在 25 秒内读取快照并发第二次请求，记下 HTTP 状态，移除 `hold-sync`，最后等待第一次请求。若门槛没命中，记录夹具失败并重跑，避免把两次串行响应当成并发已验证。M02 的 SHA-256 可在本机 Git 支持时追加同样的文件夹具，以 `git init --object-format=sha256` 生成完整 64 位 SHA，验证选中相同格式而无需远端。
 
 M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 `syncError` 仍在，再登录执行修复同步。也可在 B 阶段短暂替换 `git-client-password` 发一次失败同步，核对鉴权错误同样保留 B，然后恢复测试密码。
 
@@ -832,7 +822,7 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
   "http://localhost/exec/$exec_id/json" | jq '{ID,ContainerID,Running,ExitCode}'
 ```
 
-终端用 Cookie、同源 WSS 和目标 Host 的 mTLS 双链路。断开用例要分别证明 guard、TTY 均退出和应用 HTTP 仍符合预期。会话自然过期可延长到 12 小时单独运行。反向代理部署另验证 Host/Origin、WSS upgrade 与 Agent mTLS，默认 Mac 直连拓扑不经过代理。[终端契约](api.md#实例终端) · [Docker exec](../internal/agent/terminal_docker.go)
+会话自然过期可延长到 12 小时单独运行。反向代理部署另验证 Host/Origin、WSS upgrade 与 Agent mTLS，默认 Mac 直连拓扑不经过代理。[终端契约](api.md#实例终端) · [Docker exec](../internal/agent/terminal_docker.go)
 
 ### 失败与恢复
 
@@ -868,7 +858,7 @@ print(json.dumps({
 - **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
 - **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL "$agent_unit"` 中断本轮 Agent。确认原进程退出、迁移容器仍在运行，再用 `start_agent` 和原状态目录启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
 
-故障恢复需要保留状态。安装失败后重发同一个幂等键只取得原 Operation；修复后对原实例 Start。配置失败后读取实际 revision，确认旧容器和端口后再重提。卸载失败后以原 ID 重提 DELETE。Docker 停机后的已领取任务依据实际注入点检查结果，只有稳定 NotReady 时的新任务确定等待领取。[状态与排障](operations.md#监控和排障) · [Agent 恢复与回滚](../internal/agent/operations.go) · [Agent 领取与补报](../internal/agent/agent.go)
+Docker 停机后的已领取任务依据实际注入点检查结果，只有稳定 NotReady 时的新任务确定等待领取。[状态与排障](operations.md#监控和排障) · [Agent 恢复与回滚](../internal/agent/operations.go) · [Agent 领取与补报](../internal/agent/agent.go)
 
 ### 多 Host 和 Linux 安装入口
 
@@ -884,33 +874,24 @@ D01 复用运维的安装文件与命令。VM 内的 Agent 指向该 VM 的回�
 
 D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SSH 认证 fixture](#ssh-认证-fixture)。Server 容器内的 `localhost` 是容器自身，Colima 下的 `host-gateway` 又解析到 Mac 的 `host.lima.internal`，两者都不能指向 VM 的 sshd。先用 `vm ip -4 -o addr show eth0` 取得 VM 地址，在 `compose.override.yaml` 的 `extra_hosts` 中把测试别名（如 `git-ssh.d02`）映射到该地址。`known_hosts` 按这个别名记录 VM 的 `/etc/ssh/ssh_host_ed25519_key.pub`，SSH 配置启用 `StrictHostKeyChecking yes`。这样别名误指其他主机时，同步会在认证前因主机密钥不符而失败。VM 重建后重新获取地址和主机公钥。[Docker Compose 部署](operations.md#docker-compose)
 
-## 自动化落地
-
-1. **预检和数据**。先实现一条 Bash 驱动入口，接受显式 `--profile` 或创建唯一 profile，固定源码提交，调用准备步骤并输出版本/CA/端口门禁。预检生成版本、镜像 digest、可达性和操作预算。测试进程在专用环境缺关键依赖时给出 `BLOCKED` 和可复制的补齐步骤。
-2. **真实 Web 与 API**。复用 lockfile 中的 Playwright 及现有浏览器测试的语义定位器。沿用准备步骤的浏览器缓存和专用 CA profile，关闭手工 Firefox 后再运行自动化。Playwright 的 Node `APIRequestContext` 使用 Node 信任库，若自动化用它发 API 请求，启动 Node 时设 `NODE_EXTRA_CA_CERTS="$ca"`。保留 TLS 验证，使用真实 Origin、API 和 WebSocket。UI 至少执行 E02/E03、E05、M02/M03/M05/M06、A01/A02/A03/A06/A08、T01/T02。其余按接口取证和精确控制故障。使用 `waitForResponse` 关联 `202`、用 `wait_op` 查终态，避免以固定等待代替判据。
-3. **独立断言**。每个写入由唯一 ID 和明确状态起点约束。驱动从 API 得到 deployment/project，再用 VM Engine 查询和真实 HTTP 独立判定。测试报表按用例链接脱敏文件，至少包含 API/UI 结果、运行时、HTTP 及清理结果。失败时先取证再清理。
-4. **分档运行**。单机无浏览器的 API+VM 可作为快速冒烟。完整真实浏览器与私有 Git、故障、终端放到可持有专用 profile 的 macOS arm64 runner。H01 需要两台同时可运行的 VM 与各自 Engine；D01、D02 在允许 systemd 和 Docker 的 Linux VM 上也可独立运行。F02/F07 的故障门槛用事件和本地轮询协调；自然会话过期、旧协议 Agent、特定反向代理和镜像架构作为明确记录环境要求的兼容档。仓库现有 Playwright specs 与 Go 测试继续提供快速回归，E2E 入口可在独立运行器稳定后接入 CI。
-
 ## 重跑与清理
 
 1. 时序中断或重启测试须保留原 Server 私有状态、VM Agent 状态和 CA。重跑普通失败用例前，查询原 `operationId`、实例与 Compose Project，判断写请求是否已落盘。只有安装请求具备文档化的幂等键重放。失败安装用原实例 Start，失败配置读取当前 revision，失败卸载用原实例 DELETE。想重跑全流程时用新 run/profile/ID。
-2. 先结束终端与 SSE，解除本轮注入并恢复 Agent/Docker。对本轮每个已登记实例走正常卸载，逐个保存 Operation、容器/网络空结果、端口关闭，按用例确认数据保留。清理仅属于本轮的 Git 来源。对仍有残留的失败用例记录具体项目和容器，再只清理核实标签或名称匹配的资源。无需全局 prune。
+2. 先结束终端与 SSE，解除本轮注入并恢复 Agent/Docker。对本轮每个已登记实例走正常卸载，逐个保存 Operation、容器/网络空结果、端口关闭，按用例确认数据保留。清理仅属于本轮的 Git 来源。对仍有残留的失败用例记录具体项目和容器，再只清理核实标签或名称匹配的资源。
 3. 用 `vm sudo -n systemctl stop "$agent_unit"` 停本轮 Agent。确认 PID 的命令和运行目录后向本轮 Server、Git fixture、SSH 转发及专用浏览器发送退出信号，确认监听释放。浏览器测试 CA 随其专用 profile 清理。
 4. 检查 `colima list` 中的实际 profile 严格匹配本轮记录。只有已取证且本轮授权可销毁时，执行 `colima stop "$profile"`，再执行 `colima delete "$profile" --data`。第二 VM 措施相同。保留脱敏 `evidence/`，按本轮私有路径清除 fixture、口令、证书私钥和状态。
 
-验收交接逐项列出矩阵中的 `PASS/FAIL/BLOCKED`。环境参考只用于准备独立运行；新 profile、真实任务、故障与清理判据均按本轮证据确认。
-
 ## 按改动选择用例
 
-按[验证改动](../CONTRIBUTING.md#验证改动)，从[当前验收记录](#当前验收记录)中各用例的通过提交比较到受验提交。逐项记录变更、直接和间接受影响的用户流程、选择的用例 ID 及理由。接口、共享模型、包渲染、Agent 队列、部署和运行环境的变化要沿调用链检查其下游；同时纳入能复现本轮修复的用例。范围无法可靠界定时，扩大到所有相关组合或完整验收。
+按[验证改动](../CONTRIBUTING.md#验证改动)选择用例时，逐项记录变更、直接和间接受影响的用户流程、选择的用例 ID 及理由。接口、共享模型、包渲染、Agent 队列、部署和运行环境的变化要沿调用链检查其下游；同时纳入能复现本轮修复的用例。
 
-例如，修改 Marketplace 拉取与同步时，按矩阵选取 M02–M06，并执行 A04 验证既有 Release。变更影响托管启动、依赖判定或初始化恢复时，选取 A07、F08，并检查普通安装和 Agent 领取契约是否受影响。修改 Agent 的 Compose 或恢复逻辑时，把生命周期、遥测、终端和故障用例纳入影响分析。Colima、Engine 或 Compose 版本改变时，重新核对环境及运行时证据；这类变化同时影响多个流程时，重跑完整验收。
+例如，修改 Marketplace 拉取与同步时，按矩阵选取 M02–M06，并执行 A04 验证既有 Release。变更影响托管启动、依赖判定或初始化恢复时，选取 A07、F08，并检查普通安装和 Agent 领取契约是否受影响。修改 Agent 的 Compose 或恢复逻辑时，把生命周期、遥测、终端和故障用例纳入影响分析。Colima、Engine 或 Compose 版本改变时，重新核对环境及运行时证据。
 
-沿用未受影响用例的结论时，记录原通过证据，并检查相关代码、依赖、夹具、环境和断言仍适用。交接保留本轮选择理由、实跑结果与沿用的证据。
+交接保留本轮选择理由、实跑结果与沿用的证据。
 
 ## 当前验收记录
 
-用例通过后更新对应行。判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标 profile）写在本表，`var/e2e/` 中的完整证据只作补充。
+判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标 profile）写在本表，`var/e2e/` 中的完整证据只作补充。
 
 原登记的被测提交 `705c546` 在仓库历史重建后不可达。它与主线 `bea5b8ea26f4cbd36c43677d3612856488d2aed5` 只差 `.md` 文件（`CONTRIBUTING.md`、两篇 ADR、本方案和运维手册），因此改指该提交。原登记依当时的规则表示本方案全部必跑用例通过，但只记录了被测提交，没有保留逐用例证据；证据目录 `var/e2e/` 被 Git 忽略，现已不存在。
 

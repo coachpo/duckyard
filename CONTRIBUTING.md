@@ -17,7 +17,7 @@
 
 ### Duckyard v1 范围
 
-变更以 [v1 产品范围](README.md#项目现状)为边界。修改现有契约时，同时核对[架构](ARCHITECTURE.md#契约与决策)所链接的 API、App Package 和运维文档。
+变更以 [v1 产品范围](README.md#项目现状)为边界。
 
 ## 运营背景
 
@@ -45,7 +45,7 @@
 
 ### 本仓库验证入口
 
-从仓库根目录运行。Server、Agent、Schema 共用根 Go 模块。
+从仓库根目录运行。
 
 | 改动范围 | 验证命令 |
 | --- | --- |
@@ -56,9 +56,7 @@
 | Web | `npm --prefix duckyard-web ci` 安装锁定依赖，`npm --prefix duckyard-web test` 运行配置编解码和编辑回归测试，`npm --prefix duckyard-web run build` 执行类型检查并打包 |
 | 浏览器交互或布局 | 安装对应的 Playwright 浏览器后，运行 `npm --prefix duckyard-web run test:browser`。默认使用 Chromium，可通过 `DUCKYARD_BROWSER` 选择 `firefox` 或 `webkit`。浏览器规格使用 API 和终端 WebSocket 替身，真实链路按[端到端测试方案](docs/colima-e2e.md)执行 |
 | Server 镜像、Compose 与 CI 工作流 | `docker build -t duckyard-server:dev .` 构建本机架构镜像，`docker compose -f deploy/compose/compose.yaml config` 检查 Compose 文件。容器部署按[端到端测试方案](docs/colima-e2e.md)的 D02 验证。[工作流](.github/workflows/server-image.yml)在 PR 上构建两种架构但不推送 |
-| Linux 运行时与部署端到端 | Go 测试只使用本地替身。实际 Compose 或 systemd 行为按[端到端测试方案](docs/colima-e2e.md)在配备 Compose v2 的获授权 Linux 测试 Host 上验证，执行前核对目标 Host、Docker socket 及 Server 和 Agent 的状态目录。用例和当前验收记录见同一方案 |
-
-Go 源码使用 `gofmt`。
+| Linux 运行时与部署端到端 | Go 测试只使用本地替身。实际 Compose 或 systemd 行为按[端到端测试方案](docs/colima-e2e.md)在配备 Compose v2 的获授权 Linux 测试 Host 上验证，执行前核对目标 Host、Docker socket 及 Server 和 Agent 的状态目录 |
 
 ## 文档
 

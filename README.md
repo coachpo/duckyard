@@ -8,7 +8,7 @@ v1 支持安装、修改配置、启动、停止、重启和卸载。实例由�
 
 ## 同机启动
 
-构建需要 Go 1.24+、Node.js 22.12+ 和 npm。同机启动需让 Linux Host 上的 Agent 能访问本机 Docker Unix socket 和系统级 Compose 插件。先用 `docker compose version` 和 `docker info` 检查环境，实机验收使用 Compose v2。
+构建需要 Go 1.24+、Node.js 22.12+ 和 npm。同机启动需让 Linux Host 上的 Agent 能访问本机 Docker Unix socket 和系统级 Compose 插件。先用 `docker compose version` 和 `docker info` 检查环境。
 
 在 macOS 使用 Colima 时，Server 和 Web 可在 Mac 上运行，Linux Agent 与 Docker Engine 在同一台 VM 中运行。连接 Host 和检查应用端口见 [Colima 拓扑与环境准备](docs/colima-e2e.md#拓扑与环境准备)。
 
@@ -48,9 +48,7 @@ Server 也可以用发布到 GHCR 的镜像以 Docker Compose 运行，Agent 仍
 
 ## 添加 Marketplace
 
-管理员在 **Catalog → Marketplaces → Add Marketplace** 输入 Git 仓库地址（如 `https://…` 或 `git@host:owner/repo.git`），可选填分支、标签或 commit。返回 **Catalog** 即可看到新来源的包，选择包和目标 Host 后提交安装。Server 需要 `git` 命令来拉取 Marketplace。
-
-Marketplace 可手动同步或移除。仓库需要根目录索引，发布前可用 `duckyard-server validate` 检查。私有 HTTPS 来源使用 Server 专用 Git 配置中的只读凭据，SSH 来源使用 Server 自身的 SSH 环境。[包作者指南](docs/app-package.md#发布到-git-marketplace) · [Marketplace 运维](docs/operations.md#marketplace-来源)
+[包作者指南](docs/app-package.md#发布到-git-marketplace) · [Marketplace 运维](docs/operations.md#marketplace-来源)
 
 ## 文档
 

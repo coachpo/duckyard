@@ -8,7 +8,7 @@
 
 ## 发布到 Git Marketplace
 
-项目配套的应用包维护在独立仓库 [coachpo/duckyard-apps](https://github.com/coachpo/duckyard-apps)，其中的 `packages/bark/` 是完整示例。添加或同步 Marketplace 后，包即可供安装。管理员另行选择包和目标 Host 并提交安装后，才会创建实例。
+项目配套的应用包维护在独立仓库 [coachpo/duckyard-apps](https://github.com/coachpo/duckyard-apps)，其中的 `packages/bark/` 是完整示例。添加或手动同步 Marketplace 后，包即可供安装。
 
 在仓库根目录提交 `marketplace.yaml`，声明来源显示名称和可安装包目录。
 
@@ -64,7 +64,7 @@ CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Ho
 
 ## 验证包
 
-在仓库根目录，先按 [API 示例准备](operations.md#api-示例准备) 定义 `api`。以下请求只校验包。Git Marketplace 的包通过添加来源或手动同步进入 Catalog。内置目录由 Server 启动时加载。
+在仓库根目录，先按 [API 示例准备](operations.md#api-示例准备) 定义 `api`。以下请求只校验包。内置目录由 Server 启动时加载。
 
 ```sh
 jq -n --rawfile app catalog/whoami/app.yaml --rawfile compose catalog/whoami/compose.yaml \
