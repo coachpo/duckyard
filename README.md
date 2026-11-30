@@ -54,7 +54,7 @@ Marketplace 可手动同步或移除。仓库需要根目录索引，发布前�
 
 ## 文档
 
-- [架构](ARCHITECTURE.md) 说明组件边界和部署数据流，并提供术语、API、App Package 和 ADR 的入口。
-- [部署与运维](docs/operations.md) 提供远程注册、systemd 配置、API 验证示例和故障处理。
+- [架构](ARCHITECTURE.md) 说明组件边界和部署数据流，并提供术语、API、App Package、端到端测试方案和 ADR 的入口。
+- [部署与运维](docs/operations.md) 提供远程注册、Docker Compose 与 systemd 部署、Marketplace 来源配置、API 验证示例和故障处理。
 - [贡献指南](CONTRIBUTING.md) 说明开发、验证和提交约定。
 - [变更记录](CHANGELOG.md) 记录用户可见的变更。
