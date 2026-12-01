@@ -1,6 +1,6 @@
 # 部署与运维
 
-先按[同机启动](../README.md#同机启动)构建 Server、Agent 和 Web，再为远程 Linux Host 注册 Agent。下文的 `homelab.home.arpa`、`local` 和 `remote` 均为示例。实机验收使用 Compose v2。
+先按[同机启动](../README.md#同机启动)构建 Server、Agent 和 Web，再为远程 Linux Host 注册 Agent。下文的 `homelab.home.arpa`、`local` 和 `remote` 均为示例。
 
 ## 注册远程 Host
 
@@ -156,16 +156,6 @@ api() {
 }
 ```
 
-可通过 API 创建令牌并启动同机 Agent。
-
-```sh
-token=$(api -H 'Content-Type: application/json' -d '{"name":"local"}' \
-  "$base/api/v1/hosts/enrollment-tokens" | jq -r .token)
-
-DUCKYARD_ENROLLMENT_TOKEN="$token" ./bin/duckyard-agent \
-  --server "$base" --ca var/server/ca.crt --name local --state-dir var/agent
-```
-
 ## 安装并验证 Whoami
 
 通过 Catalog 选择 Whoami 和目标 Host，或者使用下面的 API 调用。默认发布到目标 Host 的 `127.0.0.1:8081`。从测试网络访问时可设置 `BIND_ADDRESS` 为 `0.0.0.0`，再访问目标 Host 的网络地址。`HOSTNAME` 设置应用响应里的名称。
@@ -221,7 +211,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 - **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
 - **托管启动失败。** 查看实例的 `services` 和操作的 `failure`，核对服务、阶段、原因、退出码或诊断。Agent 保留初始化状态和容器诊断。排除原因后在原实例执行 Start，继续未完成的任务。对照[依赖与初始化](app-package.md#依赖与初始化)区分 Start、Restart 和中断恢复。
 - **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，按当前修订号重提配置。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
-- **卸载失败。** 可再次向原实例发送 DELETE。成功后可按原 ID 查详情和历史。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
+- **卸载失败。** 可再次向原实例发送 DELETE。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
 
 ## 实例终端排障
 

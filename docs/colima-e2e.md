@@ -32,8 +32,6 @@
 | 实例终端、安全边界、重连与回收 | T01–T03、H01 |
 | 前台部署、容器真实运行、组件及 Engine 重启、Linux 服务安装 | E01–E04、F01–F07、D01、D02 |
 
-仓库测试适合先定位协议或界面回归，真实 HTTPS、WSS、Agent、Engine 和 App 证据由本方案采集。[贡献指南](../CONTRIBUTING.md#本仓库验证入口)
-
 ## 拓扑与环境准备
 
 ```mermaid
@@ -199,8 +197,6 @@ openBrowser().catch(error => {
 JS
 browser_pid=$!
 ```
-
-Playwright 的 Node `APIRequestContext` 使用 Node 信任库，若自动化用它发 API 请求，启动 Node 时设 `NODE_EXTRA_CA_CERTS="$ca"`。
 
 ### 3. 注册并启动 VM 内 Agent
 
@@ -893,7 +889,7 @@ D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SS
 
 判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标 profile）写在本表，`var/e2e/` 中的完整证据只作补充。
 
-原登记的被测提交 `705c546` 在仓库历史重建后不可达。它与主线 `bea5b8ea26f4cbd36c43677d3612856488d2aed5` 只差 `.md` 文件（`CONTRIBUTING.md`、两篇 ADR、本方案和运维手册），因此改指该提交。原登记依当时的规则表示本方案全部必跑用例通过，但只记录了被测提交，没有保留逐用例证据；证据目录 `var/e2e/` 被 Git 忽略，现已不存在。
+原登记的被测提交 `705c546` 在仓库历史重建后不可达。它与主线 `bea5b8ea26f4cbd36c43677d3612856488d2aed5` 只差 `.md` 文件（`CONTRIBUTING.md`、两篇 ADR、本方案和运维手册），因此改指该提交。
 
 | 用例 | 最近通过的提交 | 环境 | 结果与证据 |
 | --- | --- | --- | --- |

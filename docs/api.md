@@ -85,8 +85,6 @@ Agent 连接时按顺序尝试 `/bin/sh`、`/usr/bin/sh`、`/bin/bash`、`/usr/b
 
 GET 长轮询首次领取任务时会改变任务状态，HEAD 不领取。Server 优先重发该 Host 已领取但未结束的任务。当 Host 最近一次心跳报告 Docker 为 `not_ready` 时，Server 暂停向它派发部署任务，包括故障前已发出的长轮询。尚未领取的 Operation 保持 `queued`。Docker 恢复并上报后，原 Host 可以领取同一 Operation，管理员无需重新提交安装。
 
-Host 停止宣告 `managedStartupSupported` 时，尚未领取的托管启动任务继续排队，同一 Host 的后续兼容任务仍可领取。已经领取的托管启动任务保留优先级，Server 暂缓向该 Host 派发后续任务，直到兼容 Agent 上报能力并接续原 Operation。
-
 继承部署的非卸载任务携带 `inheritDeploymentIds`，按直接来源到最早来源的顺序列出部署 ID。能接管数据的 Agent 在心跳中上报 `dataInheritanceSupported: true`，Server 据此受理沿用数据的安装，继承部署的后续操作不再检查该字段。Server 仅根据本次 `GET /api/v1/agent/operations/next` 的 `dataInheritance=true` 判断调用是否支持领取继承任务。任务若还要求托管启动，Server 同时检查 Host 最近一次心跳的 `managedStartupSupported`。
 
 缺少所需能力的领取请求会跳过未领取的任务，同一 Host 的后续兼容任务仍可领取。若任务已是 `running`，Server 暂缓向该请求派发该任务和该 Host 的后续任务，直到符合条件的请求接续原 Operation。卸载任务省略来源链。
