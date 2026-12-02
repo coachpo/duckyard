@@ -107,7 +107,7 @@ VM 用独占的 Colima profile 和 Engine。`--activate=false` 保留原默认 c
 
 `vm` 从 Mac 的 `/` 发起 SSH，因为 Colima 会尝试在 guest 进入客户端的当前目录。VM 禁用挂载时，Mac 工作树路径在 guest 内不存在。
 
-如果干净 VM 的系统 Compose 为 v5、缺失或只在用户目录中，准备对应架构的 Compose v2 发布二进制，例如 v2.39.4 的 `docker-compose-linux-aarch64`。保存并核对发布校验值，然后只在专用 VM 安装。有关构建、镜像或权限的失败记录在环境门禁。
+如果干净 VM 的系统 Compose 为 v5、缺失或只在用户目录中，准备对应架构的 Compose v2 发布二进制，例如 v2.39.4 的 `docker-compose-linux-aarch64`。保存并核对发布校验值，然后只在专用 VM 安装。有关构建、镜像或权限的失败记入环境预检结果。
 
 ```bash
 # COMPOSE_V2_BINARY 指向已校验的本地可执行发布文件。
@@ -200,7 +200,7 @@ browser_pid=$!
 
 ### 3. 注册并启动 VM 内 Agent
 
-先完成 E01/E02。E03 在 **Hosts → Register host** 给本轮 Host 命名，例如 `e2e-a`。令牌有效期 15 分钟。在 UI 点 **Copy** 后，可用 `pbpaste >"$run_root/enrollment-token"` 在已设置 `umask 077` 的 Bash 保存。API 路线可用 `POST /api/v1/hosts/enrollment-tokens`，正文 `{"name":"e2e-a"}`，从 `201` 响应取 `.token`。留证只取令牌到期时间和后续 Host ID。
+先完成 E01/E02。E03 在 **Hosts → Register host** 给本轮 Host 命名，例如 `e2e-a`。在 UI 点 **Copy** 后，可用 `pbpaste >"$run_root/enrollment-token"` 在已设置 `umask 077` 的 Bash 保存。API 路线可用 `POST /api/v1/hosts/enrollment-tokens`，正文 `{"name":"e2e-a"}`，从 `201` 响应取 `.token`。留证只取令牌到期时间和后续 Host ID。
 
 ```bash
 http() {
@@ -233,7 +233,7 @@ api "$base/api/v1/hosts" | jq '.[] | {id,name,connectionStatus,runtimeStatus,arc
 
 ### 有可观察响应的测试包
 
-主路径用仓库自带 Whoami，`HOSTNAME` 写入 `WHOAMI_NAME`。用运行号构造两个不同的名称。HTTP `GET /` 为 `200` 且响应包含当前名称。保留原 `APP_PORT=80` 和 `BIND_ADDRESS=127.0.0.1`，安装时传入 `HOST_PORT=$who_port`。镜像按仓库中的 digest 拉取，确认支持 VM 架构。[内置包](../catalog/whoami/app.yaml) · [Whoami Compose](../catalog/whoami/compose.yaml)
+主路径用仓库自带 Whoami，用运行号构造两个不同的 `HOSTNAME`。HTTP `GET /` 为 `200` 且响应包含当前名称。保留包默认的 `APP_PORT` 和 `BIND_ADDRESS`，安装时传入 `HOST_PORT=$who_port`。镜像按仓库中的 digest 拉取，确认支持 VM 架构。[内置包](../catalog/whoami/app.yaml) · [Whoami Compose](../catalog/whoami/compose.yaml)
 
 另建 `e2e-probe` 验证存储、Secret、多服务终端、健康与回滚。先执行 `fixture="$run_root/fixtures"` 和 `mkdir -p "$fixture/image" "$fixture/repo/packages/probe"`。以下文件保存到 image 目录并打包到 VM。`/` 输出普通配置和数据目录中的标记，`/health` 可由配置或 VM 内的数据标志切换为 503。`/emit` 产生一条供日志跟踪使用的事件。
 
@@ -319,7 +319,7 @@ dvm build --build-arg "BASE=$base_digest" --target worker \
   -t duckyard-e2e/worker:1.0.0 "$vm_root/image"
 ```
 
-重跑可把 `base_tag` 换成已记录的 digest。保留两份本地镜像 ID 及 worker 的 `bash --version`。Agent 的 pull 使用 `--policy missing`，镜像须以包中完全相同的名称预置在本轮 Engine。镜像构建用于提供测试数据，App 的 Compose Project 一律由正常安装入口创建。[镜像与包约束](app-package.md#受控-compose) · [Agent Compose 调用](../internal/agent/operations.go)
+重跑可把 `base_tag` 换成已记录的 digest。保留两份本地镜像 ID 及 worker 的 `bash --version`。镜像须以包中完全相同的名称预置在本轮 Engine。镜像构建用于提供测试数据，App 的 Compose Project 一律由正常安装入口创建。[镜像与包约束](app-package.md#受控-compose) · [Agent Compose 调用](../internal/agent/operations.go)
 
 在 `$fixture/repo/packages/probe/app.yaml` 保存以下清单。
 
@@ -654,7 +654,7 @@ scp_url="$ssh_user@duckyard-e2e-ssh:$vm_root/ssh-market.git"
 2. 用 Whoami 跑 A01–A03。用 HTTPS 来源的 A 快照安装 A04 的 Probe，保存来源、版本、初始 Release 和数据。
 3. 跑 M05、M06，完成 A04 中既有 Release 和 Secret 的断言。保留固定在 A 的 file 来源供 F05、F06 和 A08 使用。
 4. 跑 A05 和 T01–T03，再跑 F01–F07。复核应用稳定后跑 A06。
-5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。用固定的 file 来源跑 A08。H01、D01 可单独起状态运行。
+5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。用固定的 file 来源跑 A08。H01、D01、D02 可单独起状态运行。
 
 用 `var/e2e/<run>/evidence/<case>/` 保存各表列出的证据。每条用例记录命令或 UI 动作、UTC 时间、退出码/HTTP 状态、目标 profile/Host、结论 `PASS`、`FAIL` 或 `BLOCKED`。写操作保存请求中的非敏感字段、响应 `operationId`、`Location` 与最终响应。只保留 Agent、Server、Docker 日志的相关片段。令牌、口令、会话 Cookie、环境明文、Agent journal、数据库与 TLS/SSH 私钥留在私有运行目录。屏幕截图避开输入或显示凭据的页面。
 
@@ -716,7 +716,7 @@ vm curl --noproxy '*' --max-time 5 -fsS -w '\nHTTP %{http_code}\n' \
 grep -F "who-a-$run" "$case_dir/response.txt"
 ```
 
-Server 创建 `queued`，领取后 `running`。`succeeded` 或 `failed` 为终态。中间进度上报允许缺项，证据以 Operation 终态、最后事件、实际 Engine 与探测结果为准。建议 Host/普通遥测等待 60 秒，预热场景优先使用场景预算。默认 17 分钟的 Operation 预算覆盖当前 Compose 工作上限 12 分钟、验证窗口 50 秒及回滚预算；长探测或冷拉取应记录实际阈值。故障注入依赖时序时，单独断言进入门槛。超时先取证并归因，无法建立夹具记 `BLOCKED`，已进入有效场景却未达到终态记 `FAIL`。[执行与验证](../internal/agent/operations.go) · [任务结果持久化](../internal/server/agent.go)
+中间进度上报允许缺项，证据以 Operation 终态、最后事件、实际 Engine 与探测结果为准。建议 Host/普通遥测等待 60 秒，预热场景优先使用场景预算。`wait_op` 的默认 Operation 预算须覆盖 Agent 的 Compose 工作上限、验证窗口及回滚预算；长探测或冷拉取应记录实际阈值。故障注入依赖时序时，单独断言进入门槛。超时先取证并归因，无法建立夹具记 `BLOCKED`，已进入有效场景却未达到终态记 `FAIL`。[执行与验证](../internal/agent/operations.go) · [任务结果持久化](../internal/server/agent.go)
 
 生命周期请求示例。每个模板单独提交，检查 `202` 并等待该响应的 Operation。
 
@@ -750,7 +750,7 @@ api -X DELETE "$instance"
 | E04 注册重放和鉴权 | E03 令牌有效期内，用 VM 内本轮 `enrollment.csr`，另生成测试 CSR。调用 `POST /api/v1/agent/enroll`。另用错令牌，或令一个未兑换令牌自然到期后使用。以管理员访问 Agent 专用 heartbeat 路径，使用 Agent 客户端证书访问管理路由 | 同 token+同公钥 `201` 且 Host ID 和证书指纹相同；另一公钥 `409 TOKEN_USED`；错值/到期 `401 INVALID_ENROLLMENT_TOKEN`。管理员凭据单独访问 Agent 路由 `401 AGENT_CERTIFICATE_REQUIRED`；Agent 证书单独访问管理路由 `401 AUTH_REQUIRED` | `E04/` 保存状态码、Host 数量和指纹。CSR 重放正文在本轮私有目录中处理，清理多余测试 key 和令牌文件 |
 | E05 Host 管理与资源 | E03 Online/Ready。Hosts 列表进入详情，Edit host 把标签改为 `{"lane":"e2e"}`，设为 Maintenance；Catalog 试选它，API 对该 Host 请求新安装。恢复 Active，并用 API 验证省略标签和 `{}` 清空、非法状态/空标签键。A01 后在 Maintenance 验证已有应用可执行 Stop/Start | 标签原样显示，整体替换并持久，省略保留；维护 Host UI 不可选，API `409 HOST_MAINTENANCE`。非法写返回 `422` 和对应问题码。现有实例操作仍可用。Host `/stats` 与 `/system/status`、`/system/resources` 有正确计数、容量和可用样本，Host 的 `/instances` 归属正确 | `E05/` 保存管理状态前后 JSON、UI 目标选项、资源样本和归属。恢复 Active，清空测试 labels |
 
-E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$csr" '{token:($token|rtrimstr("\n")),csr:$csr,name:"e2e-a"}'` 构造正文。Server 要求 ECDSA P-256 CSR。用 `openssl ecparam -name prime256v1 -genkey -noout -out "$run_root/other-csr.key"` 和 `openssl req -new -key "$run_root/other-csr.key" -subj /CN=e2e-other -out "$run_root/other.csr"` 生成第二个测试请求。自然过期只需提早生成独立令牌，超过 `expiresAt` 后验证。TLS 客户端证书可在测试 VM 从 `identity.json` 提取 `certificate`，配合本地 `agent-key.pem`，仅在 VM 运行 curl。[CSR 校验](../internal/server/pki.go) · [注册 API](../internal/server/hosts.go)
+E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$csr" '{token:($token|rtrimstr("\n")),csr:$csr,name:"e2e-a"}'` 构造正文。用 `openssl ecparam -name prime256v1 -genkey -noout -out "$run_root/other-csr.key"` 和 `openssl req -new -key "$run_root/other-csr.key" -subj /CN=e2e-other -out "$run_root/other.csr"` 生成第二个测试请求。自然过期只需提早生成独立令牌，超过 `expiresAt` 后验证。TLS 客户端证书可在测试 VM 从 `identity.json` 提取 `certificate`，配合本地 `agent-key.pem`，仅在 VM 运行 curl。[CSR 校验](../internal/server/pki.go) · [注册 API](../internal/server/hosts.go)
 
 ### Catalog 与 Marketplace
 
@@ -818,7 +818,7 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
   "http://localhost/exec/$exec_id/json" | jq '{ID,ContainerID,Running,ExitCode}'
 ```
 
-会话自然过期可延长到 12 小时单独运行。反向代理部署另验证 Host/Origin、WSS upgrade 与 Agent mTLS，默认 Mac 直连拓扑不经过代理。[终端契约](api.md#实例终端) · [Docker exec](../internal/agent/terminal_docker.go)
+会话自然过期可延长到 12 小时单独运行。反向代理部署另验证 Host/Origin、WSS upgrade 与 Agent mTLS，默认 Mac 直连拓扑不经过代理。[终端契约](api/instance-terminal.md) · [Docker exec](../internal/agent/terminal_docker.go)
 
 ### 失败与恢复
 
@@ -849,7 +849,7 @@ print(json.dumps({
 }
 ```
 
-- **F02 回执门槛**。停止 Probe，创建 `data/data/fail-health`，提交 Start。等 Engine 容器启动、HTTP 503 且指定 Operation 进入 `checking_health`，立即停止本轮 Server 并确认进程退出。移除标志以便在 50 秒验证窗口内得到 200。等 `completed`、`hasResult=true` 且 `reported=false`，记录容器 ID/StartedAt，再停 Agent。依次启动原 Server 和原 Agent，验证补报前后 StartedAt 一致。断连阶段停止/启动操作要明确使用本轮 PID 和单元。
+- **F02 回执门槛**。停止 Probe，创建 `data/data/fail-health`，提交 Start。等 Engine 容器启动、HTTP 503 且指定 Operation 进入 `checking_health`，立即停止本轮 Server 并确认进程退出。移除标志以便在验证窗口内得到 200。等 `completed`、`hasResult=true` 且 `reported=false`，记录容器 ID/StartedAt，再停 Agent。依次启动原 Server 和原 Agent，验证补报前后 StartedAt 一致。断连阶段停止/启动操作要明确使用本轮 PID 和单元。
 - **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<VM 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
 - **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
 - **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL "$agent_unit"` 中断本轮 Agent。确认原进程退出、迁移容器仍在运行，再用 `start_agent` 和原状态目录启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
@@ -861,7 +861,7 @@ Docker 停机后的已领取任务依据实际注入点检查结果，只有稳�
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
 | --- | --- | --- | --- |
 | H01 两台真实 Host 与身份隔离 | 按准备步骤创建第二个专用 Colima profile，B 使用自己的 Engine、Agent 状态、令牌和 ID，连接同一 Mac Server。暂停 A Agent，提交 A 任务；B 无待办时用其 mTLS 调用领取和提交 A 结果；对 A 操作做 HEAD。再恢复 A，分别安装给 A/B 的实例，可在各 VM 用相同端口 | B 的 GET `/agent/operations/next?wait=1s` 返回 `204`，B 对 A 的结果提交 `404 NOT_FOUND`；A 的 HEAD 返回 `405` 且任务未领取。恢复后各自实际领到自己的任务，每个项目在另一 Engine 不存在，HTTP 响应能区分 A/B。UI Host 实例视图归属一致，系统计数与在线资源聚合符合状态 | `H01/` 保存两 VM 的 profile、Host ID、API 结果、交叉项目列表和 HTTP。分别卸载，停止测试 B，再清理独立的 B profile |
-| D01 仓库提供的 systemd 部署 | 新专用 Linux VM，PID 1 为 systemd，Agent/Server 用 Linux 架构构建。在 VM 内按运维安装两个真实服务单元、用户、Web/Catalog 及状态路径，执行 `systemd-analyze verify`。Server VM 本地回环 HTTPS，Mac 用独立 SSH 本地转发；通过 UI 安装 Whoami 并执行卸载。分别停/启服务，另测试 `Restart=on-failure` | 两个单元成功加载，Server 可通过 `LoadCredential` 使用测试密码，Agent 服务用户通过 `docker` 组访问 socket 并找到系统级 Compose v2。日志、身份和状态保留，健康端点及 Whoami HTTP 正常，卸载后项目清除。显式故障退出后在 `RestartSec=3` 与启动预算内服务恢复。自定义 TLS 子项使用 `--tls-cert`/`--tls-key` 和测试签发链，确认管理员/Agent 验证服务端后，Agent 仍用原 Server CA 签发身份 | `D01/` 保存 verify/status/show/journal 白名单、浏览器操作、Operation、VM Engine 与 HTTP。停止/禁用本轮服务，清理本轮 VM、测试 CA 与转发 |
+| D01 仓库提供的 systemd 部署 | 新专用 Linux VM，PID 1 为 systemd，Agent/Server 用 Linux 架构构建。在 VM 内按运维安装两个真实服务单元、用户、Web/Catalog 及状态路径，执行 `systemd-analyze verify`。Server VM 本地回环 HTTPS，Mac 用独立 SSH 本地转发；通过 UI 安装 Whoami 并执行卸载。分别停/启服务，另测试 `Restart=on-failure` | 两个单元成功加载，Server 可通过 `LoadCredential` 使用测试密码，Agent 服务用户通过 `docker` 组访问 socket 并找到系统级 Compose v2。日志、身份和状态保留，健康端点及 Whoami HTTP 正常，卸载后项目清除。显式故障退出后在单元的 `RestartSec` 与启动预算内服务恢复。自定义 TLS 子项使用 `--tls-cert`/`--tls-key` 和测试签发链，确认管理员/Agent 验证服务端后，Agent 仍用原 Server CA 签发身份 | `D01/` 保存 verify/status/show/journal 白名单、浏览器操作、Operation、VM Engine 与 HTTP。停止/禁用本轮服务，清理本轮 VM、测试 CA 与转发 |
 | D02 仓库提供的 Server 镜像与 Compose | 新专用 Linux VM，在 VM 内用受验提交执行 `docker build -t duckyard-server:e2e .`，或拉取该提交对应的 `sha-<短哈希>` 镜像并记录 digest。按运维的 Docker Compose 步骤准备密码文件和 `.env`，`DUCKYARD_IMAGE` 指向该镜像，发布到 VM 回环。Agent 按 D01 的 systemd 单元安装在同一 VM，指向 `https://localhost:8443`。通过 UI 安装 Whoami 并卸载。另添加一个 HTTPS 和一个 SSH Marketplace 来源，SSH 使用 `compose.override.yaml` 挂载的配置。执行 `docker compose restart`、`docker compose down` 后再 `up -d` | 容器以 UID `10001` 运行并变为 `healthy`，`docker compose cp` 取出的 CA 可让 Agent 和浏览器验证服务端。Whoami 安装、HTTP 和卸载与 D01 一致。两个 Marketplace 来源同步成功。`down`/`up` 后登录、Host 身份、实例与来源保留。修改 `DUCKYARD_TLS_NAMES` 并重建容器后，新名称出现在服务端证书的 SAN 中 | `D02/` 保存镜像 ID 或 digest、`docker compose ps`/`logs` 白名单、证书 SAN、Operation、VM Engine 与 HTTP。`docker compose down -v` 删除本轮状态卷，清理本轮镜像、VM 与转发 |
 
 H01 的 B mTLS 请求在 B 内执行，证书/私钥留在各自 VM。对 A 的结果提交用 `POST /api/v1/agent/operations/$op/complete`，正文 `{"deploymentGeneration":<A的代次>,"success":true}`。A 暂停时可在 A 用原证书发 HEAD 验证队列仍为 `queued`。针对测试数据还可发送一次相同代次的已完成结果，期望 `204`、无重复完成事件；旧代次 `409 STALE_GENERATION`。测试态证书应配合 `--cacert "$vm_root/ca.crt"`，避免读出私钥。
@@ -887,7 +887,7 @@ D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SS
 
 ## 当前验收记录
 
-判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标 profile）写在本表，`var/e2e/` 中的完整证据只作补充。
+判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标 profile）写在本表，`var/` 下被 Git 忽略的完整证据只作补充。
 
 原登记的被测提交 `705c546` 在仓库历史重建后不可达。它与主线 `bea5b8ea26f4cbd36c43677d3612856488d2aed5` 只差 `.md` 文件（`CONTRIBUTING.md`、两篇 ADR、本方案和运维手册），因此改指该提交。
 

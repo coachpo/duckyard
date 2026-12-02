@@ -32,7 +32,7 @@
 ### 部署标识
 
 - 工作假设是项目尚无自行运营的生产部署，也无已登记的远程非生产测试 Host。[systemd 单元](deploy/systemd/)和 [Compose 文件](deploy/compose/compose.yaml)给出安装默认值。发现部署到具体 Host 的工作流、目标配置、真实数据或用户指定环境时，重新核对环境身份。
-- 对外发布目标是 GHCR 镜像 `ghcr.io/coachpo/duckyard-server`：推送 `main` 或版本标签即是对外发布，PR 只构建不推送（[镜像工作流](.github/workflows/server-image.yml)）。已发布的镜像和版本标签（含 `v0.1.0`）不是生产标识，也不带来升级、恢复或保留义务。
+- 对外发布目标是 GHCR 镜像 `ghcr.io/coachpo/duckyard-server`：推送 `main` 或版本标签即是对外发布（[镜像工作流](.github/workflows/server-image.yml)）。已发布的镜像和版本标签（含 `v0.1.0`）不是生产标识，也不带来升级、恢复或保留义务。
 
 ## 凭据处理
 

@@ -60,7 +60,7 @@ sudo -u duckyard-server setsid -w env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=
 
 ## Docker Compose
 
-Server 可以作为容器运行。镜像 `ghcr.io/coachpo/duckyard-server` 由 [GitHub Actions](../.github/workflows/server-image.yml) 在测试通过后构建，包含 Web 和内置 Catalog，支持 `linux/amd64` 与 `linux/arm64`。推送版本标签 `vX.Y.Z` 时发布 `X.Y.Z`、`X.Y` 和 `latest`，main 分支发布 `edge`，每次发布另带 `sha-<短哈希>`。容器内的 Server 不访问 Docker。Agent 仍按 [systemd](#systemd) 安装在各 Linux Host 上，因为它调用本机 Compose，实例数据路径也要与 Docker Engine 看到的 Host 路径一致。
+Server 可以作为容器运行。镜像 `ghcr.io/coachpo/duckyard-server` 由 [GitHub Actions](../.github/workflows/server-image.yml) 构建和发布，架构和标签以该工作流为准，镜像内容见 [Dockerfile](../Dockerfile)。推送版本标签 `vX.Y.Z` 时发布 `X.Y.Z`、`X.Y` 和 `latest`，main 分支发布 `edge`。容器内的 Server 不访问 Docker。Agent 仍按 [systemd](#systemd) 安装在各 Linux Host 上，因为它调用本机 Compose，实例数据路径也要与 Docker Engine 看到的 Host 路径一致。
 
 在 Server Host 上复制 [Compose 目录](../deploy/compose/)，在其中创建管理员密码文件。容器以 UID `10001` 运行，密码文件须能被该 UID 读取。
 
@@ -158,7 +158,7 @@ api() {
 
 ## 安装并验证 Whoami
 
-通过 Catalog 选择 Whoami 和目标 Host，或者使用下面的 API 调用。默认发布到目标 Host 的 `127.0.0.1:8081`。从测试网络访问时可设置 `BIND_ADDRESS` 为 `0.0.0.0`，再访问目标 Host 的网络地址。`HOSTNAME` 设置应用响应里的名称。
+通过 Catalog 选择 Whoami 和目标 Host，或者使用下面的 API 调用。配置项和默认值见 [Whoami 清单](../catalog/whoami/app.yaml)。从测试网络访问时可设置 `BIND_ADDRESS` 为 `0.0.0.0`，再访问目标 Host 的网络地址。
 
 ```sh
 api "$base/api/v1/hosts" | jq '.[] | {id, name, connectionStatus, runtimeStatus, managementStatus}'
@@ -223,11 +223,11 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | Agent 不支持终端 | 查看 Host 的 `terminalSupported`。该字段缺失或为 `false` 时，需要支持终端的 Agent。 |
 | 没有运行中的容器 | 查看实例状态、任务和服务容器。在 Degraded 实例上可选择仍在运行的容器。 |
 | 容器已停止或被替换 | 等待容器运行，刷新目标列表并重新选择。 |
-| Auto 找不到支持的 shell | 核对镜像是否包含[支持的候选路径](api.md#实例终端)，也可使用实例日志。 |
+| Auto 找不到支持的 shell | 核对镜像是否包含[支持的候选路径](api/instance-terminal.md)，也可使用实例日志。 |
 | 手选的 shell 不可用 | 选择 **Auto** 或镜像中已有的其他 shell，重新连接。 |
 | 终端无法启动 | 确认该容器允许配置用户访问同容器进程的 `/proc` 文件描述符，且 Docker 支持 exec 流升级。 |
 
-如果在 Server 前使用 HTTPS 反向代理，保留浏览器使用的 Host 和 Origin，转发终端路径的 WebSocket 升级。Agent 需要经由现有 mTLS 入口请求主机专属终端连接。[终端接口](api.md#实例终端)
+如果在 Server 前使用 HTTPS 反向代理，保留浏览器使用的 Host 和 Origin，转发终端路径的 WebSocket 升级。Agent 需要经由现有 mTLS 入口请求主机专属终端连接。[终端接口](api/instance-terminal.md)
 
 注销、登录过期、连接中断和实例生命周期变更都会结束会话。仅断开终端时，Agent 回收交互 shell，容器主进程继续运行。已进入独立进程组的后台作业可能继续运行。需要结束这类作业时，单独核对其进程状态。
 
@@ -237,4 +237,4 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 - **Server。** 使用原状态目录，保留 `duckyard.db` 及其 WAL、`secrets.key` 和含 CA 私钥的 `authority.pem`。只分发公开的 `ca.crt`。已有数据库缺少原加密密钥时，先恢复原密钥再启动。已登记 Host 却缺少原 CA 私钥时，Server 会拒绝启动并保留公开证书，须先恢复原 `authority.pem`。沿用数据的安装尚未成功时，不要把 Server 降级到没有数据沿用功能的版本，否则新实例会以空目录启动。
 - **Agent。** 使用原私有状态目录的绝对路径重启，以便复用身份、接续任务和补报结果。Compose 文件和执行记录可能含敏感值，诊断时使用实例 API、任务事件和已脱敏的应用日志。
-- **实例数据。** 数据位于原 Host 的 `<Agent 状态目录>/deployments/<deploymentId>/data/<storage-id>`。沿用数据时，Agent 在同一可写挂载内移动整个 `data/`。支持启用写屏障的 XFS，以及启用日志和写屏障的 ext4。Agent 必须能读取内核提供的挂载和 ext4 选项来确认这些条件。状态目录不满足条件时，Host 不上报 `dataInheritanceSupported`，沿用数据的安装返回 `409 AGENT_UPGRADE_REQUIRED`，原因写在 Agent 日志。若需使用另一块盘，应挂载整个 Agent 状态目录或整个 `deployments/`。单个部署目录及其下任何路径都不能是挂载点，包括 `data/` 和各存储目录。手工定位时，从实例详情或 `retained-data` 的候选列表取得 `deploymentId`。在 Server 的 `duckyard.db` 中只读查询 `inherited_data`，由 `deployment_id` 逐级查到 `source_deployment_id`。按新到旧检查原 Host 上的部署目录，第一个含 `data/` 的部署即为数据所在位置。镜像以非 root UID 写入时，按镜像要求检查数据目录的所有者和权限。声明式挂载要求真实目录，不能用符号链接替代。[来源归属](api.md#沿用已卸载实例的数据)
+- **实例数据。** 数据位于原 Host 的 `<Agent 状态目录>/deployments/<deploymentId>/data/<storage-id>`。沿用数据时，Agent 在同一可写挂载内移动整个 `data/`。支持启用写屏障的 XFS，以及启用日志和写屏障的 ext4。Agent 必须能读取内核提供的挂载和 ext4 选项来确认这些条件。状态目录不满足条件时，Host 不上报 `dataInheritanceSupported`，沿用数据的安装返回 `409 AGENT_UPGRADE_REQUIRED`，原因写在 Agent 日志。若需使用另一块盘，应挂载整个 Agent 状态目录或整个 `deployments/`。单个部署目录及其下任何路径都不能是挂载点，包括 `data/` 和各存储目录。手工定位时，从实例详情或 `retained-data` 的候选列表取得 `deploymentId`。在 Server 的 `duckyard.db` 中只读查询 `inherited_data`，由 `deployment_id` 逐级查到 `source_deployment_id`。按新到旧检查原 Host 上的部署目录，第一个含 `data/` 的部署即为数据所在位置。镜像以非 root UID 写入时，按镜像要求检查数据目录的所有者和权限。声明式挂载要求真实目录，不能用符号链接替代。[来源归属](api/retained-data.md)

@@ -34,11 +34,11 @@ duckyard-server validate .
 
 包只能引用已声明的配置与存储，不依赖 Host 上的项目 `.env`，也不能要求特权或任意宿主机挂载。只把 Secret 用作服务环境值。需要可重复拉取同一镜像内容时使用 digest。省略 `command` 沿用镜像默认命令，显式的 `command: []` 会清除默认命令。
 
-同一部署内的服务不能发布相同的宿主机端口与协议组合。HTTP 健康探测必须能唯一选中一个已发布的 TCP 端口，可由 ingress 补齐服务和目标端口。Agent 从 Host 的回环地址发起 GET，收到 2xx 才算成功。容器内的 Docker 健康检查可以另行声明，其非零时长至少为 1ms。包校验通过后，具体实例配置仍可能导致端口冲突或探测目标不唯一。宿主机端口应做成配置字段，方便管理员避开同一 Host 上已占用的端口。[跨文件引用、端口和探测规则](../internal/apppackage/compose.go) · [Host 端口保留](api.md#实例和生命周期)
+同一部署内的服务不能发布相同的宿主机端口与协议组合。HTTP 健康探测必须能唯一选中一个已发布的 TCP 端口，可由 ingress 补齐服务和目标端口。Agent 从 Host 的回环地址发起 GET，收到 2xx 才算成功。容器内的 Docker 健康检查可以另行声明，其非零时长至少为 1ms。包校验通过后，具体实例配置仍可能导致端口冲突或探测目标不唯一。宿主机端口应做成配置字段，方便管理员避开同一 Host 上已占用的端口。[跨文件引用、端口和探测规则](../internal/apppackage/compose.go) · [Host 端口保留](api/host-ports.md)
 
 存储声明与 Compose 挂载的源和容器内目标必须匹配。存储变量后缀取大写 ID，连字符换成下划线。ID 为 `data` 时也接受 `${HOMELAB_DATA_DIR}`。安装失败和卸载都会保留声明式数据。安装同包的新实例时可显式沿用同一 Host 上已卸载实例的数据。相同存储 ID 沿用原目录，新增 ID 创建空目录，旧包独有的目录随数据移入但不会挂载。`backup` 只标记备份意图。权限和数据目录见[状态与重启](operations.md#状态与重启)。
 
-CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Host。配置和 Secret 展开、实际存储路径变长，都可能使部署超过大小限制。[清单校验与探测默认值](../internal/apppackage/manifest.go) · [部署大小限制](../internal/apppackage/limits.go) · [部署定义](../internal/apppackage/plan.go) · [超限处理](api.md#agent-协议)
+CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Host。配置和 Secret 展开、实际存储路径变长，都可能使部署超过大小限制。[清单校验与探测默认值](../internal/apppackage/manifest.go) · [部署大小限制](../internal/apppackage/limits.go) · [部署定义](../internal/apppackage/plan.go) · [超限处理](api/deployment-size.md)
 
 ## 依赖与初始化
 

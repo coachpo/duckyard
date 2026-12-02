@@ -8,7 +8,7 @@ v1 支持安装、修改配置、启动、停止、重启和卸载。实例由�
 
 ## 同机启动
 
-构建需要 Go 1.24+、Node.js 22.12+ 和 npm。同机启动需让 Linux Host 上的 Agent 能访问本机 Docker Unix socket 和系统级 Compose 插件。先用 `docker compose version` 和 `docker info` 检查环境。
+构建需要 Go、Node.js 和 npm，版本要求以 [go.mod](go.mod) 和 [Web 清单](duckyard-web/package.json)的 `engines` 为准。同机启动需让 Linux Host 上的 Agent 能访问本机 Docker Unix socket 和系统级 Compose 插件。先用 `docker compose version` 和 `docker info` 检查环境。
 
 在 macOS 使用 Colima 时，Server 和 Web 可在 Mac 上运行，Linux Agent 与 Docker Engine 在同一台 VM 中运行。连接 Host 和检查应用端口见 [Colima 拓扑与环境准备](docs/colima-e2e.md#拓扑与环境准备)。
 
