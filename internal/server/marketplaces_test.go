@@ -99,8 +99,15 @@ func TestMarketplaceSnapshotsAndAgentTasks(t *testing.T) {
 	}
 	getApp("", "1.0.0", 404)
 	getApp(left.ID, "", 400)
+	getApp(left.ID, "1.1.0", 404)
 
 	host, cert := f.enroll("Marketplace Host")
+	builtinPin := map[string]string{
+		"appId": "whoami", "instanceId": "builtin-with-pin", "hostId": host, "expectedSourceCommit": oldCommit,
+	}
+	if problem := extract[apiError](t, f.request(f.client, true, "POST", "/instances", builtinPin, "", 422)); problem.Code != "INVALID_EXPECTED_SOURCE_COMMIT" {
+		t.Fatalf("commit pin for a built-in package returned %+v", problem)
+	}
 	client := f.tlsClient(cert)
 	f.request(client, false, "GET", "/agent/operations/next", nil, "", 204)
 
@@ -208,14 +215,40 @@ exec "$dir/real-bin/git" "$@"
 		time.Sleep(10 * time.Millisecond)
 	}
 	f.request(f.client, true, "POST", syncPath, nil, "", 409)
-	checkSnapshot(finish(install("bark-during-sync", left.ID, "1.0.0"), "running"), left.ID, oldCommit, "/old", 8211)
+	pinnedInstall := map[string]string{
+		"sourceId": left.ID, "appId": "bark", "version": "1.0.0", "instanceId": "bark-during-sync",
+		"hostId": host, "expectedSourceCommit": oldCommit,
+	}
+	const pinnedKey = "install-bark-during-sync"
+	pinnedOp := extract[map[string]string](t, f.request(f.client, true, "POST", "/instances", pinnedInstall, pinnedKey, 202))["operationId"]
+	checkSnapshot(finish(pinnedOp, "running"), left.ID, oldCommit, "/old", 8211)
 	if err := os.Remove(hold); err != nil {
 		t.Fatal(err)
 	}
 	if m := extract[marketplace](t, <-done); m.Commit != newCommit {
 		t.Fatalf("sync resolved wrong commit: %+v", m)
 	}
-	checkSnapshot(finish(install("bark-after-sync", left.ID, "1.0.0"), "running"), left.ID, newCommit, "/new", 8221)
+	replay := extract[map[string]string](t, f.request(f.client, true, "POST", "/instances", pinnedInstall, pinnedKey, 202))
+	if replay["operationId"] != pinnedOp || replay["status"] != "succeeded" {
+		t.Fatalf("expected the original completed operation on replay: %+v", replay)
+	}
+	pinnedInstall["expectedSourceCommit"] = newCommit
+	conflict := extract[apiError](t, f.request(f.client, true, "POST", "/instances", pinnedInstall, pinnedKey, 409))
+	if conflict.Code != "IDEMPOTENCY_CONFLICT" {
+		t.Fatalf("expected a changed commit to conflict on replay: %+v", conflict)
+	}
+
+	pinnedInstall["instanceId"] = "bark-after-sync"
+	pinnedInstall["expectedSourceCommit"] = oldCommit
+	const refreshedKey = "install-bark-after-sync"
+	stale := extract[apiError](t, f.request(f.client, true, "POST", "/instances", pinnedInstall, refreshedKey, 409))
+	if stale.Code != "CATALOG_SNAPSHOT_CHANGED" {
+		t.Fatalf("stale snapshot returned %+v", stale)
+	}
+	f.request(f.client, true, "GET", "/instances/bark-after-sync", nil, "", 404)
+	pinnedInstall["expectedSourceCommit"] = newCommit
+	currentOp := extract[map[string]string](t, f.request(f.client, true, "POST", "/instances", pinnedInstall, refreshedKey, 202))["operationId"]
+	checkSnapshot(finish(currentOp, "running"), left.ID, newCommit, "/new", 8221)
 
 	writeFixture(t, filepath.Join(newPath, "compose.yaml"), []byte("services: [invalid]\n"))
 	gitFixture(t, leftDir, "add", ".")

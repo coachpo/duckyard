@@ -5,12 +5,13 @@ import '@fontsource/ibm-plex-mono/latin-400.css'
 import './styles.css'
 import { Boxes, ChevronRight, LogOut, Menu, Package, Server, X } from 'lucide-react'
 import { createRoot } from 'react-dom/client'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, APIError, useQuery, write } from './api'
 import type { Host } from './api'
 import { DuckMark, Form, FormActions, Loading, Notice } from './components'
 import { AppsPage, CatalogPage, HostPage, HostsPage } from './inventory'
 import { InstancePage, OperationPage } from './instances'
+import type { ConfigurationRecovery, TrackConfigurationSubmission, UpdateConfigurationRecovery } from './instances'
 import { MarketplacesPage } from './marketplaces'
 
 const navigation = [
@@ -20,7 +21,11 @@ const navigation = [
 ] as const
 
 function locationRoute() {
-  const [section, value] = window.location.hash.replace(/^#\/?/, '').split('/')
+  const fragment = window.location.hash.replace(/^#\/?/, '')
+  const separator = fragment.indexOf('?')
+  const path = separator < 0 ? fragment : fragment.slice(0, separator)
+  const params = new URLSearchParams(separator < 0 ? '' : fragment.slice(separator + 1))
+  const [section, value] = path.split('/')
   let id: string | undefined
   if (value) {
     try {
@@ -29,7 +34,7 @@ function locationRoute() {
       id = undefined
     }
   }
-  return { section: section || 'apps', id }
+  return { section: section || 'apps', id, params }
 }
 
 function Brand() {
@@ -107,6 +112,28 @@ function Login({ onSignedIn }: { onSignedIn: () => void }) {
 
 function Workspace({ focusOnEntry, onSignOut }: { focusOnEntry?: boolean; onSignOut: () => void }) {
   const [route, setRoute] = useState(locationRoute)
+  const [recoveries, setRecoveries] = useState(() => new Map<string, { submission: number; recovery?: ConfigurationRecovery }>())
+  const nextSubmission = useRef(0)
+  const trackSubmission: TrackConfigurationSubmission = useCallback((instanceId) => {
+    const submission = ++nextSubmission.current
+    return (recovery) => {
+      setRecoveries((previous) => {
+        const current = previous.get(instanceId)
+        if (current && current.submission >= submission) return previous
+        return new Map(previous).set(instanceId, { submission, recovery })
+      })
+    }
+  }, [])
+  const updateRecovery: UpdateConfigurationRecovery = useCallback((instanceId, update) => {
+    setRecoveries((previous) => {
+      const current = previous.get(instanceId)
+      if (!current) return previous
+      const recovery = update(current.recovery)
+      if (current.recovery === recovery) return previous
+      // Keep the accepted submission number even after its draft is cleared.
+      return new Map(previous).set(instanceId, { ...current, recovery })
+    })
+  }, [])
   const [menu, setMenu] = useState(false)
   const main = useRef<HTMLElement>(null)
   const menuToggle = useRef<HTMLButtonElement>(null)
@@ -152,11 +179,19 @@ function Workspace({ focusOnEntry, onSignOut }: { focusOnEntry?: boolean; onSign
 
   function view() {
     if (route.section === 'catalog' && route.id === 'marketplaces') return <MarketplacesPage />
-    if (route.section === 'catalog') return <CatalogPage hostQuery={hostQuery} />
+    if (route.section === 'catalog') {
+      const instanceId = route.params.get('reuseFrom')
+      const hostId = route.params.get('host')
+      const packageId = route.params.get('package')
+      const reuse = instanceId && hostId && packageId ? { instanceId, hostId, packageId } : undefined
+      return <CatalogPage key={reuse ? route.params.toString() : 'catalog'} hostQuery={hostQuery} reuse={reuse} />
+    }
     if (route.section === 'hosts' && route.id) return <HostPage key={route.id} id={route.id} />
-    if (route.section === 'hosts') return <HostsPage hosts={hosts} loaded={hostQuery.data !== undefined} error={hostQuery.error} retry={hostQuery.retry} />
-    if (route.section === 'instances' && route.id) return <InstancePage key={route.id} id={route.id} hosts={hosts} hostStatusUnavailable={hostStatusUnavailable} />
-    if (route.section === 'operations' && route.id) return <OperationPage key={route.id} id={route.id} hosts={hosts} />
+    if (route.section === 'hosts') return <HostsPage hosts={hosts} loaded={hostQuery.data !== undefined} error={hostQuery.error} retry={hostQuery.retry} startRegistration={route.params.get('register') === '1'} />
+    if (route.section === 'instances' && route.id) return <InstancePage key={route.id} id={route.id} hosts={hosts} hostStatusUnavailable={hostStatusUnavailable}
+      recovery={recoveries.get(route.id)?.recovery} trackSubmission={trackSubmission} updateRecovery={updateRecovery} />
+    if (route.section === 'operations' && route.id) return <OperationPage key={route.id} id={route.id} hosts={hosts}
+      hostStatusUnavailable={hostStatusUnavailable} returnInstanceId={route.params.get('instance') ?? undefined} />
     return <AppsPage hosts={hosts} hostStatusUnavailable={hostStatusUnavailable} hostError={hostQuery.error} retryHosts={hostQuery.retry} />
   }
 

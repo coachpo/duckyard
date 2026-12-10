@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,11 +38,46 @@ type controller struct {
 }
 
 type responseError struct {
-	status int
+	status     int
+	resolution string
 }
 
 func (e responseError) Error() string {
-	return fmt.Sprintf("Controller returned HTTP %d", e.status)
+	message := fmt.Sprintf("Controller returned HTTP %d", e.status)
+	if e.resolution != "" {
+		message += ". " + e.resolution
+	}
+	return message
+}
+
+func enrollmentResolution(response *http.Response) string {
+	if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusConflict {
+		return ""
+	}
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/problem+json" {
+		return ""
+	}
+	const maxProblemBytes = 16 << 10
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxProblemBytes+1))
+	if err != nil || len(body) > maxProblemBytes {
+		return ""
+	}
+	var problem struct {
+		Status int    `json:"status"`
+		Code   string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &problem); err != nil || problem.Status != response.StatusCode {
+		return ""
+	}
+	switch {
+	case problem.Status == http.StatusUnauthorized && problem.Code == "INVALID_ENROLLMENT_TOKEN":
+		return "The enrollment token is invalid or expired. Generate a new token in Hosts and retry enrollment."
+	case problem.Status == http.StatusConflict && problem.Code == "TOKEN_USED":
+		return "This token is already bound to another Host identity. For that Host, retry with its original Agent state directory. To register a new Host, generate a new token in Hosts."
+	default:
+		return ""
+	}
 }
 
 func (c controller) request(ctx context.Context, method, path string, input, output any) (int, error) {
@@ -66,7 +102,11 @@ func (c controller) request(ctx context.Context, method, path string, input, out
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return response.StatusCode, responseError{status: response.StatusCode}
+		rejection := responseError{status: response.StatusCode}
+		if path == "/enroll" {
+			rejection.resolution = enrollmentResolution(response)
+		}
+		return response.StatusCode, rejection
 	}
 	if output != nil && response.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(io.LimitReader(response.Body, int64(model.MaxTaskBodyBytes))).Decode(output); err != nil {

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,68 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAgentReportsEnrollmentRejection(t *testing.T) {
+	const token = "enrollment-test-token"
+	for _, test := range []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		want        string
+	}{
+		{
+			name: "invalid or expired token", status: http.StatusUnauthorized, contentType: "application/problem+json",
+			body: `{"status":401,"code":"INVALID_ENROLLMENT_TOKEN","detail":"` + token + `"}`,
+			want: "enroll Agent: Controller returned HTTP 401. The enrollment token is invalid or expired. Generate a new token in Hosts and retry enrollment.",
+		},
+		{
+			name: "token bound to another identity", status: http.StatusConflict, contentType: "application/problem+json; charset=utf-8",
+			body: `{"status":409,"code":"TOKEN_USED","detail":"` + token + `"}`,
+			want: "enroll Agent: Controller returned HTTP 409. This token is already bound to another Host identity. For that Host, retry with its original Agent state directory. To register a new Host, generate a new token in Hosts.",
+		},
+		{
+			name: "unknown code", status: http.StatusUnauthorized, contentType: "application/problem+json",
+			body: `{"status":401,"code":"` + token + `","detail":"` + token + `"}`,
+			want: "enroll Agent: Controller returned HTTP 401",
+		},
+		{
+			name: "invalid JSON", status: http.StatusUnauthorized, contentType: "application/problem+json",
+			body: `{"status":401,"code":"INVALID_ENROLLMENT_TOKEN"}` + token,
+			want: "enroll Agent: Controller returned HTTP 401",
+		},
+		{
+			name: "unexpected response type", status: http.StatusConflict, contentType: "text/plain",
+			body: `{"status":409,"code":"TOKEN_USED"}`,
+			want: "enroll Agent: Controller returned HTTP 409",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != agentAPI+"/enroll" {
+					t.Errorf("unexpected registration request: %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", test.contentType)
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+			root := t.TempDir()
+			ca := filepath.Join(root, "ca.pem")
+			certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+			if err := os.WriteFile(ca, certificate, 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := Run(t.Context(), Config{
+				ServerURL: server.URL, CAFile: ca, StateDir: filepath.Join(root, "state"), Name: "enrollment-test-host",
+				EnrollmentToken: token, DockerSocket: "/var/run/docker.sock", HeartbeatInterval: time.Second,
+			})
+			if err == nil || err.Error() != test.want {
+				t.Errorf("enrollment error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
 
 func TestAgentPollAdvertisesDataInheritance(t *testing.T) {
 	a, _, _ := testAgent(t)

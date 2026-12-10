@@ -213,6 +213,7 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .key-values dt { flex: 0 0 auto; max-width: 45%; color: var(--muted); overflow-wrap: anywhere; }
 .key-values dd { min-width: 0; margin: 0; text-align: right; overflow-wrap: anywhere; }
 .port-binding { display: block; }
+.published-port-access > small:not(:empty), .published-port-access > button { margin-top: 5px; }
 .port-hint { overflow-wrap: anywhere; }
 .port-hint:empty { display: none; }
 .service-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
@@ -248,7 +249,7 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .events li time, .events li span { color: var(--muted); }
 .events li time { font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .events li strong { font-weight: 500; }
-.instance-footer { display: flex; justify-content: flex-end; }
+.instance-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .settings-region { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(0, 3fr); gap: var(--gap); align-items: start; }
 .settings-region > div:first-child { padding-top: 7px; }
 .settings-region > div:first-child > p { margin: 5px 0; color: var(--muted); }
@@ -307,6 +308,7 @@ input[type="checkbox"] { accent-color: var(--amber); width: 16px; height: 16px; 
 .required { color: var(--muted); }
 .form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .copy-status { align-self: center; margin-inline-end: auto; color: var(--muted); }
+#enrollment-guide { overflow-wrap: anywhere; }
 
 .auth-frame { min-height: 100dvh; display: grid; align-items: center; justify-items: center; padding: 16px; }
 .auth-sheet { width: min(100%, 420px); padding: 24px; border: 1px solid var(--border); border-radius: var(--sheet-radius); background: var(--surface); }

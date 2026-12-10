@@ -2,6 +2,8 @@
 
 `GET /api/v1/apps` 返回内置包和各 Git 来源的包。清单附带 `source`，字段见[来源定义](../../internal/server/marketplaces.go)。短分支名或标签名保存为完整 ref。用 `GET /api/v1/apps/{appId}?sourceId={sourceId}&version={version}` 查询指定包。安装将同一组标识作为 JSON 字段提交。省略 `sourceId` 会选择 `builtin`。内置来源的包 ID 只有一个可用版本时可省略 `version`。Git 来源必须指定版本。
 
+安装 Git 包时，可将所见包的 `source.commit` 作为 `POST /api/v1/instances` 的 `expectedSourceCommit` 提交。若来源已切换快照，Server 返回 `409 CATALOG_SNAPSHOT_CHANGED`，客户端应重新读取包并确认后再提交。省略该字段时使用当前快照。给内置来源传入非空 commit 会返回 `422 INVALID_EXPECTED_SOURCE_COMMIT`。带相同幂等键重放已受理的原请求仍返回原 Operation。
+
 | Marketplace API（相对 `/api/v1`） | 成功响应 |
 | --- | --- |
 | `GET /marketplaces` | `200`，列出已注册的 Git 来源及最近一次同步失败的原因（如有）。 |

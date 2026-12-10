@@ -49,6 +49,7 @@ export interface Host {
   runtimeStatus: string
   managementStatus: string
   runtimeDetail?: string
+  dataInheritanceSupported?: boolean
   lastSeen?: string
   agentVersion?: string
   architecture?: string
@@ -207,7 +208,11 @@ interface QueryState<T> {
   error?: string
 }
 
-export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder) {
+interface QueryOptions<T> {
+  pollWhile?: (data: T) => boolean
+}
+
+export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder, { pollWhile }: QueryOptions<T> = {}) {
   const [request, setRequest] = useState(0)
   const [state, setState] = useState<QueryState<T>>({ path })
   const retry = useCallback(() => setRequest((value) => value + 1), [])
@@ -217,9 +222,13 @@ export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder
     let timer: number | undefined
 
     async function refresh() {
+      let keepPolling = Boolean(interval)
       try {
         const data = await api<T>(path, { signal: controller.signal }, decode)
-        if (!controller.signal.aborted) setState({ path, request, data })
+        if (!controller.signal.aborted) {
+          if (keepPolling && pollWhile) keepPolling = pollWhile(data)
+          setState({ path, request, data })
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
           setState((prior) => ({
@@ -230,7 +239,7 @@ export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder
           }))
         }
       } finally {
-        if (interval && !controller.signal.aborted) timer = window.setTimeout(refresh, interval)
+        if (keepPolling && !controller.signal.aborted) timer = window.setTimeout(refresh, interval)
       }
     }
 
@@ -239,7 +248,7 @@ export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [path, interval, request, decode])
+  }, [path, interval, request, decode, pollWhile])
 
   const { request: settledRequest, ...result } = state
   return {

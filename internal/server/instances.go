@@ -17,13 +17,14 @@ import (
 )
 
 type installRequest struct {
-	SourceID        string         `json:"sourceId,omitempty"`
-	AppID           string         `json:"appId"`
-	Version         string         `json:"version"`
-	InstanceID      string         `json:"instanceId"`
-	HostID          string         `json:"hostId"`
-	Config          map[string]any `json:"config"`
-	InheritDataFrom string         `json:"inheritDataFrom,omitempty"`
+	SourceID             string         `json:"sourceId,omitempty"`
+	AppID                string         `json:"appId"`
+	Version              string         `json:"version"`
+	InstanceID           string         `json:"instanceId"`
+	HostID               string         `json:"hostId"`
+	Config               map[string]any `json:"config"`
+	InheritDataFrom      string         `json:"inheritDataFrom,omitempty"`
+	ExpectedSourceCommit string         `json:"expectedSourceCommit,omitempty"`
 }
 
 func getInstanceRow(tx *sql.Tx, id string) (model.Instance, error) {
@@ -65,7 +66,7 @@ func (s *Server) install(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		p, source, err := s.findApp(r.Context(), tx, body.SourceID, body.AppID, body.Version)
+		p, source, err := s.findApp(r.Context(), tx, body.SourceID, body.AppID, body.Version, body.ExpectedSourceCommit)
 		if err != nil {
 			return err
 		}

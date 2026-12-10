@@ -1,11 +1,11 @@
 import { Boxes, Package, Plus, Search, Server, Unplug } from 'lucide-react'
 import { parse as parseJSON } from 'lossless-json'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { api, dateTime, hostPorts, key, missing, title, useQuery, write } from './api'
+import { api, APIError, dateTime, hostPorts, key, missing, title, useQuery, write } from './api'
 import type { Accepted, AppPackage, Enrollment, Host, Instance, RetainedData } from './api'
 import { ConfigInput, DetailLink, Empty, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, PortsInUse, ResourceView, Status } from './components'
-import { decodeConfigResponse, encodeConfigRequest } from './config'
-import type { Config, ConfigValue } from './config'
+import { decodeConfigResponse, encodeConfigRequest, isSecret } from './config'
+import type { Config, ConfigField, ConfigValue } from './config'
 import { sourceLabel } from './marketplaces'
 
 const appStates = [
@@ -43,6 +43,8 @@ export function AppsPage({ hosts, hostStatusUnavailable, hostError, retryHosts }
   const [filter, setFilter] = useState<AppFilter>('all')
   const hostById = useMemo(() => new Map(hosts.map((host) => [host.id, host])), [hosts])
   const all = query.data ?? []
+  const needsFirstHost = !hostStatusUnavailable && hosts.length === 0
+  const showHostStatus = hostStatusUnavailable && (filter === 'attention' || (query.data !== undefined && all.length === 0))
   const term = search.trim().toLowerCase()
   const rows = all.filter((app) => {
     const host = hostById.get(app.hostId)
@@ -57,7 +59,9 @@ export function AppsPage({ hosts, hostStatusUnavailable, hostError, retryHosts }
       <Header
         heading="Applications"
         sub={query.data !== undefined && all.length > 0 ? `${all.length} ${all.length === 1 ? 'application' : 'applications'} across ${placements} ${placements === 1 ? 'host' : 'hosts'}` : 'Manage applications across your hosts.'}
-        action={<a className="button primary" href="#/catalog"><Plus size={17} /> Install app</a>}
+        action={needsFirstHost
+          ? <a className="button primary" href="#/hosts?register=1"><Plus size={17} /> Register host</a>
+          : hosts.length > 0 && <a className="button primary" href="#/catalog"><Plus size={17} /> Install app</a>}
       />
       <div className="tabs" role="group" aria-label="Filter applications by state">
         {appStates.map(([value, label]) => (
@@ -68,15 +72,16 @@ export function AppsPage({ hosts, hostStatusUnavailable, hostError, retryHosts }
         <label className="search-field"><Search size={16} /><input placeholder="Find an application…" type="search" aria-label="Find an application" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
         {query.data !== undefined && (term || filter !== 'all') && <span>{rows.length} {rows.length === 1 ? 'match' : 'matches'}</span>}
       </div>
-      {filter === 'attention' && hostStatusUnavailable && (hostError
-        ? <Notice retry={retryHosts}>Host status unavailable. Results may be incomplete.</Notice>
+      {showHostStatus && (hostError
+        ? <Notice retry={retryHosts}>Host status unavailable.{filter === 'attention' && ' Results may be incomplete.'}</Notice>
         : <Loading label="Checking host status…" />)}
       {query.error && <Notice retry={query.retry}>{query.error}</Notice>}
       {query.data === undefined && !query.error && <Loading label="Loading applications…" />}
       {query.data !== undefined && (rows.length > 0 ? <InstanceTable apps={rows} hosts={hosts} /> : (
         <Empty icon={<Boxes size={26} strokeWidth={1.5} />} title={all.length ? 'No matching applications' : 'No applications installed'}>
           {all.length ? <button type="button" className="button" onClick={() => { setSearch(''); setFilter('all') }}>Clear filters</button>
-            : <p>Choose a package from the Catalog and select a host.</p>}
+            : needsFirstHost ? <p>Register a Linux host before installing your first application.</p>
+            : hosts.length > 0 && <p>Choose a package from the Catalog and select a host.</p>}
         </Empty>
       ))}
     </>
@@ -111,17 +116,25 @@ export function InstanceTable({ apps, hosts }: { apps: Instance[]; hosts: Host[]
 }
 
 type HostQuery = ReturnType<typeof useQuery<Host[] | null>>
+type CatalogQuery = ReturnType<typeof useQuery<AppPackage[] | null>>
+type ReinstallSource = { instanceId: string; hostId: string; packageId: string }
 
-export function CatalogPage({ hostQuery }: { hostQuery: HostQuery }) {
+export function CatalogPage({ hostQuery, reuse }: { hostQuery: HostQuery; reuse?: ReinstallSource }) {
   const query = useQuery<AppPackage[] | null>('/apps', 0, decodeConfigResponse)
   const [selected, setSelected] = useState<AppPackage>()
   const [search, setSearch] = useState('')
   const apps = query.data ?? []
+  const hosts = hostQuery.data ?? []
+  const originalHost = hosts.find((host) => host.id === reuse?.hostId)
+  const choices = reuse ? apps.filter(({ metadata }) => metadata.id === reuse.packageId) : apps
   const term = search.trim().toLowerCase()
-  const visible = apps.filter(({ metadata, source }) => [metadata.name, metadata.id, metadata.category, metadata.description, sourceLabel(source)].some((value) => value?.toLowerCase().includes(term)))
+  const visible = choices.filter(({ metadata, source }) => [metadata.name, metadata.id, metadata.category, metadata.description, sourceLabel(source)].some((value) => value?.toLowerCase().includes(term)))
   return (
     <>
-      <Header heading="Catalog" action={<a className="button" href="#/catalog/marketplaces">Marketplaces</a>} />
+      <Header heading={reuse ? 'Reinstall with retained data' : 'Catalog'}
+        back={reuse ? ['#/catalog', 'All packages'] : undefined}
+        sub={reuse && <>Choose a package version to reuse data from <strong>{reuse.instanceId}</strong> on <strong>{originalHost ? hostName(originalHost, hosts) : reuse.hostId}</strong>.</>}
+        action={<a className="button" href="#/catalog/marketplaces">Marketplaces</a>} />
       <div className="toolbar">
         <label className="search-field"><Search size={16} /><input type="search" aria-label="Find a package" placeholder="Find a package…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
         <span>{query.data !== undefined && `${visible.length} ${visible.length === 1 ? 'package' : 'packages'}`}</span>
@@ -141,47 +154,108 @@ export function CatalogPage({ hostQuery }: { hostQuery: HostQuery }) {
             <button type="button" className="button" onClick={() => setSelected(app)}>Install<span className="sr-only"> {app.metadata.name} {app.metadata.version} from {sourceLabel(app.source)}</span></button>
           </article>)}
         </div>
-      ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={apps.length ? 'No matching packages' : 'No packages available'}>{apps.length
+      ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={choices.length ? 'No matching packages' : 'No packages available'}>{choices.length
           ? <button className="button" onClick={() => setSearch('')}>Clear search</button>
-          : <p>Add a Marketplace to browse its packages.</p>}</Empty>)}
-      {selected && <InstallDialog app={selected} hostQuery={hostQuery} onClose={() => setSelected(undefined)} />}
+          : <p>{reuse ? 'No versions of this package are available in the Catalog.' : 'Add a Marketplace to browse its packages.'}</p>}</Empty>)}
+      {selected && <InstallDialog initialApp={selected} catalog={query} hostQuery={hostQuery} reuse={reuse} onClose={() => setSelected(undefined)} />}
     </>
   )
 }
 
-function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery: HostQuery; onClose: () => void }) {
+function reviewConfig(config: Config, previous: ConfigField[], current: ConfigField[]) {
+  const previousTypes = new Map(previous.map((field) => [field.key, field.type]))
+  const draft: Config = {}
+  for (const field of current) {
+    const value = config[field.key]
+    if (previousTypes.get(field.key) !== field.type || isSecret(field) || value === undefined) continue
+    if (field.type === 'enum' && (typeof value !== 'string' || !field.options?.includes(value))) continue
+    if (field.required && value === '' && field.type !== 'enum') continue
+    draft[field.key] = value
+  }
+  return draft
+}
+
+function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
+  initialApp: AppPackage; catalog: CatalogQuery; hostQuery: HostQuery; reuse?: ReinstallSource; onClose: () => void
+}) {
+  const [app, setApp] = useState(initialApp)
   const fields = app.spec.config ?? []
   const hosts = hostQuery.data ?? []
-  const [instanceId, setInstanceID] = useState(() => app.metadata.id.replace(/-+/g, '-').replace(/-$/, ''))
-  const [hostId, setHostId] = useState('')
+  const [instanceId, setInstanceID] = useState(() => reuse
+    ? `${reuse.instanceId.slice(0, 56).replace(/-$/, '')}-reused`
+    : app.metadata.id.replace(/-+/g, '-').replace(/-$/, ''))
+  const [hostId, setHostId] = useState(reuse?.hostId ?? '')
   const [inheritDataFrom, setInheritDataFrom] = useState('')
   const [config, setConfig] = useState<Config>({})
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string>()
+  const [claimError, setClaimError] = useState<string>()
+  const [review, setReview] = useState<'current' | 'stale' | 'reviewed' | 'secrets-cleared'>('current')
   const request = useRef<{ signature: string; token: string }>(undefined)
-  const eligible = hosts.filter((host) => host.managementStatus === 'active')
+  const packageOrigin = useRef<HTMLParagraphElement>(null)
   const host = hosts.find((entry) => entry.id === hostId)
-  const retained = useQuery<RetainedData[]>(hostId ? `/hosts/${key(hostId)}/retained-data?packageId=${key(app.metadata.id)}` : '')
+  const hostOptions = reuse ? hosts.filter((entry) => entry.id === hostId) : hosts
+  const hostsLoaded = hostQuery.data !== undefined && !hostQuery.error
+  const noActiveHosts = hostsLoaded && !hosts.some((entry) => entry.managementStatus === 'active')
+  const supportsReuse = host?.dataInheritanceSupported === true
+  const retained = useQuery<RetainedData[]>(supportsReuse ? `/hosts/${key(hostId)}/retained-data?packageId=${key(app.metadata.id)}` : '')
+  const retainedSources = retained.loading || retained.error || !supportsReuse ? [] : retained.data ?? []
+  const requestedSource = reuse?.instanceId ?? inheritDataFrom
+  const availableSources = retainedSources.filter(({ instanceId }) =>
+    (!reuse || instanceId === reuse.instanceId) && (!claimError || instanceId !== requestedSource))
+  const sourceSelected = availableSources.some((source) => source.instanceId === requestedSource)
+  const reuseBlocked = Boolean(requestedSource && !sourceSelected)
+  const reuseError = claimError ?? (reuseBlocked && supportsReuse && !retained.loading && !retained.error
+    ? 'The selected retained data is no longer available on this host.' : undefined)
+  const snapshotChanged = review === 'stale'
+  const canInstall = !snapshotChanged && !retained.loading && host?.managementStatus === 'active' && !reuseBlocked
+  const refreshedApp = snapshotChanged && !catalog.loading && !catalog.error && catalog.data?.find((candidate) =>
+    candidate.source.id === app.source.id && candidate.metadata.id === app.metadata.id && candidate.metadata.version === app.metadata.version)
 
   function update(name: string, value?: ConfigValue) {
     setConfig((prior) => ({ ...prior, [name]: value }))
   }
 
+  function chooseData(sourceId: string) {
+    setInheritDataFrom(sourceId)
+    setClaimError(undefined)
+  }
+
+  function reviewPackage(updated: AppPackage) {
+    const changed = app.source.commit !== updated.source.commit
+    if (changed) {
+      setConfig((prior) => reviewConfig(prior, fields, updated.spec.config ?? []))
+    }
+    setApp(updated)
+    setReview(changed && fields.some((field) => isSecret(field) && config[field.key] !== undefined) ? 'secrets-cleared' : 'reviewed')
+    window.requestAnimationFrame(() => packageOrigin.current?.focus())
+  }
+
   async function install() {
-    if (retained.loading) return
+    if (working || !canInstall) return
     setWorking(true)
     setError(undefined)
     try {
       const body = encodeConfigRequest({
         sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config,
-        ...(inheritDataFrom ? { inheritDataFrom } : {}),
+        expectedSourceCommit: app.source.commit,
+        ...(requestedSource ? { inheritDataFrom: requestedSource } : {}),
       }, fields)
       if (request.current?.signature !== body) request.current = { signature: body, token: crypto.randomUUID() }
       const accepted = await api<Accepted>('/instances', { method: 'POST', body, headers: { 'Idempotency-Key': request.current.token } })
       onClose()
       window.location.hash = `/instances/${key(accepted.instanceId)}`
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Installation could not be queued.')
+      if (app.source.commit && failure instanceof APIError && (failure.code === 'CATALOG_SNAPSHOT_CHANGED' || failure.code === 'APP_NOT_FOUND')) {
+        request.current = undefined
+        setReview('stale')
+        catalog.retry()
+      } else if (failure instanceof APIError && failure.code === 'INHERIT_SOURCE_CLAIMED') {
+        setClaimError(failure.message)
+        retained.retry()
+      } else {
+        setError(failure instanceof Error ? failure.message : 'Installation could not be queued.')
+      }
     } finally {
       setWorking(false)
     }
@@ -190,59 +264,80 @@ function InstallDialog({ app, hostQuery, onClose }: { app: AppPackage; hostQuery
   return (
     <Modal heading={`Install ${app.metadata.name}`} onClose={onClose} busy={working}>
       <Form onSubmit={install} error={error}>
-        <p className="dialog-copy package-origin">{app.metadata.version} · {sourceLabel(app.source)}</p>
-        <fieldset disabled={working}>
+        <p className="dialog-copy package-origin" ref={packageOrigin} tabIndex={-1}>{app.metadata.version} · {sourceLabel(app.source)}</p>
+        {snapshotChanged && <>
+          <Notice>The Catalog changed while this form was open.</Notice>
+          {catalog.loading ? <Loading label="Reloading the Catalog…" /> : catalog.error
+            ? <Notice retry={catalog.retry}>{catalog.error}</Notice>
+            : refreshedApp ? <button type="button" className="button" onClick={() => reviewPackage(refreshedApp)}>Review updated package</button>
+              : <Notice>This version is no longer available from the selected source. Close this form and choose another package.</Notice>}
+        </>}
+        {(review === 'reviewed' || review === 'secrets-cleared') && <p className="dialog-copy" role="status">
+          Review the updated configuration before installing.{review === 'secrets-cleared' && ' Re-enter any secrets you still want to use.'}
+        </p>}
+        <fieldset disabled={working || snapshotChanged}>
           <legend className="sr-only">Installation settings</legend>
           <div className="field">
             <label htmlFor="host-target">Target host</label>
-            <select id="host-target" aria-describedby="host-port-hint" required value={hostId} onChange={(event) => {
+            <select id="host-target" name="hostId" aria-describedby="host-port-hint" required disabled={Boolean(reuse)} value={hostId} onChange={(event) => {
               setHostId(event.target.value)
-              setInheritDataFrom('')
+              chooseData('')
               retained.retry()
             }}>
               <option value="">Select a host</option>
-              {hosts.map((host) => <option value={host.id} key={host.id} disabled={host.managementStatus !== 'active'}>
+              {hostOptions.map((host) => <option value={host.id} key={host.id} disabled={host.managementStatus !== 'active'}>
                 {hostName(host, hosts)} · {title(host.connectionStatus)} · {title(host.runtimeStatus)}
                 {host.managementStatus !== 'active' ? ` · ${title(host.managementStatus)}` : ''}
               </option>)}
             </select>
-            {host && (host.connectionStatus === 'offline' || host.runtimeStatus !== 'ready') && <small>Installation will wait until the agent and Docker are available.</small>}
-            <PortsInUse hostId={hostId} id="host-port-hint" />
+            {hostsLoaded && host?.managementStatus === 'active' && (host.connectionStatus === 'offline' || host.runtimeStatus !== 'ready') && <small>Installation will wait until the agent and Docker are available.</small>}
+            <PortsInUse hostId={host?.id ?? ''} id="host-port-hint" />
             {hostQuery.error && <Notice retry={hostQuery.retry}>{hostQuery.error}</Notice>}
             {hostQuery.data === undefined && !hostQuery.error && <Loading label="Loading hosts…" />}
-            {hostQuery.data !== undefined && !hostQuery.error && !eligible.length && <small>No active hosts. {!working && <a className="text-link" href="#/hosts" onClick={onClose}>View hosts</a>}</small>}
+            {reuse && hostsLoaded && !host && <small>The original host is no longer registered.</small>}
+            {reuse && hostsLoaded && host && host.managementStatus !== 'active' && <small>The original host is in maintenance. <a className="text-link" href={`#/hosts/${key(host.id)}`} onClick={onClose}>View host</a></small>}
+            {!reuse && noActiveHosts && (hosts.length
+              ? <small>No active hosts. {!working && <a className="text-link" href="#/hosts" onClick={onClose}>View hosts</a>}</small>
+              : <small>No hosts registered. {!working && <a className="text-link" href="#/hosts?register=1" onClick={onClose}>Register host</a>}</small>)}
+            {hostsLoaded && host?.managementStatus === 'active' && !supportsReuse && <small>This host cannot reuse data. Update its agent or check the agent logs for why it cannot move data.</small>}
           </div>
           <div className="field">
             <label htmlFor="instance-id">Instance ID</label>
-            <input id="instance-id" required maxLength={63} pattern="[a-z0-9]+(?:-[a-z0-9]+)*" value={instanceId} onChange={(event) => setInstanceID(event.target.value)} aria-describedby="instance-rule" />
+            <input id="instance-id" name="instanceId" required maxLength={63} pattern="[a-z0-9]+(?:-[a-z0-9]+)*" value={instanceId} onChange={(event) => setInstanceID(event.target.value)} aria-describedby="instance-rule" />
             <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
           </div>
+          {reuseError && <Notice><span id="inherit-data-error">{reuseError}</span></Notice>}
           {retained.loading && <Loading label="Checking for retained data…" />}
           {!retained.loading && retained.error && <Notice retry={retained.retry}>Could not load retained data. {retained.error}</Notice>}
-          {!retained.loading && !retained.error && !!retained.data?.length && <div className="field">
+          {reuseBlocked && !reuse && !retained.loading && !availableSources.length
+            && <button type="button" className="button" onClick={() => chooseData('')}>Start with empty data</button>}
+          {availableSources.length > 0 && <div className="field">
             <label htmlFor="inherit-data">Reuse data</label>
-            <select id="inherit-data" name="inheritDataFrom" value={inheritDataFrom} onChange={(event) => setInheritDataFrom(event.target.value)}
-              aria-describedby={inheritDataFrom ? 'inherit-data-ownership' : undefined}>
-              <option value="">Start with empty data</option>
-              {retained.data.map((source) => <option key={source.instanceId} value={source.instanceId}>
+            <select id="inherit-data" name="inheritDataFrom" value={requestedSource} disabled={Boolean(reuse)} onChange={(event) => chooseData(event.target.value)}
+              aria-invalid={reuseError ? true : undefined}
+              aria-describedby={reuseError ? 'inherit-data-error' : sourceSelected ? 'inherit-data-ownership' : undefined}>
+              {reuseBlocked && <option value={requestedSource} disabled>{requestedSource} · Unavailable</option>}
+              {!reuse && <option value="">Start with empty data</option>}
+              {availableSources.map((source) => <option key={source.instanceId} value={source.instanceId}>
                 {source.instanceId} · {source.packageVersion}
               </option>)}
             </select>
-            {inheritDataFrom && <small id="inherit-data-ownership">Queuing this installation assigns the data to the new instance, even if installation fails.</small>}
+            {sourceSelected && <small id="inherit-data-ownership">Queuing this installation assigns the data to the new instance, even if installation fails.</small>}
           </div>}
           {fields.length > 0 && <fieldset><legend>Configuration</legend>
-            {fields.map((field) => <ConfigInput key={field.key} field={field} value={Object.hasOwn(config, field.key) ? config[field.key] : field.default}
+            {fields.map((field) => <ConfigInput key={`${field.key}/${field.type}`} field={field} value={Object.hasOwn(config, field.key) ? config[field.key] : field.default}
               onChange={(value) => update(field.key, value)} />)}
           </fieldset>}
         </fieldset>
-        <FormActions cancel={onClose} submit={inheritDataFrom ? 'Install and reuse data' : 'Install application'} working={working}
-          disabled={retained.loading || !hostId || host?.managementStatus !== 'active'} />
+        <FormActions cancel={onClose} submit={requestedSource ? 'Install and reuse data' : 'Install application'} working={working} disabled={!canInstall} />
       </Form>
     </Modal>
   )
 }
 
-export function HostsPage({ hosts, loaded, error, retry }: { hosts: Host[]; loaded: boolean; error?: string; retry: () => void }) {
+export function HostsPage({ hosts, loaded, error, retry, startRegistration }: {
+  hosts: Host[]; loaded: boolean; error?: string; retry: () => void; startRegistration?: boolean
+}) {
   const [enroll, setEnroll] = useState(false)
   return (
     <>
@@ -265,10 +360,19 @@ export function HostsPage({ hosts, loaded, error, retry }: { hosts: Host[]; load
           </tbody>
         </table>
       </div> : <Empty title="No hosts registered" icon={<Unplug size={26} strokeWidth={1.5} />}><p>Generate a one-time token to connect your first Linux agent.</p></Empty>)}
-      {enroll && <EnrollDialog onClose={() => setEnroll(false)} />}
+      {(enroll || startRegistration) && <EnrollDialog onClose={() => {
+        setEnroll(false)
+        if (startRegistration) window.location.replace('#/hosts')
+      }} />}
     </>
   )
 }
+
+const enrollmentCommand = String.raw`./duckyard-agent \
+  --server https://duckyard.example:8443 \
+  --ca ./ca.crt \
+  --state-dir ./duckyard-agent-state \
+  --enrollment-token-file ./enrollment-token`
 
 function EnrollDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState('')
@@ -276,10 +380,11 @@ function EnrollDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string>()
   const [result, setResult] = useState<Enrollment>()
   const [copyFeedback, setCopyFeedback] = useState<'copied' | 'unavailable'>()
+  const nameInput = useRef<HTMLInputElement>(null)
   const tokenInput = useRef<HTMLInputElement>(null)
 
   useLayoutEffect(() => {
-    if (result) tokenInput.current?.focus()
+    (result ? tokenInput : nameInput).current?.focus()
   }, [result])
 
   async function create() {
@@ -308,7 +413,13 @@ function EnrollDialog({ onClose }: { onClose: () => void }) {
   return <Modal heading="Register host" onClose={onClose} busy={working}>
     {result ? <div className="form-grid">
       <div className="field"><label htmlFor="enrollment-token">One-time enrollment token</label><input ref={tokenInput} id="enrollment-token" className="mono" readOnly value={result.token} onFocus={(event) => event.target.select()} aria-describedby="token-expiry" /><small id="token-expiry">Expires {dateTime(result.expiresAt)}.</small></div>
-      <Help>Use this token with <code>duckyard-agent --enrollment-token</code> on {name.trim()}.</Help>
+      <div className="field">
+        <label htmlFor="enrollment-command">Agent startup command</label>
+        <textarea id="enrollment-command" className="mono" rows={5} readOnly value={enrollmentCommand}
+          aria-describedby="enrollment-guide" onFocus={(event) => event.target.select()} />
+        <small id="enrollment-guide">Run the Linux Agent on {name.trim()} using a Server HTTPS address this host can reach. Use the CA that verifies that address. For the built-in Server certificate, copy <code>ca.crt</code> from the Server. Save the token in <code>enrollment-token</code> with mode <code>0600</code>.</small>
+      </div>
+      <Help>In Hosts, wait for the Agent to show Online and Docker to show Ready before installing an app.</Help>
       {copyFeedback === 'unavailable' && <Notice>Clipboard unavailable. Select and copy the token from the field.</Notice>}
       <div className="form-actions">
         <span className="copy-status" role="status">{copyFeedback === 'copied' && 'Copied'}</span>
@@ -316,7 +427,7 @@ function EnrollDialog({ onClose }: { onClose: () => void }) {
         <button className="button primary" type="button" onClick={copy}>Copy token</button>
       </div>
     </div> : <Form onSubmit={create} error={error}>
-      <div className="field"><label htmlFor="host-name">Host name</label><input id="host-name" readOnly={working} required maxLength={128} value={name} onChange={(event) => setName(event.target.value)} /></div>
+      <div className="field"><label htmlFor="host-name">Host name</label><input ref={nameInput} id="host-name" readOnly={working} required maxLength={128} value={name} onChange={(event) => setName(event.target.value)} /></div>
       <FormActions cancel={onClose} submit="Generate token" working={working} disabled={!name.trim()} />
     </Form>}
   </Modal>

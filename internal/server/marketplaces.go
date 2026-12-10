@@ -181,8 +181,11 @@ type catalogQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func (s *Server) findApp(ctx context.Context, db catalogQuery, sourceID, id, version string) (*apppackage.Package, packageSource, error) {
+func (s *Server) findApp(ctx context.Context, db catalogQuery, sourceID, id, version, expectedCommit string) (*apppackage.Package, packageSource, error) {
 	if sourceID == "" || sourceID == builtinSource.ID {
+		if expectedCommit != "" {
+			return nil, packageSource{}, issue(422, "INVALID_EXPECTED_SOURCE_COMMIT", "The built-in Catalog does not have a Git commit.")
+		}
 		var found *apppackage.Package
 		for _, p := range s.apps {
 			if p.Manifest.Metadata.ID == id && (version == "" || p.Manifest.Metadata.Version == version) {
@@ -202,8 +205,9 @@ func (s *Server) findApp(ctx context.Context, db catalogQuery, sourceID, id, ver
 	}
 	var rawSource, app, compose []byte
 	err := db.QueryRowContext(ctx, `
-		SELECT m.body, p.app, p.compose FROM marketplace_packages p JOIN marketplaces m ON m.id=p.source_id
-		WHERE p.source_id=? AND p.app_id=? AND p.version=?`, sourceID, id, version).Scan(&rawSource, &app, &compose)
+		SELECT m.body, p.app, p.compose FROM marketplaces m
+		LEFT JOIN marketplace_packages p ON p.source_id=m.id AND p.app_id=? AND p.version=?
+		WHERE m.id=?`, id, version, sourceID).Scan(&rawSource, &app, &compose)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, packageSource{}, appNotFound()
 	}
@@ -213,6 +217,12 @@ func (s *Server) findApp(ctx context.Context, db catalogQuery, sourceID, id, ver
 	var source packageSource
 	if err := decode(rawSource, &source); err != nil {
 		return nil, packageSource{}, err
+	}
+	if expectedCommit != "" && source.Commit != expectedCommit {
+		return nil, packageSource{}, issue(409, "CATALOG_SNAPSHOT_CHANGED", "The Git source has changed. Review the current Catalog package before installing.")
+	}
+	if app == nil {
+		return nil, packageSource{}, appNotFound()
 	}
 	p, err := apppackage.ParseSnapshot(app, compose)
 	return p, source, err
@@ -228,7 +238,7 @@ func appNotFound() error {
 
 func (s *Server) app(w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()
-	p, source, err := s.findApp(r.Context(), s.store.db, q.Get("sourceId"), r.PathValue("id"), q.Get("version"))
+	p, source, err := s.findApp(r.Context(), s.store.db, q.Get("sourceId"), r.PathValue("id"), q.Get("version"), "")
 	if err != nil {
 		return err
 	}

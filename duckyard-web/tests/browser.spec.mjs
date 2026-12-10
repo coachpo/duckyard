@@ -6,7 +6,7 @@ import { createServer } from 'vite'
 
 const host = {
   id: 'host_1', name: 'Test host', connectionStatus: 'online',
-  runtimeStatus: 'ready', managementStatus: 'active',
+  runtimeStatus: 'ready', managementStatus: 'active', dataInheritanceSupported: true,
   labels: { ['w'.repeat(64)]: 'test', rack: 'left' },
   resources: { cpuCores: 4, cpuPercent: 10, memoryUsed: 1024, memoryTotal: 2048, diskAvailable: 2048, diskTotal: 4096 },
 }
@@ -371,6 +371,40 @@ browserTest('mobile navigation moves focus to the new page and the selected page
   }
 })
 
+browserTest('Applications opens first-host registration after the host inventory confirms it is empty', async ({ page, open, handlers }) => {
+  const respond = deferred()
+  handlers.set('GET /instances', (route) => route.fulfill({ json: [] }))
+  handlers.set('GET /hosts', async (route) => {
+    await respond.promise
+    await route.fulfill({ status: 503, json: { detail: 'Could not load hosts.' } })
+  })
+  await open('apps')
+  const register = page.getByRole('link', { name: 'Register host' })
+  try {
+    await page.getByText('Checking host status…', { exact: true }).waitFor()
+    assert.equal(await register.count(), 0)
+    assert.equal(await page.getByRole('link', { name: 'Install app' }).count(), 0)
+  } finally {
+    respond.resolve()
+  }
+  const error = page.getByRole('alert').filter({ hasText: 'Host status unavailable.' })
+  await error.waitFor()
+  assert.equal(await register.count(), 0)
+
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [] }))
+  await error.getByRole('button', { name: 'Retry' }).click()
+  await register.click()
+  const dialog = page.getByRole('dialog', { name: 'Register host' })
+  await dialog.waitFor()
+  assert.equal(await isFocused(dialog.getByLabel('Host name')), true)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  await page.waitForURL('**/#/hosts')
+  await page.getByText('No hosts registered', { exact: true }).waitFor()
+  await page.goBack()
+  await register.waitFor()
+})
+
 browserTest('registration keeps the submitting name and focuses the generated token', async ({ page, open, handlers }) => {
   const posted = deferred()
   const respond = deferred()
@@ -399,7 +433,19 @@ browserTest('registration keeps the submitting name and focuses the generated to
   await result.waitFor()
   assert.equal(await result.inputValue(), token.token)
   assert.equal(await isFocused(result), true)
-  assert.match(await page.getByRole('dialog').innerText(), /on alpha\./)
+  const dialog = page.getByRole('dialog', { name: 'Register host' })
+  assert.match(await dialog.innerText(), /Run the Linux Agent on alpha using a Server HTTPS address/)
+  assert.match(await dialog.innerText(), /wait for the Agent to show Online and Docker to show Ready/)
+  const command = await dialog.getByLabel('Agent startup command').inputValue()
+  assert.deepEqual(command.split('\n').map((line) => line.trim().replace(/ \\$/, '')), [
+    './duckyard-agent',
+    '--server https://duckyard.example:8443',
+    '--ca ./ca.crt',
+    '--state-dir ./duckyard-agent-state',
+    '--enrollment-token-file ./enrollment-token',
+  ])
+  assert.ok(!command.includes(token.token))
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await page.getByRole('button', { name: 'Copy token' }).press('Enter')
   const feedback = page.getByRole('status').filter({ hasText: 'Copied' })
   await feedback.waitFor()
@@ -521,6 +567,129 @@ browserTest('instance and operation details show managed startup outcomes', asyn
   assert.match(await page.getByRole('main').innerText(), /Service\s+migrate\s+Phase\s+Applying\s+Reason\s+Exit nonzero\s+Exit code\s+17/)
 })
 
+browserTest('operation polling recovers from a read failure and stops once the result is final', async ({ page, open, handlers }) => {
+  await page.clock.install()
+  let status = 'queued'
+  let unavailable = false
+  let reads = 0
+  handlers.set('GET /operations/op_1', (route) => {
+    reads++
+    return unavailable
+      ? route.fulfill({ status: 503, json: { detail: 'Operation status temporarily unavailable.' } })
+      : route.fulfill({ json: { ...operation, status, phase: status } })
+  })
+  handlers.set('GET /operations/op_1/events', (route) => route.fulfill({ json: status === 'succeeded' ? [{
+    deploymentGeneration: 1, phase: 'succeeded', message: 'Deployment finished.', at: instance.updatedAt,
+  }] : [] }))
+
+  await open('operations/op_1')
+  const events = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Operation events', exact: true }) })
+  await events.getByText('Queued', { exact: true }).waitFor()
+  status = 'running'
+  await page.clock.runFor(1700)
+  await events.getByText('Running', { exact: true }).waitFor()
+
+  unavailable = true
+  await page.clock.runFor(1700)
+  await page.getByText('Operation status temporarily unavailable.', { exact: true }).waitFor()
+  unavailable = false
+  status = 'succeeded'
+  await page.clock.runFor(1700)
+  await events.getByText('Deployment finished.', { exact: true }).waitFor()
+  assert.equal(await page.getByText('Operation status temporarily unavailable.', { exact: true }).count(), 0)
+
+  async function assertFinalReadCount() {
+    const finalReads = reads
+    await page.clock.runFor(3500)
+    await page.evaluate(() => fetch('/api/v1/session'))
+    assert.equal(reads, finalReads)
+  }
+  await assertFinalReadCount()
+
+  await page.getByRole('link', { name: instance.id, exact: true }).click()
+  const latest = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Latest operation', exact: true }) })
+  await latest.getByText('Install', { exact: true }).waitFor()
+  await assertFinalReadCount()
+
+  handlers.set(`POST /instances/${instance.id}/actions`, (route) => route.fulfill({
+    status: 202, json: { instanceId: instance.id, operationId: 'op_2', status: 'queued' },
+  }))
+  handlers.set('GET /operations/op_2', (route) => route.fulfill({
+    json: { ...operation, id: 'op_2', status: 'queued', phase: 'queued', type: 'restart' },
+  }))
+  handlers.set('GET /operations/op_2/events', (route) => route.fulfill({ json: [] }))
+  await page.getByRole('button', { name: 'Restart', exact: true }).click()
+  await latest.getByText('Restart', { exact: true }).waitFor()
+  await latest.getByText('Queued', { exact: true }).waitFor()
+})
+
+for (const [label, target, reason] of [
+  ['offline', { connectionStatus: 'offline', runtimeStatus: 'not_ready', lastSeen: instance.updatedAt }, 'The target Host is offline.'],
+  ['waiting for its first heartbeat', { connectionStatus: 'offline', runtimeStatus: 'unknown' }, 'Waiting for the Agent to send its first heartbeat.'],
+  ['Docker not ready', { connectionStatus: 'online', runtimeStatus: 'not_ready', lastSeen: instance.updatedAt }, 'Docker is not ready on the target Host.'],
+]) {
+  browserTest(`queued operation explains a Host that is ${label} on both pages`, async ({ page, open, handlers }) => {
+    let status = 'queued'
+    let hostState = { ...host, ...target }
+    let hostUnavailable = false
+    handlers.set('GET /hosts', (route) => hostUnavailable
+      ? route.fulfill({ status: 503, json: { detail: 'Hosts unavailable.' } })
+      : route.fulfill({ json: [hostState] }))
+    handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, operationStatus: status } }))
+    handlers.set('GET /operations/op_1', (route) => route.fulfill({ json: { ...operation, status, phase: status } }))
+    handlers.set('GET /operations/op_1/events', (route) => route.fulfill({ json: [{
+      deploymentGeneration: 1, phase: 'queued', message: 'Waiting for the assigned Agent.', at: instance.updatedAt,
+    }] }))
+    await page.clock.install()
+    await open(`instances/${instance.id}`)
+    const waiting = page.getByRole('status').filter({ hasText: reason })
+    const hostLink = waiting.getByRole('link', { name: 'View target Host' })
+    await waiting.waitFor()
+    assert.equal(await hostLink.getAttribute('href'), `#/hosts/${host.id}`)
+    await page.getByRole('link', { name: 'View operation' }).click()
+    await waiting.waitFor()
+    assert.equal(await hostLink.getAttribute('href'), `#/hosts/${host.id}`)
+    await page.getByText('Waiting for the assigned Agent.', { exact: true }).waitFor()
+    hostUnavailable = true
+    await page.clock.runFor(3600)
+    await waiting.waitFor({ state: 'hidden' })
+    await page.getByText('Waiting for the assigned Agent.', { exact: true }).waitFor()
+    hostUnavailable = false
+    hostState = host
+    status = 'succeeded'
+    await page.clock.runFor(3600)
+    await page.getByText('Succeeded', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('link', { name: 'View target Host' }).count(), 0)
+    assert.equal(await page.locator('.page-heading code').textContent(), operation.id)
+  })
+}
+
+browserTest('a claimed operation clears the wait reason even while its detail response is behind', async ({ page, open, handlers }) => {
+  let status = 'queued'
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [{ ...host, connectionStatus: 'offline' }] }))
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, operationStatus: status } }))
+  handlers.set('GET /operations/op_1', (route) => route.fulfill({ json: { ...operation, status: 'queued', phase: 'queued' } }))
+  await page.clock.install()
+  await open(`instances/${instance.id}`)
+  const waiting = page.getByText('The target Host is offline.')
+  await waiting.waitFor()
+  status = 'running'
+  await page.clock.runFor(3100)
+  await waiting.waitFor({ state: 'hidden' })
+  const latest = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Latest operation', exact: true }) })
+  await latest.getByText('Running', { exact: true }).waitFor()
+})
+
+browserTest('queued operation shows generic waiting when Host status and event history are unknown', async ({ page, open, handlers }) => {
+  handlers.set('GET /hosts', (route) => route.fulfill({ status: 503, json: { detail: 'Hosts unavailable.' } }))
+  handlers.set('GET /operations/op_1', (route) => route.fulfill({ json: { ...operation, status: 'queued', phase: 'queued' } }))
+  handlers.set('GET /operations/op_1/events', (route) => route.fulfill({ status: 503, json: { detail: 'Events unavailable.' } }))
+  await open('operations/op_1')
+  await page.getByText('Events unavailable.', { exact: true }).waitFor()
+  await page.getByText('Waiting for the target agent.', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('link', { name: 'View target Host' }).count(), 0)
+})
+
 browserTest('large service reports are browsable without rendering every row', async ({ page, open, handlers }) => {
   const services = Array.from({ length: 105 }, (_, index) => ({ service: `service-${index + 1}`, state: 'running' }))
   handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, services } }))
@@ -589,6 +758,344 @@ browserTest('configuration drafts survive a lifecycle action on the same instanc
   await page.getByRole('button', { name: 'Overview', exact: true, pressed: true }).waitFor()
   await configuration.click()
   assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'unsaved settings')
+})
+
+browserTest('a failed configuration restores nonsecret edits for a successful retry', async ({ page, open, handlers }) => {
+  const instancePath = `/instances/${instance.id}`
+  let latest = {
+    ...instance,
+    configFields: [...instance.configFields, { key: 'TOKEN', type: 'secret', label: 'API token' }],
+    configuredSecrets: ['TOKEN'],
+  }
+  const failed = { ...operation, id: 'op_2', type: 'configure', status: 'failed', phase: 'failed', error: 'Health check failed' }
+  const succeeded = { ...operation, id: 'op_3', type: 'configure' }
+  const checking = deferred()
+  const checked = deferred()
+  const requests = []
+  handlers.set(`GET ${instancePath}`, (route) => route.fulfill({ json: latest }))
+  handlers.set('GET /operations/op_2', async (route) => {
+    checking.resolve()
+    await checked.promise
+    latest = { ...latest, operationStatus: 'failed' }
+    return route.fulfill({ json: failed })
+  })
+  handlers.set('GET /operations/op_2/events', (route) => route.fulfill({ json: [] }))
+  handlers.set('GET /operations/op_3', (route) => route.fulfill({ json: succeeded }))
+  handlers.set('GET /operations/op_3/events', (route) => route.fulfill({ json: [] }))
+  handlers.set(`PATCH ${instancePath}/config`, (route) => {
+    requests.push(route.request().postDataJSON())
+    if (requests.length === 1) latest = { ...latest, operationId: failed.id, operationStatus: 'queued' }
+    else latest = {
+      ...latest, operationId: succeeded.id, operationStatus: 'succeeded', revision: 2,
+      config: { ...latest.config, TITLE: 'candidate' },
+    }
+    return route.fulfill({ status: 202, json: { operationId: latest.operationId, instanceId: instance.id, status: 'queued' } })
+  })
+
+  await open(`instances/${instance.id}`)
+  const configuration = page.getByRole('button', { name: 'Configuration', exact: true })
+  const overview = page.getByRole('button', { name: 'Overview', exact: true })
+  const continueEditing = page.getByRole('button', { name: 'Continue editing failed configuration' })
+  const titleField = page.getByLabel('Title', { exact: true })
+  const tokenField = page.getByLabel('API token', { exact: true })
+  const apply = page.getByRole('button', { name: 'Apply configuration' })
+  await configuration.click()
+  await titleField.fill('candidate')
+  await tokenField.fill('unapplied secret')
+  await apply.click()
+  await checking.promise
+  await configuration.click()
+  assert.equal(await tokenField.inputValue(), '')
+  assert.equal(await apply.isDisabled(), true)
+  await overview.click()
+  assert.equal(await continueEditing.count(), 0)
+  checked.resolve()
+  await continueEditing.waitFor()
+  await page.getByRole('link', { name: 'View operation' }).click()
+  await page.getByRole('heading', { name: 'Configure operation', exact: true }).waitFor()
+  await page.getByRole('link', { name: instance.id, exact: true }).click()
+  await continueEditing.click()
+  assert.equal(await isFocused(page.getByRole('heading', { name: 'Deployment configuration' })), true)
+  assert.equal(await titleField.inputValue(), 'candidate')
+  assert.equal(await tokenField.inputValue(), '')
+  await page.getByText('Re-enter any secret changes you want to apply.').waitFor()
+  await apply.click()
+  await page.getByText('Succeeded', { exact: true }).first().waitFor()
+  await configuration.click()
+  await page.getByText('Revision 2', { exact: true }).waitFor()
+  assert.equal(await titleField.inputValue(), 'candidate')
+  assert.equal(await page.getByRole('button', { name: 'Discard changes' }).count(), 0)
+  assert.deepEqual(requests, [
+    { config: { TITLE: 'candidate', TOKEN: 'unapplied secret' }, expectedRevision: 1 },
+    { config: { TITLE: 'candidate' }, expectedRevision: 1 },
+  ])
+})
+
+browserTest('instance terminal status recovers the matching draft while unavailable details can be retried', async ({ page, open, handlers }) => {
+  const instancePath = `/instances/${instance.id}`
+  const failed = { ...operation, id: 'op_2', type: 'apply_config', status: 'failed', phase: 'failed' }
+  const later = { ...operation, id: 'op_3', type: 'apply_config' }
+  let latest = instance
+  let detailsUnavailable = true
+  handlers.set(`GET ${instancePath}`, (route) => route.fulfill({ json: latest }))
+  handlers.set('GET /operations/op_2', (route) => detailsUnavailable
+    ? route.fulfill({ status: 503, json: { detail: 'Configuration diagnostics unavailable.' } })
+    : route.fulfill({ json: failed }))
+  handlers.set('GET /operations/op_2/events', (route) => route.fulfill({ json: [] }))
+  handlers.set('GET /operations/op_3', (route) => route.fulfill({ json: later }))
+  handlers.set('GET /operations/op_3/events', (route) => route.fulfill({ json: [] }))
+  handlers.set(`PATCH ${instancePath}/config`, (route) => {
+    latest = { ...instance, operationId: failed.id, operationStatus: 'failed' }
+    return route.fulfill({ status: 202, json: { operationId: failed.id, instanceId: instance.id, status: 'queued' } })
+  })
+
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click()
+  await page.getByLabel('Title', { exact: true }).fill('failed changes')
+  await page.getByRole('button', { name: 'Apply configuration' }).click()
+  const recover = page.getByRole('button', { name: 'Continue editing failed configuration' })
+  const restart = page.getByRole('button', { name: 'Restart', exact: true })
+  await recover.waitFor()
+  assert.equal(await restart.isEnabled(), true)
+  const latestError = page.getByRole('alert').filter({ hasText: 'Could not load operation details. Configuration diagnostics unavailable.' })
+  await latestError.waitFor()
+  assert.equal(await latestError.getByRole('button', { name: 'Retry' }).isEnabled(), true)
+
+  // The operation route can still return to the instance without loaded operation details.
+  await page.getByRole('link', { name: 'View operation' }).click()
+  await page.getByText('Configuration diagnostics unavailable.', { exact: true }).waitFor()
+  latest = { ...instance, operationId: later.id, revision: 2, config: { ...instance.config, TITLE: 'newer revision' } }
+  await page.getByRole('link', { name: instance.id, exact: true }).click()
+  const oldError = page.getByRole('alert').filter({ hasText: 'Could not load the configuration operation details. Configuration diagnostics unavailable.' })
+  await oldError.waitFor()
+  assert.equal(await restart.isEnabled(), true)
+  assert.equal(await page.getByRole('link', { name: 'View failed configuration operation' }).getAttribute('href'),
+    `#/operations/op_2?instance=${instance.id}`)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  detailsUnavailable = false
+  const retried = page.waitForResponse((response) => response.url().endsWith('/operations/op_2') && response.ok())
+  await oldError.getByRole('button', { name: 'Retry' }).click()
+  await retried
+  await oldError.waitFor({ state: 'hidden' })
+  await recover.click()
+  assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'failed changes')
+  await page.getByText('Configuration was updated elsewhere.', { exact: false }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Apply configuration' }).isDisabled(), true)
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+  assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'newer revision')
+})
+
+browserTest('a delayed configuration response cannot resurrect a superseded draft', async ({ page, open, handlers }) => {
+  const instancePath = `/instances/${instance.id}`
+  const firstQueued = deferred()
+  const releaseFirst = deferred()
+  let latest = instance
+  for (const id of ['op_2', 'op_3']) {
+    handlers.set(`GET /operations/${id}`, (route) => route.fulfill({ json: {
+      ...operation, id, type: 'apply_config', status: 'failed', phase: 'failed',
+    } }))
+    handlers.set(`GET /operations/${id}/events`, (route) => route.fulfill({ json: [] }))
+  }
+  handlers.set(`GET ${instancePath}`, (route) => route.fulfill({ json: latest }))
+  handlers.set(`PATCH ${instancePath}/config`, async (route) => {
+    const first = route.request().postDataJSON().config.TITLE === 'older draft'
+    const operationId = first ? 'op_2' : 'op_3'
+    latest = { ...instance, operationId, operationStatus: 'failed' }
+    if (first) {
+      firstQueued.resolve()
+      await releaseFirst.promise
+    }
+    return route.fulfill({ status: 202, json: { operationId, instanceId: instance.id, status: 'queued' } })
+  })
+
+  const configuration = page.getByRole('button', { name: 'Configuration', exact: true })
+  const titleField = page.getByLabel('Title', { exact: true })
+  const apply = page.getByRole('button', { name: 'Apply configuration' })
+  const continueEditing = page.getByRole('button', { name: 'Continue editing failed configuration' })
+  await open(`instances/${instance.id}`)
+  await configuration.click()
+  await titleField.fill('older draft')
+  await apply.click()
+  await firstQueued.promise
+  await page.locator('.back-link').click()
+  await page.getByRole('link', { name: `${instance.id} fixture · 1.0.0`, exact: true }).click()
+  await configuration.click()
+  await titleField.fill('newer draft')
+  await apply.click()
+  await continueEditing.click()
+  assert.equal(await titleField.inputValue(), 'newer draft')
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+
+  const olderResponse = page.waitForResponse((response) =>
+    response.request().method() === 'PATCH' && response.request().postDataJSON().config.TITLE === 'older draft')
+  releaseFirst.resolve()
+  await (await olderResponse).finished()
+  await page.getByRole('button', { name: 'Overview', exact: true }).click()
+  assert.equal(await continueEditing.count(), 0)
+  await configuration.click()
+  assert.equal(await titleField.inputValue(), instance.config.TITLE)
+})
+
+browserTest('a late failed submission cannot add fields to ordinary configuration edits', async ({ page, open, handlers }) => {
+  const instancePath = `/instances/${instance.id}`
+  const failed = { ...operation, id: 'op_2', type: 'apply_config', status: 'failed', phase: 'failed' }
+  const succeeded = { ...operation, id: 'op_3', type: 'apply_config' }
+  const firstQueued = deferred()
+  const releaseFirst = deferred()
+  const secondRequest = deferred()
+  let latest = instance
+  for (const result of [failed, succeeded]) {
+    handlers.set(`GET /operations/${result.id}`, (route) => route.fulfill({ json: result }))
+    handlers.set(`GET /operations/${result.id}/events`, (route) => route.fulfill({ json: [] }))
+  }
+  handlers.set(`GET ${instancePath}`, (route) => route.fulfill({ json: latest }))
+  handlers.set(`PATCH ${instancePath}/config`, async (route) => {
+    const body = route.request().postDataJSON()
+    if (latest.operationId === instance.operationId) {
+      latest = { ...latest, operationId: failed.id, operationStatus: 'failed' }
+      firstQueued.resolve()
+      await releaseFirst.promise
+      return route.fulfill({ status: 202, json: { operationId: failed.id, instanceId: instance.id, status: 'queued' } })
+    }
+    secondRequest.resolve(body)
+    latest = { ...latest, operationId: succeeded.id, operationStatus: 'succeeded', revision: 2, config: { ...latest.config, ...body.config } }
+    return route.fulfill({ status: 202, json: { operationId: succeeded.id, instanceId: instance.id, status: 'queued' } })
+  })
+
+  const configuration = page.getByRole('button', { name: 'Configuration', exact: true })
+  const titleField = page.getByLabel('Title', { exact: true })
+  const apply = page.getByRole('button', { name: 'Apply configuration' })
+  try {
+    await open(`instances/${instance.id}`)
+    await configuration.click()
+    await titleField.fill('failed title')
+    await apply.click()
+    await firstQueued.promise
+    await page.locator('.back-link').click()
+    await page.getByRole('link', { name: `${instance.id} fixture · 1.0.0`, exact: true }).click()
+    await configuration.click()
+    assert.equal(await titleField.inputValue(), instance.config.TITLE)
+  } finally {
+    releaseFirst.resolve()
+  }
+
+  // Wait for the delayed receipt to create a recovery entry in this workspace.
+  await page.getByRole('button', { name: 'Overview', exact: true }).click()
+  await page.getByRole('button', { name: 'Continue editing failed configuration' }).waitFor()
+  await configuration.click()
+  const ordinaryTitle = await titleField.inputValue()
+  await page.getByLabel('Count', { exact: true }).fill('2')
+  await apply.click()
+  assert.deepEqual(await secondRequest.promise, { config: { COUNT: 2 }, expectedRevision: 1 })
+  assert.equal(ordinaryTitle, instance.config.TITLE)
+})
+
+browserTest('loading a failed configuration draft asks before replacing current edits', async ({ page, open, handlers }) => {
+  const instancePath = `/instances/${instance.id}`
+  const failed = { ...operation, id: 'op_2', type: 'apply_config', status: 'failed', phase: 'failed' }
+  const succeeded = { ...operation, id: 'op_3', type: 'apply_config' }
+  const secondRequest = deferred()
+  let latest = {
+    ...instance,
+    configFields: [...instance.configFields, { key: 'TOKEN', type: 'secret', label: 'API token' }],
+    configuredSecrets: ['TOKEN'],
+  }
+  const requests = []
+  for (const result of [failed, succeeded]) {
+    handlers.set(`GET /operations/${result.id}`, (route) => route.fulfill({ json: result }))
+    handlers.set(`GET /operations/${result.id}/events`, (route) => route.fulfill({ json: [] }))
+  }
+  handlers.set(`GET ${instancePath}`, (route) => route.fulfill({ json: latest }))
+  handlers.set(`PATCH ${instancePath}/config`, (route) => {
+    const body = route.request().postDataJSON()
+    requests.push(body)
+    if (requests.length === 1) latest = { ...latest, operationId: failed.id, operationStatus: 'failed' }
+    else {
+      secondRequest.resolve(body)
+      latest = { ...latest, operationId: succeeded.id, operationStatus: 'succeeded', revision: 2, config: { ...latest.config, ...body.config } }
+    }
+    return route.fulfill({ status: 202, json: { operationId: latest.operationId, instanceId: instance.id, status: 'queued' } })
+  })
+
+  const configuration = page.getByRole('button', { name: 'Configuration', exact: true })
+  const overview = page.getByRole('button', { name: 'Overview', exact: true })
+  const titleField = page.getByLabel('Title', { exact: true })
+  const countField = page.getByLabel('Count', { exact: true })
+  const tokenField = page.getByLabel('API token', { exact: true })
+  const apply = page.getByRole('button', { name: 'Apply configuration' })
+  const continueEditing = page.getByRole('button', { name: 'Continue editing failed configuration' })
+  const confirm = page.getByRole('dialog', { name: 'Switch to failed configuration draft?' })
+  await open(`instances/${instance.id}`)
+  await configuration.click()
+  await titleField.fill('failed title')
+  await tokenField.fill('failed test secret')
+  await apply.click()
+  await continueEditing.waitFor()
+  await configuration.click()
+  await countField.fill('7')
+  await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
+  assert.equal(await titleField.inputValue(), instance.config.TITLE)
+  assert.equal(await countField.inputValue(), '1')
+  await overview.click()
+  await continueEditing.waitFor()
+
+  await configuration.click()
+  await countField.fill('3')
+  await tokenField.fill('new test secret')
+
+  await overview.click()
+  await continueEditing.click()
+  const keep = confirm.getByRole('button', { name: 'Keep current edits', exact: true })
+  await keep.waitFor()
+  assert.equal(await isFocused(keep), true)
+  await keep.click()
+  await titleField.waitFor({ state: 'visible' })
+  assert.equal(await titleField.inputValue(), instance.config.TITLE)
+  assert.equal(await countField.inputValue(), '3')
+  assert.equal(await tokenField.inputValue(), 'new test secret')
+
+  await overview.click()
+  await continueEditing.click()
+  await confirm.getByRole('button', { name: 'Load failed draft', exact: true }).click()
+  await titleField.waitFor({ state: 'visible' })
+  assert.equal(await titleField.inputValue(), 'failed title')
+  assert.equal(await countField.inputValue(), '1')
+  assert.equal(await tokenField.inputValue(), '')
+  await page.getByText('Re-enter any secret changes you want to apply.').waitFor()
+  await apply.click()
+  assert.deepEqual(await secondRequest.promise, { config: { TITLE: 'failed title' }, expectedRevision: 1 })
+})
+
+browserTest('the uninstall result links to eligible retained data', async ({ page, open, handlers }) => {
+  const retired = { instanceId: instance.id, deploymentId: instance.deploymentId, packageVersion: instance.packageVersion, updatedAt: instance.updatedAt }
+  let latest = instance
+  let sources = [retired]
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [{ ...host, dataInheritanceSupported: true }] }))
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: latest }))
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => route.fulfill({ json: sources }))
+  handlers.set('GET /operations/op_2', (route) => route.fulfill({ json: { ...operation, id: 'op_2', type: 'uninstall' } }))
+  handlers.set('GET /operations/op_2/events', (route) => route.fulfill({ json: [] }))
+  handlers.set(`DELETE /instances/${instance.id}`, (route) => {
+    latest = { ...instance, operationId: 'op_2', desiredState: 'uninstalled', observedState: 'uninstalled' }
+    return route.fulfill({ status: 202, json: { operationId: 'op_2', instanceId: instance.id, status: 'queued' } })
+  })
+  await open(`instances/${instance.id}`)
+  const reinstall = page.getByRole('link', { name: 'Reinstall with retained data' })
+  await page.getByRole('button', { name: 'Uninstall app', exact: true }).click()
+  assert.equal(await reinstall.count(), 0)
+  await page.getByRole('button', { name: 'Uninstall application', exact: true }).click()
+  await reinstall.click()
+  await page.getByRole('heading', { name: 'Reinstall with retained data' }).waitFor()
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  await page.getByLabel('Reuse data').waitFor()
+  assert.equal(await page.getByLabel('Reuse data').inputValue(), instance.id)
+
+  sources = []
+  const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/retained-data'))
+  await open(`instances/${instance.id}`)
+  await refreshed
+  await page.getByRole('heading', { name: 'Latest operation', exact: true }).waitFor()
+  assert.equal(await reinstall.count(), 0)
 })
 
 browserTest('text and fields scale with the default font size', async ({ page, open, handlers }) => {
@@ -721,6 +1228,9 @@ browserTest('published ports appear on the instance, its Host and the install fo
   const deployment = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Deployment' }) })
   await deployment.getByText('127.0.0.1:5353 → dns:53/udp').waitFor()
   await deployment.getByText('0.0.0.0:8081 → web:80/tcp').waitFor()
+  await deployment.getByText('Use 127.0.0.1 on Test host. Forward the port to your device for remote access.').waitFor()
+  await deployment.getByText('For 0.0.0.0 bindings, use a reachable address for Test host.').waitFor()
+  await deployment.getByRole('button', { name: 'Copy port bindings' }).waitFor()
 
   await open(`hosts/${host.id}`)
   const ports = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Published ports' }) })
@@ -888,7 +1398,7 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   await install.getByText(/2\.3\.9 .*secondary/).waitFor()
   await install.getByLabel('Target host').selectOption(host.id)
   await install.getByRole('button', { name: 'Install application' }).click()
-  assert.deepEqual(await posted.promise, { sourceId: secondary.id, appId: 'bark', version: '2.3.9', instanceId: 'bark', hostId: host.id, config: {} })
+  assert.deepEqual(await posted.promise, { sourceId: secondary.id, appId: 'bark', version: '2.3.9', instanceId: 'bark', hostId: host.id, config: {}, expectedSourceCommit: secondary.commit })
   await page.waitForURL(`**/#/instances/${instance.id}`)
 
   await open('catalog/marketplaces')
@@ -901,6 +1411,66 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   assert.equal(await pick.count(), 0)
 })
 
+
+browserTest('installation requires review when the same Git package version moves to a new snapshot', async ({ page, open, handlers }) => {
+  const source = { id: 'mkt_snapshot', name: 'Marketplace', commit: 'a'.repeat(40) }
+  const updatedSource = { ...source, commit: 'b'.repeat(40) }
+  const configField = (key, type, label, extra) => ({ key, type, label, ...extra })
+  const titleField = configField('TITLE', 'string', 'Title')
+  const secretField = configField('TOKEN', 'secret', 'Access token')
+  const initialFields = [titleField, secretField, configField('MODE', 'enum', 'Mode', { options: ['initial'] }), configField('OLD', 'string', 'Old field')]
+  const newFields = [titleField, secretField, configField('MODE', 'enum', 'Mode', { options: ['updated'], required: true })]
+  const initial = { ...app, source, metadata: { ...app.metadata, name: 'Git package' }, spec: { ...app.spec, config: initialFields } }
+  const updated = { ...initial, source: updatedSource, spec: { ...app.spec, config: newFields } }
+  const differentSource = { ...initial, source: { id: 'mkt_other', name: 'Other Marketplace', commit: 'c'.repeat(40) } }
+  let current = [initial]
+  handlers.set('GET /apps', (route) => route.fulfill({ json: current }))
+
+  const posts = []
+  handlers.set('POST /instances', (route) => {
+    posts.push({ body: route.request().postDataJSON(), key: route.request().headers()['idempotency-key'] })
+    return posts.length === 1
+      ? route.fulfill({ status: 409, json: { code: 'CATALOG_SNAPSHOT_CHANGED' } })
+      : route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install Git package/ }).click()
+  const install = page.getByRole('dialog', { name: 'Install Git package' })
+  await install.getByText(new RegExp(source.commit.slice(0, 12))).waitFor()
+  await install.getByLabel('Target host').selectOption(host.id)
+  await install.getByLabel('Instance ID').fill('git-review')
+  await install.getByRole('textbox', { name: 'Title', exact: true }).fill('preserve this')
+  await install.getByLabel('Access token').fill('fixture-only-secret')
+  await install.getByLabel('Mode').selectOption({ label: 'initial' })
+  await install.getByRole('textbox', { name: 'Old field', exact: true }).fill('removed value')
+  current = [differentSource, updated]
+  const submit = install.getByRole('button', { name: 'Install application' })
+  await submit.click()
+
+  const review = install.getByRole('button', { name: 'Review updated package' })
+  await review.waitFor()
+  assert.equal(await submit.isDisabled(), true)
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].body.expectedSourceCommit, source.commit)
+  await review.press('Enter')
+  await install.getByText(new RegExp(updatedSource.commit.slice(0, 12))).waitFor()
+  await install.getByRole('status').filter({ hasText: 'Re-enter any secrets you still want to use.' }).waitFor()
+  assert.equal(await install.getByLabel('Target host').inputValue(), host.id)
+  assert.equal(await install.getByLabel('Instance ID').inputValue(), 'git-review')
+  assert.equal(await install.getByRole('textbox', { name: 'Title', exact: true }).inputValue(), 'preserve this')
+  assert.equal(await install.getByLabel('Access token').inputValue(), '')
+  assert.equal(await install.getByLabel('Mode').inputValue(), '')
+  assert.equal(await install.getByRole('textbox', { name: 'Old field', exact: true }).count(), 0)
+  await install.getByLabel('Mode').selectOption({ label: 'updated' })
+  await submit.click()
+  await page.waitForURL(`**/#/instances/${instance.id}`)
+  assert.deepEqual(posts[1].body, {
+    sourceId: source.id, appId: app.metadata.id, version: app.metadata.version, expectedSourceCommit: updatedSource.commit,
+    hostId: host.id, instanceId: 'git-review', config: { TITLE: 'preserve this', MODE: 'updated' },
+  })
+  assert.notEqual(posts[0].key, posts[1].key)
+})
 
 browserTest('install suggests a valid instance ID for a package with consecutive or trailing hyphens', async ({ page, open, handlers }) => {
   const appId = 'probe--tools-'
@@ -971,6 +1541,163 @@ browserTest('installation can reuse data from an uninstalled instance on the sel
     sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId: app.metadata.id,
     hostId: host.id, inheritDataFrom: source.instanceId, config: {},
   })
+})
+
+browserTest('installation refreshes claimed retained data and waits for an explicit new choice', async ({ page, open, handlers }) => {
+  const first = { instanceId: 'retired-first', deploymentId: 'dep_first', packageVersion: '1.0.0', updatedAt: instance.updatedAt }
+  const second = { ...first, instanceId: 'retired-second', deploymentId: 'dep_second' }
+  const refresh = deferred()
+  const posts = []
+  handlers.set(`GET /hosts/${host.id}/retained-data`, async (route) => {
+    if (posts.length === 1) await refresh.promise
+    return route.fulfill({ json: posts.length === 0 ? [first] : posts.length === 1 ? [second] : [] })
+  })
+  handlers.set('POST /instances', (route) => {
+    posts.push({ body: route.request().postDataJSON(), key: route.request().headers()['idempotency-key'] })
+    if (posts.length <= 2) {
+      return route.fulfill({ status: 409, json: {
+        code: 'INHERIT_SOURCE_CLAIMED', detail: `Instance successor-${posts.length} already claimed this source's data.`,
+      } })
+    }
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog')
+  const reuse = install.getByLabel('Reuse data')
+  const submit = install.getByRole('button', { name: 'Install and reuse data' })
+  await install.getByLabel('Target host').selectOption(host.id)
+  await install.getByLabel('Instance ID').fill('keep-this-name')
+  await install.getByLabel('Title', { exact: true }).fill('draft to keep')
+  await reuse.selectOption(first.instanceId)
+  await submit.click()
+  try {
+    await install.getByRole('alert').filter({ hasText: 'Instance successor-1 already claimed' }).waitFor()
+    await install.getByRole('status').filter({ hasText: 'Checking for retained data…' }).waitFor()
+    assert.equal(await submit.isDisabled(), true)
+  } finally {
+    refresh.resolve()
+  }
+  await reuse.waitFor()
+  assert.equal(await reuse.inputValue(), first.instanceId)
+  assert.equal(await reuse.locator('option:checked').isDisabled(), true)
+  assert.equal(await reuse.getAttribute('aria-invalid'), 'true')
+  assert.equal(await submit.isDisabled(), true)
+  await reuse.selectOption(second.instanceId)
+  assert.equal(await install.getByLabel('Title', { exact: true }).inputValue(), 'draft to keep')
+  await submit.click()
+  await install.getByRole('alert').filter({ hasText: 'Instance successor-2 already claimed' }).waitFor()
+  await install.getByRole('button', { name: 'Start with empty data' }).click()
+  await install.getByRole('button', { name: 'Install application', exact: true }).click()
+  await install.waitFor({ state: 'hidden' })
+
+  assert.equal(new Set(posts.map((post) => post.key)).size, 3)
+  assert.deepEqual(posts.map((post) => post.body.inheritDataFrom), [first.instanceId, second.instanceId, undefined])
+  for (const { body } of posts) {
+    assert.equal(body.instanceId, 'keep-this-name')
+    assert.equal(body.hostId, host.id)
+    assert.deepEqual(body.config, { TITLE: 'draft to keep' })
+  }
+})
+
+browserTest('a claimed reinstall refreshes candidates without changing its original data source', async ({ page, open, handlers }) => {
+  const retired = { instanceId: 'retired-fixture', deploymentId: 'dep_retired', packageVersion: '0.9.0', updatedAt: instance.updatedAt }
+  const other = { ...retired, instanceId: 'retired-other', deploymentId: 'dep_other' }
+  let posts = 0
+  let lookedUp = 0
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => {
+    lookedUp++
+    if (lookedUp === 2) return route.fulfill({ status: 503, json: { detail: 'Temporary read failure.' } })
+    return route.fulfill({ json: posts === 0 ? [retired, other] : [other] })
+  })
+  handlers.set('POST /instances', (route) => {
+    posts++
+    assert.equal(route.request().postDataJSON().inheritDataFrom, retired.instanceId)
+    return route.fulfill({ status: 409, json: {
+      code: 'INHERIT_SOURCE_CLAIMED', detail: "Instance successor already claimed this source's data.",
+    } })
+  })
+
+  await open(`catalog?reuseFrom=${retired.instanceId}&host=${host.id}&package=${app.metadata.id}`)
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog')
+  const titleField = install.getByLabel('Title', { exact: true })
+  const submit = install.getByRole('button', { name: 'Install and reuse data' })
+  await titleField.fill('reinstall draft')
+  await submit.click()
+  const claim = install.getByRole('alert').filter({ hasText: 'Instance successor already claimed' })
+  await claim.waitFor()
+  const refreshed = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === `/api/v1/hosts/${host.id}/retained-data` && response.ok())
+  await install.getByRole('alert').filter({ hasText: 'Temporary read failure.' }).getByRole('button', { name: 'Retry' }).click()
+  await refreshed
+  await install.getByRole('status').filter({ hasText: 'Checking for retained data…' }).waitFor({ state: 'hidden' })
+  assert.equal(await claim.count(), 1)
+  assert.equal(await titleField.inputValue(), 'reinstall draft')
+  assert.equal(await install.getByLabel('Reuse data').count(), 0)
+  assert.equal(await install.getByRole('button', { name: 'Start with empty data' }).count(), 0)
+  assert.equal(await submit.isDisabled(), true)
+  assert.equal(posts, 1)
+  assert.equal(lookedUp, 3)
+})
+
+browserTest('reinstallation validates the specified retained data and package before queueing', async ({ page, open, handlers }) => {
+  const retired = { instanceId: 'retired-fixture', deploymentId: 'dep_retired', packageVersion: '0.9.0', updatedAt: instance.updatedAt }
+  const otherRetired = { ...retired, instanceId: 'retired-other' }
+  const unrelated = { ...app, metadata: { id: 'unrelated', name: 'Unrelated package', version: '1.0.0' } }
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [app, unrelated] }))
+  let retained = [otherRetired]
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => {
+    assert.equal(new URL(route.request().url()).searchParams.get('packageId'), app.metadata.id)
+    return route.fulfill({ json: retained })
+  })
+  const posted = deferred()
+  handlers.set('POST /instances', (route) => {
+    posted.resolve(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+
+  await open(`catalog?reuseFrom=${retired.instanceId}&host=${host.id}&package=${app.metadata.id}`)
+  await page.getByRole('heading', { name: 'Reinstall with retained data' }).waitFor()
+  const pick = page.getByRole('button', { name: /^Install / })
+  await pick.click()
+  const install = page.getByRole('dialog')
+  assert.equal(await install.getByLabel('Target host').inputValue(), host.id)
+  assert.equal(await install.getByLabel('Target host').isDisabled(), true)
+  const submit = install.getByRole('button', { name: 'Install and reuse data' })
+  await install.getByRole('alert').filter({ hasText: 'The selected retained data is no longer available on this host.' }).waitFor()
+  assert.equal(await submit.isDisabled(), true)
+  assert.equal(await install.getByLabel('Reuse data').count(), 0)
+
+  await install.getByRole('button', { name: 'Close dialog' }).click()
+  retained = [otherRetired, retired]
+  await pick.click()
+  const reuse = install.getByLabel('Reuse data')
+  await reuse.waitFor()
+  assert.equal(await reuse.inputValue(), retired.instanceId)
+  assert.equal(await reuse.isDisabled(), true)
+  assert.equal(await reuse.locator('option').count(), 1)
+  await submit.click()
+  assert.deepEqual(await posted.promise, {
+    sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId: `${retired.instanceId}-reused`,
+    hostId: host.id, inheritDataFrom: retired.instanceId, config: {},
+  })
+})
+
+browserTest('reinstallation explains when the original Host cannot reuse retained data', async ({ page, open, handlers }) => {
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [{ ...host, dataInheritanceSupported: undefined }] }))
+  let lookedUpRetainedData = false
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => {
+    lookedUpRetainedData = true
+    return route.fulfill({ json: [] })
+  })
+  await open(`catalog?reuseFrom=retired-fixture&host=${host.id}&package=${app.metadata.id}`)
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog')
+  await install.getByText(/This host cannot reuse data/).waitFor()
+  assert.equal(await install.getByRole('button', { name: 'Install and reuse data' }).isDisabled(), true)
+  assert.equal(lookedUpRetainedData, false)
 })
 
 browserTest('Marketplaces preserve keyboard focus and report the current sync result', async ({ page, open, handlers }) => {
