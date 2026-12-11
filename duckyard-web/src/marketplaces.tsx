@@ -134,6 +134,7 @@ function MarketplaceRow({ source, announce, onSync, onRemove }: {
       <small>Last synced {dateTime(current.syncedAt)}</small>
     </div>
     <div className="marketplace-actions">
+      <a className="button" href={`#/catalog?sourceId=${key(current.id)}`} aria-label={`Browse packages from ${label}`}>Browse packages</a>
       <button type="button" className="button" aria-disabled={working} aria-label={`${syncing ? 'Syncing' : 'Sync'} ${label}`} onClick={() => {
         if (!working) void sync()
       }}>{syncing ? 'Syncing…' : 'Sync'}</button>

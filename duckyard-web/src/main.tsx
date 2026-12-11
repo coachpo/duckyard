@@ -184,7 +184,8 @@ function Workspace({ focusOnEntry, onSignOut }: { focusOnEntry?: boolean; onSign
       const hostId = route.params.get('host')
       const packageId = route.params.get('package')
       const reuse = instanceId && hostId && packageId ? { instanceId, hostId, packageId } : undefined
-      return <CatalogPage key={reuse ? route.params.toString() : 'catalog'} hostQuery={hostQuery} reuse={reuse} />
+      const sourceId = reuse ? undefined : route.params.get('sourceId') || undefined
+      return <CatalogPage key={route.params.toString()} hostQuery={hostQuery} reuse={reuse} sourceId={sourceId} />
     }
     if (route.section === 'hosts' && route.id) return <HostPage key={route.id} id={route.id} />
     if (route.section === 'hosts') return <HostsPage hosts={hosts} loaded={hostQuery.data !== undefined} error={hostQuery.error} retry={hostQuery.retry} startRegistration={route.params.get('register') === '1'} />

@@ -20,7 +20,9 @@ DUCKYARD_ENROLLMENT_TOKEN_FILE=/path/to/enrollment-token \
 
 ## Marketplace 来源
 
-在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。来源接受 `https://`、`ssh://`、`user@host:path` 形式的 SSH 地址，以及 Server 可读取的绝对 `file:///` Git URL。SSH 地址可以直接粘贴托管平台给出的克隆地址。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
+在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。在来源行选择 **Browse packages**，可只查看并搜索该来源的包；**All packages** 返回完整 Catalog。
+
+来源接受 `https://`、`ssh://`、`user@host:path` 形式的 SSH 地址，以及 Server 可读取的绝对 `file:///` Git URL。SSH 地址可以直接粘贴托管平台给出的克隆地址。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
 
 Server 通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。Git 拉取使用独立的配置和工作目录，不读取 Server 用户自己的 Git 配置。HTTPS 来源的凭据写在专用配置中：用限定到仓库 URL 的 `credential` helper 提供只读凭据，用 `useHttpPath = true` 区分同一站点的仓库，并限制凭据文件的读取权限。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
 

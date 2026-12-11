@@ -119,25 +119,28 @@ type HostQuery = ReturnType<typeof useQuery<Host[] | null>>
 type CatalogQuery = ReturnType<typeof useQuery<AppPackage[] | null>>
 type ReinstallSource = { instanceId: string; hostId: string; packageId: string }
 
-export function CatalogPage({ hostQuery, reuse }: { hostQuery: HostQuery; reuse?: ReinstallSource }) {
+export function CatalogPage({ hostQuery, reuse, sourceId }: { hostQuery: HostQuery; reuse?: ReinstallSource; sourceId?: string }) {
   const query = useQuery<AppPackage[] | null>('/apps', 0, decodeConfigResponse)
   const [selected, setSelected] = useState<AppPackage>()
   const [search, setSearch] = useState('')
   const apps = query.data ?? []
   const hosts = hostQuery.data ?? []
   const originalHost = hosts.find((host) => host.id === reuse?.hostId)
-  const choices = reuse ? apps.filter(({ metadata }) => metadata.id === reuse.packageId) : apps
+  const choices = reuse ? apps.filter(({ metadata }) => metadata.id === reuse.packageId)
+    : sourceId ? apps.filter(({ source }) => source.id === sourceId) : apps
+  const marketplace = sourceId ? choices[0]?.source : undefined
   const term = search.trim().toLowerCase()
   const visible = choices.filter(({ metadata, source }) => [metadata.name, metadata.id, metadata.category, metadata.description, sourceLabel(source)].some((value) => value?.toLowerCase().includes(term)))
   return (
     <>
       <Header heading={reuse ? 'Reinstall with retained data' : 'Catalog'}
-        back={reuse ? ['#/catalog', 'All packages'] : undefined}
-        sub={reuse && <>Choose a package version to reuse data from <strong>{reuse.instanceId}</strong> on <strong>{originalHost ? hostName(originalHost, hosts) : reuse.hostId}</strong>.</>}
+        back={reuse || sourceId ? ['#/catalog', 'All packages'] : undefined}
+        sub={reuse ? <>Choose a package version to reuse data from <strong>{reuse.instanceId}</strong> on <strong>{originalHost ? hostName(originalHost, hosts) : reuse.hostId}</strong>.</>
+          : marketplace && <>Packages from <strong>{marketplace.name}</strong></>}
         action={<a className="button" href="#/catalog/marketplaces">Marketplaces</a>} />
       <div className="toolbar">
         <label className="search-field"><Search size={16} /><input type="search" aria-label="Find a package" placeholder="Find a package…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
-        <span>{query.data !== undefined && `${visible.length} ${visible.length === 1 ? 'package' : 'packages'}`}</span>
+        <span role="status">{query.data !== undefined && `${visible.length} ${visible.length === 1 ? 'package' : 'packages'}`}</span>
       </div>
       {query.error && <Notice retry={query.retry}>{query.error}</Notice>}
       {query.data === undefined && !query.error && <Loading label="Loading packages…" />}
@@ -154,9 +157,9 @@ export function CatalogPage({ hostQuery, reuse }: { hostQuery: HostQuery; reuse?
             <button type="button" className="button" onClick={() => setSelected(app)}>Install<span className="sr-only"> {app.metadata.name} {app.metadata.version} from {sourceLabel(app.source)}</span></button>
           </article>)}
         </div>
-      ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={choices.length ? 'No matching packages' : 'No packages available'}>{choices.length
-          ? <button className="button" onClick={() => setSearch('')}>Clear search</button>
-          : <p>{reuse ? 'No versions of this package are available in the Catalog.' : 'Add a Marketplace to browse its packages.'}</p>}</Empty>)}
+      ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={choices.length ? 'No matching packages' : sourceId ? 'No packages from this Marketplace' : 'No packages available'}>{choices.length
+          ? <button type="button" className="button" onClick={() => setSearch('')}>Clear search</button>
+          : !sourceId && <p>{reuse ? 'No versions of this package are available in the Catalog.' : 'Add a Marketplace to browse its packages.'}</p>}</Empty>)}
       {selected && <InstallDialog initialApp={selected} catalog={query} hostQuery={hostQuery} reuse={reuse} onClose={() => setSelected(undefined)} />}
     </>
   )
