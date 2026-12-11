@@ -1401,6 +1401,8 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   assert.equal(await builtin.count(), 0)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
   const scopedURL = page.url()
+  const updatedSecondary = { ...secondary, commit: 'b'.repeat(40) }
+  sources = [primary, updatedSecondary]
   await page.reload()
   await pick.waitFor()
   assert.equal(await otherSource.count(), 0)
@@ -1408,12 +1410,22 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   await search.fill('primary')
   await page.getByRole('heading', { name: 'No matching packages' }).waitFor()
   await page.getByRole('button', { name: 'Clear search' }).click()
+  await pick.waitFor()
+  await page.getByRole('link', { name: 'All packages' }).click()
+  await otherSource.waitFor()
+  await builtin.waitFor()
+  await pick.waitFor()
+  await page.goBack()
+  await page.getByRole('link', { name: 'All packages' }).waitFor()
+  await pick.waitFor()
+  assert.equal(await otherSource.count(), 0)
   await pick.press('Enter')
   const install = page.getByRole('dialog', { name: 'Install Bark' })
   await install.getByText(/2\.3\.9 .*secondary/).waitFor()
+  await install.getByText(new RegExp(updatedSecondary.commit.slice(0, 12))).waitFor()
   await install.getByLabel('Target host').selectOption(host.id)
   await install.getByRole('button', { name: 'Install application' }).click()
-  assert.deepEqual(await posted.promise, { sourceId: secondary.id, appId: 'bark', version: '2.3.9', instanceId: 'bark', hostId: host.id, config: {}, expectedSourceCommit: secondary.commit })
+  assert.deepEqual(await posted.promise, { sourceId: secondary.id, appId: 'bark', version: '2.3.9', instanceId: 'bark', hostId: host.id, config: {}, expectedSourceCommit: updatedSecondary.commit })
   await page.waitForURL(`**/#/instances/${instance.id}`)
 
   await open('catalog/marketplaces')
@@ -1428,6 +1440,15 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   await otherSource.waitFor()
   await builtin.waitFor()
   assert.equal(await pick.count(), 0)
+})
+
+browserTest('an empty Marketplace ID does not show all Catalog packages', async ({ page, open }) => {
+  const builtin = page.getByRole('button', { name: /^Install .* from Built-in$/ })
+  await open('catalog?sourceId=')
+  await page.getByRole('heading', { name: 'No packages from this Marketplace' }).waitFor()
+  assert.equal(await builtin.count(), 0)
+  await page.getByRole('link', { name: 'All packages' }).click()
+  await builtin.waitFor()
 })
 
 
@@ -1664,7 +1685,10 @@ browserTest('a claimed reinstall refreshes candidates without changing its origi
 browserTest('reinstallation validates the specified retained data and package before queueing', async ({ page, open, handlers }) => {
   const retired = { instanceId: 'retired-fixture', deploymentId: 'dep_retired', packageVersion: '0.9.0', updatedAt: instance.updatedAt }
   const otherRetired = { ...retired, instanceId: 'retired-other' }
-  const unrelated = { ...app, metadata: { id: 'unrelated', name: 'Unrelated package', version: '1.0.0' } }
+  const unrelated = {
+    ...app, source: { id: 'mkt_other', name: 'Other Marketplace', commit: 'c'.repeat(40) },
+    metadata: { id: 'unrelated', name: 'Unrelated package', version: '1.0.0' },
+  }
   handlers.set('GET /apps', (route) => route.fulfill({ json: [app, unrelated] }))
   let retained = [otherRetired]
   handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => {
@@ -1677,7 +1701,7 @@ browserTest('reinstallation validates the specified retained data and package be
     return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
   })
 
-  await open(`catalog?reuseFrom=${retired.instanceId}&host=${host.id}&package=${app.metadata.id}`)
+  await open(`catalog?reuseFrom=${retired.instanceId}&host=${host.id}&package=${app.metadata.id}&sourceId=${unrelated.source.id}`)
   await page.getByRole('heading', { name: 'Reinstall with retained data' }).waitFor()
   const pick = page.getByRole('button', { name: /^Install / })
   await pick.click()

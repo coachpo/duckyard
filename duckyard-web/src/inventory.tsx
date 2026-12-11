@@ -126,15 +126,16 @@ export function CatalogPage({ hostQuery, reuse, sourceId }: { hostQuery: HostQue
   const apps = query.data ?? []
   const hosts = hostQuery.data ?? []
   const originalHost = hosts.find((host) => host.id === reuse?.hostId)
+  const scoped = sourceId !== undefined
   const choices = reuse ? apps.filter(({ metadata }) => metadata.id === reuse.packageId)
-    : sourceId ? apps.filter(({ source }) => source.id === sourceId) : apps
-  const marketplace = sourceId ? choices[0]?.source : undefined
+    : scoped ? apps.filter(({ source }) => source.id === sourceId) : apps
+  const marketplace = scoped ? choices[0]?.source : undefined
   const term = search.trim().toLowerCase()
   const visible = choices.filter(({ metadata, source }) => [metadata.name, metadata.id, metadata.category, metadata.description, sourceLabel(source)].some((value) => value?.toLowerCase().includes(term)))
   return (
     <>
       <Header heading={reuse ? 'Reinstall with retained data' : 'Catalog'}
-        back={reuse || sourceId ? ['#/catalog', 'All packages'] : undefined}
+        back={reuse || scoped ? ['#/catalog', 'All packages'] : undefined}
         sub={reuse ? <>Choose a package version to reuse data from <strong>{reuse.instanceId}</strong> on <strong>{originalHost ? hostName(originalHost, hosts) : reuse.hostId}</strong>.</>
           : marketplace && <>Packages from <strong>{marketplace.name}</strong></>}
         action={<a className="button" href="#/catalog/marketplaces">Marketplaces</a>} />
@@ -157,9 +158,9 @@ export function CatalogPage({ hostQuery, reuse, sourceId }: { hostQuery: HostQue
             <button type="button" className="button" onClick={() => setSelected(app)}>Install<span className="sr-only"> {app.metadata.name} {app.metadata.version} from {sourceLabel(app.source)}</span></button>
           </article>)}
         </div>
-      ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={choices.length ? 'No matching packages' : sourceId ? 'No packages from this Marketplace' : 'No packages available'}>{choices.length
+      ) : <Empty icon={<Package size={26} strokeWidth={1.5} />} title={choices.length ? 'No matching packages' : scoped ? 'No packages from this Marketplace' : 'No packages available'}>{choices.length
           ? <button type="button" className="button" onClick={() => setSearch('')}>Clear search</button>
-          : !sourceId && <p>{reuse ? 'No versions of this package are available in the Catalog.' : 'Add a Marketplace to browse its packages.'}</p>}</Empty>)}
+          : !scoped && <p>{reuse ? 'No versions of this package are available in the Catalog.' : 'Add a Marketplace to browse its packages.'}</p>}</Empty>)}
       {selected && <InstallDialog initialApp={selected} catalog={query} hostQuery={hostQuery} reuse={reuse} onClose={() => setSelected(undefined)} />}
     </>
   )
