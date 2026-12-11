@@ -189,7 +189,10 @@ func decodeYAML(data []byte, output any, validate func(any) error) error {
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
-	if err := decoder.Decode(&doc); err != nil {
+	if err := decoder.Decode(&doc); errors.Is(err, io.EOF) {
+		// An empty or comment-only document has no value.
+		return fmt.Errorf("a YAML object is required")
+	} else if err != nil {
 		return err
 	}
 	var trailing yaml.Node

@@ -32,6 +32,10 @@ jobs:
       - run: npm --prefix duckyard-web ci
       - run: npm --prefix duckyard-web test
       - run: npm --prefix duckyard-web run build
+      # Installs the Chromium build pinned by the playwright devDependency.
+      - run: npx playwright install --with-deps chromium
+        working-directory: duckyard-web
+      - run: npm --prefix duckyard-web run test:browser
 
   image:
     needs: test

@@ -202,8 +202,12 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
   const hostsLoaded = hostQuery.data !== undefined && !hostQuery.error
   const noActiveHosts = hostsLoaded && !hosts.some((entry) => entry.managementStatus === 'active')
   const supportsReuse = host?.dataInheritanceSupported === true
-  const retained = useQuery<RetainedData[]>(supportsReuse ? `/hosts/${key(hostId)}/retained-data?packageId=${key(app.metadata.id)}` : '')
+  // Without the capability, retained data is only looked up to explain why it cannot be chosen.
+  const lookupRetained = Boolean(host) && (supportsReuse || !reuse)
+  const retained = useQuery<RetainedData[]>(lookupRetained ? `/hosts/${key(hostId)}/retained-data?packageId=${key(app.metadata.id)}` : '')
+  const checkingRetained = supportsReuse && retained.loading
   const retainedSources = retained.loading || retained.error || !supportsReuse ? [] : retained.data ?? []
+  const unusableRetained = !supportsReuse && !retained.loading && !retained.error && Boolean(retained.data?.length)
   const requestedSource = reuse?.instanceId ?? inheritDataFrom
   const availableSources = retainedSources.filter(({ instanceId }) =>
     (!reuse || instanceId === reuse.instanceId) && (!claimError || instanceId !== requestedSource))
@@ -212,7 +216,7 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
   const reuseError = claimError ?? (reuseBlocked && supportsReuse && !retained.loading && !retained.error
     ? 'The selected retained data is no longer available on this host.' : undefined)
   const snapshotChanged = review === 'stale'
-  const canInstall = !snapshotChanged && !retained.loading && host?.managementStatus === 'active' && !reuseBlocked
+  const canInstall = !snapshotChanged && !checkingRetained && host?.managementStatus === 'active' && !reuseBlocked
   const refreshedApp = snapshotChanged && !catalog.loading && !catalog.error && catalog.data?.find((candidate) =>
     candidate.source.id === app.source.id && candidate.metadata.id === app.metadata.id && candidate.metadata.version === app.metadata.version)
 
@@ -303,7 +307,7 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
             {!reuse && noActiveHosts && (hosts.length
               ? <small>No active hosts. {!working && <a className="text-link" href="#/hosts" onClick={onClose}>View hosts</a>}</small>
               : <small>No hosts registered. {!working && <a className="text-link" href="#/hosts?register=1" onClick={onClose}>Register host</a>}</small>)}
-            {hostsLoaded && host?.managementStatus === 'active' && !supportsReuse && <small>This host cannot reuse data. Update its agent or check the agent logs for why it cannot move data.</small>}
+            {hostsLoaded && host?.managementStatus === 'active' && !supportsReuse && (reuse || unusableRetained) && <small>This host cannot reuse data. Update its agent or check the agent logs for why it cannot move data.</small>}
           </div>
           <div className="field">
             <label htmlFor="instance-id">Instance ID</label>
@@ -311,8 +315,8 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
             <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
           </div>
           {reuseError && <Notice><span id="inherit-data-error">{reuseError}</span></Notice>}
-          {retained.loading && <Loading label="Checking for retained data…" />}
-          {!retained.loading && retained.error && <Notice retry={retained.retry}>Could not load retained data. {retained.error}</Notice>}
+          {checkingRetained && <Loading label="Checking for retained data…" />}
+          {supportsReuse && !retained.loading && retained.error && <Notice retry={retained.retry}>Could not load retained data. {retained.error}</Notice>}
           {reuseBlocked && !reuse && !retained.loading && !availableSources.length
             && <button type="button" className="button" onClick={() => chooseData('')}>Start with empty data</button>}
           {availableSources.length > 0 && <div className="field">

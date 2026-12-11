@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,11 +32,32 @@ type healthSample struct {
 	cancel     context.CancelFunc
 }
 
+// sampleHistory records a deployment's last collection attempt. A sample cut off
+// after it started with less than half of the round left is retried first in the
+// next round. One cut off despite a longer start goes last, so it cannot hold
+// workers that other deployments need.
+type sampleHistory struct {
+	attempted      int64
+	retry, overran bool
+}
+
+func (h sampleHistory) priority() int {
+	switch {
+	case h.retry:
+		return 0
+	case h.overran:
+		return 2
+	default:
+		return 1
+	}
+}
+
 type monitor struct {
-	cpu        cpuSample
-	lastSample string
-	probesMu   sync.Mutex
-	probes     map[string]*healthSample
+	cpu      cpuSample
+	round    int64
+	samples  map[string]sampleHistory
+	probesMu sync.Mutex
+	probes   map[string]*healthSample
 }
 
 func (a *agent) heartbeats(ctx context.Context, config Config) {
@@ -145,12 +165,20 @@ func heartbeatBatches(heartbeat model.Heartbeat, limit int) ([]model.Heartbeat, 
 func (m *monitor) collect(ctx, probeContext context.Context, a *agent) []model.InstanceReport {
 	records := a.store.active()
 	m.pruneProbes(records)
-	slices.SortFunc(records, func(a, b deploymentRecord) int { return cmp.Compare(a.Deployment.ID, b.Deployment.ID) })
-	start := sort.Search(len(records), func(i int) bool { return records[i].Deployment.ID > m.lastSample })
+	m.round++
+	// Within each priority, start with the deployments attempted longest ago,
+	// so a round that runs out of time does not cut off the same ones again.
+	slices.SortFunc(records, func(x, y deploymentRecord) int {
+		left, right := m.samples[x.Deployment.ID], m.samples[y.Deployment.ID]
+		return cmp.Or(cmp.Compare(left.priority(), right.priority()), cmp.Compare(left.attempted, right.attempted),
+			cmp.Compare(x.Deployment.ID, y.Deployment.ID))
+	})
 	type sample struct {
-		visited bool
-		report  *model.InstanceReport
+		attempted, late, completed bool
+		report                     *model.InstanceReport
 	}
+	deadline, bounded := ctx.Deadline()
+	budget := time.Until(deadline)
 	samples := make([]sample, len(records))
 	jobs := make(chan int, len(records))
 	for i := range records {
@@ -166,21 +194,32 @@ func (m *monitor) collect(ctx, probeContext context.Context, a *agent) []model.I
 				if ctx.Err() != nil {
 					return
 				}
-				record := records[(start+i)%len(records)]
-				samples[i] = sample{visited: true, report: m.snapshot(ctx, probeContext, a, record)}
+				late := bounded && time.Until(deadline) < budget/2
+				report := m.snapshot(ctx, probeContext, a, records[i])
+				// An interrupted command leaves a missing or partial sample.
+				samples[i] = sample{attempted: true, late: late, completed: report != nil && ctx.Err() == nil, report: report}
 			}
 		}()
 	}
 	workers.Wait()
 	result := make([]model.InstanceReport, 0, len(records))
+	history := make(map[string]sampleHistory, len(records))
 	for i, sample := range samples {
-		if sample.visited {
-			m.lastSample = records[(start+i)%len(records)].Deployment.ID
+		id := records[i].Deployment.ID
+		recorded := m.samples[id]
+		if sample.attempted {
+			recorded = sampleHistory{
+				attempted: m.round,
+				retry:     !sample.completed && sample.late,
+				overran:   !sample.completed && !sample.late,
+			}
 		}
+		history[id] = recorded
 		if sample.report != nil {
 			result = append(result, *sample.report)
 		}
 	}
+	m.samples = history
 	return result
 }
 

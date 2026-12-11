@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -126,6 +127,84 @@ packages: [packages/good, packages/broken, packages/duplicate, packages/missing,
 	}
 	if snapshot, err := FetchMarketplace(context.Background(), repositoryURL, "", ""); err != nil || len(snapshot.Packages) != 1 {
 		t.Fatalf("valid marketplace import: %+v %v", snapshot, err)
+	}
+}
+
+// The working tree check can only disagree with Git about case on a
+// case-insensitive file system, such as the default on macOS and its Docker
+// bind mounts. Elsewhere both already reject a different spelling.
+func TestValidateMarketplaceMatchesGitPathCase(t *testing.T) {
+	probe := t.TempDir()
+	writeMarketplaceFile(t, filepath.Join(probe, "probe"), nil)
+	if _, err := os.Lstat(filepath.Join(probe, "PROBE")); err != nil {
+		t.Skip("the temporary directory is case-sensitive")
+	}
+	app, err := os.ReadFile("../../catalog/whoami/app.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose, err := os.ReadFile("../../catalog/whoami/compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := func(problems Problems) []string {
+		var out []string
+		for _, problem := range problems {
+			out = append(out, problem.Path)
+		}
+		return out
+	}
+	t.Run("package paths", func(t *testing.T) {
+		dir := t.TempDir()
+		writeMarketplaceFile(t, filepath.Join(dir, "packages", "whoami", "app.yaml"), app)
+		writeMarketplaceFile(t, filepath.Join(dir, "packages", "whoami", "Compose.yaml"), compose)
+		writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte("name: Test\npackages: [packages/Whoami, packages/whoami]\n"))
+		repositoryURL := commitMarketplace(t, dir)
+		local := problemsOf(t, ValidateMarketplace(dir))
+		_, fetchErr := FetchMarketplace(context.Background(), repositoryURL, "", "")
+		want := []string{"packages/Whoami/app.yaml", "packages/whoami/compose.yaml"}
+		if imported := problemsOf(t, fetchErr); !slices.Equal(paths(local), want) || !slices.Equal(paths(imported), want) {
+			t.Fatalf("problem locations differ:\nlocal:    %q\nimported: %q\nwant:     %q", local, imported, want)
+		}
+		if !strings.Contains(local[1].Message, `"Compose.yaml"`) {
+			t.Errorf("the problem does not name the spelling on disk: %q", local[1].Message)
+		}
+	})
+	t.Run("index", func(t *testing.T) {
+		dir := t.TempDir()
+		writeMarketplaceFile(t, filepath.Join(dir, "Marketplace.yaml"), []byte("name: Test\npackages: []\n"))
+		if got := paths(problemsOf(t, ValidateMarketplace(dir))); !slices.Equal(got, []string{"marketplace.yaml"}) {
+			t.Fatalf("misspelled index was accepted: %q", got)
+		}
+	})
+	t.Run("Unicode normalization", func(t *testing.T) {
+		// Git on macOS commits the precomposed name that an index usually lists.
+		dir := t.TempDir()
+		decomposed, precomposed := "cafe\u0301", "caf\u00e9"
+		writeMarketplaceFile(t, filepath.Join(dir, "packages", decomposed, "app.yaml"), app)
+		writeMarketplaceFile(t, filepath.Join(dir, "packages", decomposed, "compose.yaml"), compose)
+		writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte("name: Test\npackages: [packages/"+precomposed+"]\n"))
+		if _, err := os.Lstat(filepath.Join(dir, "packages", precomposed)); err != nil {
+			t.Skip("the file system distinguishes Unicode normalization")
+		}
+		if err := ValidateMarketplace(dir); err != nil {
+			t.Fatalf("a name that differs only in Unicode normalization was rejected: %v", err)
+		}
+	})
+}
+
+func TestMarketplaceDiagnosticsNameTheProblem(t *testing.T) {
+	dir := t.TempDir()
+	writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte("# packages come later\n"))
+	want := Problems{{"marketplace.yaml", "a YAML object is required"}}
+	if got := problemsOf(t, ValidateMarketplace(dir)); !slices.Equal(got, want) {
+		t.Fatalf("empty index = %q, want %q", got, want)
+	}
+	repositoryURL := commitMarketplace(t, dir)
+	for _, ref := range []string{"feature x", "release..1"} {
+		if _, err := FetchMarketplace(context.Background(), repositoryURL, ref, ""); err == nil || err.Error() != "invalid Git ref "+strconv.Quote(ref) {
+			t.Errorf("ref %q: %v", ref, err)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -249,6 +250,81 @@ func TestValidateAppAcceptsEscapedPackageDocuments(t *testing.T) {
 	problem := extract[apiError](t, f.request(f.client, true, http.MethodPost, "/apps/validate", body, "", http.StatusUnprocessableEntity))
 	if problem.Code != "INVALID_PACKAGE" {
 		t.Fatalf("unexpected problem for oversized YAML document: %q", problem.Code)
+	}
+}
+
+func TestWebShellIsRevalidatedAfterUpgrade(t *testing.T) {
+	f := newFixture(t)
+	web := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(web, "assets"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	shell := filepath.Join(web, "index.html")
+	writeShell := func(bundle string, modified time.Time) {
+		t.Helper()
+		if err := os.WriteFile(shell, []byte(`<script type="module" src="/assets/`+bundle+`"></script>`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(shell, modified, modified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(web, "assets", "index-new.js"), []byte("void 0"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// An old file lets browsers assume days of heuristic freshness without explicit caching rules.
+	built := time.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	writeShell("index-new.js", built)
+	f.stop()
+	f.config.WebDir = web
+	f.start()
+
+	get := func(path string, validators http.Header) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, f.http.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		maps.Copy(req.Header, validators)
+		res, err := f.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, string(body)
+	}
+	paths := []string{"/", "/instances/whoami"}
+	cached := make(map[string]http.Header)
+	for _, path := range paths {
+		res, _ := get(path, nil)
+		if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-cache" || res.Header.Get("ETag") == "" ||
+			res.Header.Get("Last-Modified") != "" {
+			t.Fatalf("GET %s = %d with Cache-Control %q, ETag %q and Last-Modified %q, want 200 with no-cache and only a content validator",
+				path, res.StatusCode, res.Header.Get("Cache-Control"), res.Header.Get("ETag"), res.Header.Get("Last-Modified"))
+		}
+		cached[path] = http.Header{"If-None-Match": {res.Header.Get("ETag")}}
+		if revalidated, _ := get(path, cached[path]); revalidated.StatusCode != http.StatusNotModified {
+			t.Fatalf("conditional GET %s = %d, want 304", path, revalidated.StatusCode)
+		}
+		// A shell cached from an earlier Server has only a modification time.
+		if res, _ := get(path, http.Header{"If-Modified-Since": {time.Now().UTC().Format(http.TimeFormat)}}); res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s validated by modification time = %d, want 200", path, res.StatusCode)
+		}
+	}
+	if res, _ := get("/assets/index-new.js", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("GET asset = %d, want 200", res.StatusCode)
+	}
+
+	// Moving to an older build serves a different shell with an older modification time.
+	writeShell("index-old.js", built.Add(-24*time.Hour))
+	for _, path := range paths {
+		if res, body := get(path, cached[path]); res.StatusCode != http.StatusOK || !strings.Contains(body, "index-old.js") {
+			t.Fatalf("conditional GET %s after the shell changed = %d, %q; want 200 with the new shell", path, res.StatusCode, body)
+		}
 	}
 }
 

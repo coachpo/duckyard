@@ -151,6 +151,11 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 			return Marketplace{}, fmt.Errorf("invalid Git ref %q", ref)
 		}
 		if _, err := git("check-ref-format", refName); err != nil {
+			// Exit status 1 rejects the name; others mean Git itself failed.
+			var rejected *exec.ExitError
+			if errors.As(err, &rejected) && rejected.ExitCode() == 1 {
+				return Marketplace{}, fmt.Errorf("invalid Git ref %q", ref)
+			}
 			return Marketplace{}, fmt.Errorf("check Git ref %q: %w", ref, err)
 		}
 	}
@@ -252,12 +257,40 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 // applies to a Git commit. It reads the working tree, so the result covers
 // uncommitted changes and files that Git ignores.
 func ValidateMarketplace(root string) error {
+	// Git matches tree entries byte for byte, while a case-insensitive file
+	// system also resolves other spellings. Report the spelling on disk when it
+	// differs only in case. Other differences, such as Unicode normalization,
+	// which Git on macOS precomposes, keep the file system's answer.
+	listings := make(map[string][]string)
+	caseVariant := func(dir, name string) (string, error) {
+		names, ok := listings[dir]
+		if !ok {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return "", err
+			}
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			listings[dir] = names
+		}
+		if slices.Contains(names, name) {
+			return "", nil
+		}
+		for _, listed := range names {
+			if strings.EqualFold(listed, name) {
+				return listed, nil
+			}
+		}
+		return "", nil
+	}
 	_, _, err := readMarketplace(func(name string) ([]byte, error) {
 		// Like a Git tree, parents must be real directories and the file a
 		// regular file; symbolic links are not followed.
 		path := root
 		parts := strings.Split(name, "/")
 		for i, part := range parts {
+			parent := path
 			path = filepath.Join(path, part)
 			info, err := os.Lstat(path)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -265,6 +298,11 @@ func ValidateMarketplace(root string) error {
 			}
 			if err != nil {
 				return nil, err
+			}
+			if variant, err := caseVariant(parent, part); err != nil {
+				return nil, err
+			} else if variant != "" {
+				return nil, Problem{name, fmt.Sprintf("not found; the directory has %q, and Git paths are case-sensitive", variant)}
 			}
 			last := i == len(parts)-1
 			if last && !info.Mode().IsRegular() || !last && !info.IsDir() {

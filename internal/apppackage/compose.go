@@ -126,14 +126,23 @@ func (p *Package) validateTemplate(checkPortDefaults bool) error {
 		return err
 	}
 
-	// Defaults must render successfully whenever the package can install without input.
+	// Defaults must render successfully whenever the package can install
+	// without other input. Secrets only reach environment values, so a
+	// placeholder for a required one cannot change ports or the probe.
+	input := make(map[string]any)
 	for _, field := range p.Manifest.Spec.Config {
-		if field.Required && field.Default == nil {
+		if !field.Required || field.Default != nil {
+			continue
+		}
+		if !checkPortDefaults || !field.Sensitive() {
 			return nil
 		}
+		input[field.Key] = "placeholder"
 	}
-	_, err := p.Prepare(nil)
-	return err
+	if _, err := p.Prepare(input); err != nil {
+		return fmt.Errorf("default configuration: %w", err)
+	}
+	return nil
 }
 
 func (p *Package) validateService(service serviceTemplate, storageUsed map[string]bool) error {
@@ -338,6 +347,9 @@ func (p *Package) parsePort(raw string, checkDefaults bool) (portTemplate, error
 	}
 	if checkDefaults && field.Default != nil && !validHostBinding(field.Default.(string)) {
 		return portTemplate{}, fmt.Errorf("config %s default must be 127.0.0.1 or 0.0.0.0", field.Key)
+	}
+	if checkDefaults && slices.ContainsFunc(field.Options, func(option string) bool { return !validHostBinding(option) }) {
+		return portTemplate{}, fmt.Errorf("config %s options must be 127.0.0.1 or 0.0.0.0", field.Key)
 	}
 	for _, port := range parts {
 		field, err := p.checkReference(port)

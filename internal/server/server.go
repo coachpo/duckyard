@@ -1,15 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -286,7 +289,25 @@ func (s *Server) web(w http.ResponseWriter, r *http.Request) error {
 		http.FileServer(http.Dir(s.webDir)).ServeHTTP(w, r)
 		return nil
 	}
-	http.ServeFile(w, r, filepath.Join(s.webDir, "index.html"))
+	file, err := os.Open(filepath.Join(s.webDir, "index.html"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return issue(404, "NOT_FOUND", "The requested page was not found.")
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	shell, err := io.ReadAll(file)
+	if err != nil {
+		return err
+	}
+	// The shell names the content-hashed assets of its build. Without an explicit
+	// rule, browsers may reuse a cached shell for days after an upgrade. Only its
+	// content identifies it: a different build can have an older modification time.
+	sum := sha256.Sum256(shell)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(shell))
 	return nil
 }
 

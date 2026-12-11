@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,6 +201,118 @@ func TestCollectionResumesAfterLastSampledDeployment(t *testing.T) {
 			if report.DeploymentID != fmt.Sprintf("dep-%d", round*4+i) {
 				t.Fatalf("round %d sampled the wrong deployment: %s", round, report.DeploymentID)
 			}
+		}
+	}
+}
+
+// budgetRuntime fits one batch of container samples into each round. The batch
+// returns only once all of it has started, so it holds exactly the first jobs,
+// and it uses most of the round, so later samples start late and end with the
+// round's deadline, as an interrupted Docker command does.
+type budgetRuntime struct {
+	samplingRuntime
+	mu      sync.Mutex
+	calls   int
+	fit     int
+	started chan struct{}
+}
+
+func (r *budgetRuntime) containers(ctx context.Context, _, _ string, _ int64) ([]container, error) {
+	r.mu.Lock()
+	r.calls++
+	call := r.calls
+	if call == r.fit {
+		close(r.started)
+	}
+	r.mu.Unlock()
+	if call > r.fit {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	select {
+	case <-r.started:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	deadline, _ := ctx.Deadline()
+	select {
+	case <-time.After(time.Until(deadline) * 3 / 5):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return []container{{Service: "web", State: "running"}}, nil
+}
+
+func TestCollectionRetriesSamplesCutOffByTheBudget(t *testing.T) {
+	m := monitor{}
+	a := &agent{store: &journal{data: make(map[string]deploymentRecord)}}
+	for i := range 6 {
+		id := fmt.Sprintf("dep-%d", i)
+		a.store.data[id] = monitoredDeployment(id)
+	}
+	runtime := &budgetRuntime{fit: 4}
+	a.runtime = runtime
+	sampled := func() []string {
+		t.Helper()
+		runtime.calls, runtime.started = 0, make(chan struct{})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var ids []string
+		for _, report := range m.collect(ctx, t.Context(), a) {
+			ids = append(ids, report.DeploymentID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	if got := sampled(); !slices.Equal(got, []string{"dep-0", "dep-1", "dep-2", "dep-3"}) {
+		t.Fatalf("first round sampled %v", got)
+	}
+	if got := sampled(); !slices.Contains(got, "dep-4") || !slices.Contains(got, "dep-5") {
+		t.Fatalf("the next round cut off the same deployments again: sampled %v", got)
+	}
+}
+
+// stallingRuntime never finishes sampling the listed deployments within a round.
+type stallingRuntime struct {
+	samplingRuntime
+	stalled map[string]bool
+}
+
+func (r stallingRuntime) containers(ctx context.Context, dir, _ string, _ int64) ([]container, error) {
+	if r.stalled[filepath.Base(dir)] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return []container{{Service: "web", State: "running"}}, nil
+}
+
+func TestCollectionKeepsSamplingWhileSomeDeploymentsNeverFinish(t *testing.T) {
+	m := monitor{}
+	a := &agent{store: &journal{data: make(map[string]deploymentRecord)}}
+	stalled := make(map[string]bool)
+	for i := range 8 {
+		id := fmt.Sprintf("dep-%d", i)
+		a.store.data[id] = monitoredDeployment(id)
+		stalled[id] = i < 4
+	}
+	a.runtime = stallingRuntime{stalled: stalled}
+	sampled := func() []string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var ids []string
+		for _, report := range m.collect(ctx, t.Context(), a) {
+			ids = append(ids, report.DeploymentID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	if got := sampled(); len(got) != 0 {
+		t.Fatalf("the first round should spend its budget on the stalled deployments, sampled %v", got)
+	}
+	for round := 2; round <= 4; round++ {
+		if got := sampled(); !slices.Equal(got, []string{"dep-4", "dep-5", "dep-6", "dep-7"}) {
+			t.Fatalf("round %d sampled %v; stalled deployments must not hold every worker", round, got)
 		}
 	}
 }

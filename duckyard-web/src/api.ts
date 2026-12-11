@@ -184,12 +184,14 @@ export async function api<T>(path: string, options: RequestInit = {}, decode?: R
     cache: 'no-store',
   })
   if (!response.ok) {
-    const problem = await response.json().catch(() => ({}))
+    const body: unknown = await response.json().catch(() => undefined)
+    const problem: { code?: string; detail?: string; title?: string } = body && typeof body === 'object' ? body : {}
     if (response.status === 401 && path !== '/session'
       && requestSession === sessionRevision && !options.signal?.aborted) {
       window.dispatchEvent(new Event('duckyard:sign-in-required'))
     }
-    throw new APIError(response.status, problem.code, problem.detail || problem.title || response.statusText)
+    // A proxy's own error page carries no problem details, and HTTP/2 has no status text.
+    throw new APIError(response.status, problem.code, problem.detail || problem.title || `The request failed with HTTP ${response.status}.`)
   }
   // A reply to a request sent with the previous session cannot invalidate a new sign-in.
   if (path === '/session' && options.method === 'POST') sessionRevision++

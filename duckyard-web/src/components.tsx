@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowLeft, ChevronRight, CircleHelp, RotateCw, X } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { ClipboardEvent, FormEvent, ReactNode } from 'react'
+import type { ClipboardEvent, FormEvent, ReactNode, RefObject } from 'react'
 import { bytes, hostPorts, key, missing, title, useQuery } from './api'
 import type { Instance, Resources } from './api'
 import { ConfigTextHistory, configInputValue, configTextForTextarea, decodeConfigResponse, isSecret, replaceConfigText } from './config'
@@ -297,11 +297,12 @@ export function ResourceView({ resources, host = false }: { resources: Resources
   )
 }
 
-export function Panel({ heading, action, children, className = '' }: {
+export function Panel({ heading, action, children, className = '', headingRef }: {
   heading: string; action?: ReactNode; children: ReactNode; className?: string
+  headingRef?: RefObject<HTMLHeadingElement | null>
 }) {
   return <section className={`panel ${className}`}>
-    <div className="panel-heading"><h2>{heading}</h2>{action}</div>
+    <div className="panel-heading"><h2 ref={headingRef} tabIndex={headingRef ? -1 : undefined}>{heading}</h2>{action}</div>
     {children}
   </section>
 }

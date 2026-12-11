@@ -33,6 +33,14 @@ function operationHref(operationId: string, instanceId: string) {
   return `#/operations/${key(operationId)}?${new URLSearchParams({ instance: instanceId })}`
 }
 
+// A trigger that becomes disabled or unmounted drops keyboard focus to the page,
+// or in WebKit to the main region. Move it only then, so focus the
+// administrator moved stays put.
+function focusLost() {
+  const current = document.activeElement
+  return !current || current === document.body || current.matches('main, :disabled')
+}
+
 function hasConfigDraft(draft?: ConfigDraft) {
   return draft && (draft.reenterSecrets || Object.keys(draft.config).length > 0)
 }
@@ -50,6 +58,9 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
   const keepEditsButton = useRef<HTMLButtonElement>(null)
   const configHeading = useRef<HTMLHeadingElement>(null)
   const focusConfiguration = useRef(false)
+  const operationHeading = useRef<HTMLHeadingElement>(null)
+  const [operationFocus, setOperationFocus] = useState(0)
+  const refocus = useRef<HTMLElement>(undefined)
   const [working, setWorking] = useState(false)
   const [actionError, setActionError] = useState<string>()
   const [confirmRemoval, setConfirmRemoval] = useState(false)
@@ -88,6 +99,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
   function queued(accepted: Accepted) {
     setSubmitted({ id: accepted.operationId, previousID: instance?.operationId })
     setSection((current) => current === 'terminal' ? current : 'overview')
+    setOperationFocus((request) => request + 1)
     query.retry()
   }
 
@@ -156,6 +168,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
   }, [section, recoveryToLoad])
 
   async function action(kind: 'start' | 'stop' | 'restart' | 'uninstall') {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
     setActionError(undefined)
     setWorking(true)
     try {
@@ -166,10 +179,24 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
       queued(accepted)
     } catch (failure) {
       setActionError(failure instanceof Error ? failure.message : 'The operation could not be queued.')
+      // Disabling the trigger during the request dropped its focus.
+      refocus.current = trigger
     } finally {
       setWorking(false)
     }
   }
+
+  // Each accepted request moves focus once, after its section change commits.
+  useLayoutEffect(() => {
+    if (operationFocus && section === 'overview' && focusLost()) operationHeading.current?.focus()
+  }, [operationFocus])
+
+  useLayoutEffect(() => {
+    const element = refocus.current
+    if (working || !element) return
+    refocus.current = undefined
+    if (element.isConnected && !element.matches(':disabled') && focusLost()) element.focus()
+  }, [working])
 
   return <>
     <Header heading={instance?.id ?? 'Application'} back={['#/apps', 'Applications']}
@@ -193,7 +220,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
         <DeploymentTrace instance={instance} operation={operation.data} operationStatus={operationStatus} host={host} stale={stale} />
         {operation.error && <Notice retry={operation.retry}>Could not load operation details. {operation.error}</Notice>}
         {operationID && <OperationPanel id={operationID} operation={operation.data} status={operationStatus}
-          host={hostStatusUnavailable ? undefined : host} instanceId={id} />}
+          host={hostStatusUnavailable ? undefined : host} instanceId={id} headingRef={operationHeading} />}
         {historicalDetails.error && <Notice retry={historicalDetails.retry}>Could not load the configuration operation details. {historicalDetails.error}</Notice>}
         {failedRecovery && !removing && <div className="instance-footer">
           {historicalRecovery && <DetailLink href={operationHref(historicalRecovery.operationId, id)}>View failed configuration operation</DetailLink>}
@@ -334,6 +361,7 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
   const [error, setError] = useState<string>()
   const [rejectedRevision, setRejectedRevision] = useState<number>()
   const applyButton = useRef<HTMLButtonElement>(null)
+  const refocus = useRef<'apply' | 'heading'>(undefined)
   const base = instance.config ?? {}
   const patch = configPatch(draft?.config ?? {}, base, fields)
   const changed = Object.keys(patch).length > 0
@@ -381,13 +409,24 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
       if (failure instanceof APIError && failure.code === 'REVISION_CONFLICT') {
         setRejectedRevision(revision)
         refreshInstance()
+        // Apply stays disabled until the edits are kept on the new revision.
+        refocus.current = 'heading'
       } else {
         setError(failure instanceof Error ? failure.message : 'Configuration could not be queued.')
+        refocus.current = 'apply'
       }
     } finally {
       setWorking(false)
     }
   }
+
+  // The disabled button lost focus while the request ran.
+  useLayoutEffect(() => {
+    const target = refocus.current
+    if (working || !target) return
+    refocus.current = undefined
+    if (focusLost()) (target === 'apply' ? applyButton : heading).current?.focus()
+  }, [working, heading])
 
   return <section className="settings-region" aria-label="Application configuration">
     <div><h2 ref={heading} tabIndex={-1}>Deployment configuration</h2><p>Revision {instance.revision}</p>
@@ -464,8 +503,9 @@ function queuedReason(host: Host) {
   }
 }
 
-function OperationPanel({ id, operation, status, host, instanceId }: {
+function OperationPanel({ id, operation, status, host, instanceId, headingRef }: {
   id: string; operation?: Operation; status?: string; host?: Host; instanceId?: string
+  headingRef?: RefObject<HTMLHeadingElement | null>
 }) {
   const events = useQuery<OperationEvent[] | null>(`/operations/${key(id)}/events`, terminalStatus(status) ? 0 : 1600)
   const history = events.data ?? []
@@ -473,7 +513,7 @@ function OperationPanel({ id, operation, status, host, instanceId }: {
   const failure = operation?.failure ?? history.at(-1)?.failure
   const reason = status === 'queued' && host ? queuedReason(host) : undefined
   const genericWait = status === 'queued' && !reason && !visible.some((event) => event.phase === 'queued' && event.message)
-  return <Panel heading={instanceId ? 'Latest operation' : 'Operation events'} className="operation-panel"
+  return <Panel heading={instanceId ? 'Latest operation' : 'Operation events'} className="operation-panel" headingRef={headingRef}
     action={instanceId && <DetailLink href={operationHref(id, instanceId)}>View operation</DetailLink>}>
     {operation && <div className="operation-summary">
       <Activity size={16} /><strong>{title(operation.type)}</strong><Status value={status} />

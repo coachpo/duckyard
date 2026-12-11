@@ -28,13 +28,13 @@ duckyard-server validate .
 
 没有本地二进制时，可以用 [Server 镜像](operations.md#docker-compose)检查：`docker run --rm -v "$PWD:/repo:ro" ghcr.io/coachpo/duckyard-server:edge validate /repo`。
 
-命令按导入时的规则逐个检查索引列出的包，列出全部问题。参数可以是仓库目录或其中的 `marketplace.yaml`，`--json` 输出 `valid` 和 `problems`（每项含 `path`、`message`）。退出码 `0` 表示通过，`1` 表示有问题，`2` 表示无法检查，此时 stdout 无输出。命令读取工作区，未提交的改动也会被检查，而 Server 导入的是推送后的 commit。
+命令按导入时的规则逐个检查索引列出的包，列出全部问题。参数可以是仓库目录或其中的 `marketplace.yaml`，`--json` 输出 `valid` 和 `problems`（每项含 `path`、`message`）。退出码 `0` 表示通过，`1` 表示有问题，`2` 表示无法检查，此时 stdout 无输出。命令读取工作区，未提交的改动也会被检查，而 Server 导入的是推送后的 commit。路径的大小写须与索引一致；在 macOS 上只改大小写的重命名要用 `git mv`，否则 Git 不会记录。
 
 ## 受控 Compose
 
 包只能引用已声明的配置与存储，不依赖 Host 上的项目 `.env`，也不能要求特权或任意宿主机挂载。只把 Secret 用作服务环境值。需要可重复拉取同一镜像内容时使用 digest。省略 `command` 沿用镜像默认命令，显式的 `command: []` 会清除默认命令。
 
-同一部署内的服务不能发布相同的宿主机端口与协议组合。HTTP 健康探测必须能唯一选中一个已发布的 TCP 端口，可由 ingress 补齐服务和目标端口。Agent 从 Host 的回环地址发起 GET，收到 2xx 才算成功。容器内的 Docker 健康检查可以另行声明，其非零时长至少为 1ms。包校验通过后，具体实例配置仍可能导致端口冲突或探测目标不唯一。宿主机端口应做成配置字段，方便管理员避开同一 Host 上已占用的端口。[跨文件引用、端口和探测规则](../internal/apppackage/compose.go) · [Host 端口保留](api/host-ports.md)
+同一部署内的服务不能发布相同的宿主机端口与协议组合。HTTP 健康探测必须能唯一选中一个已发布的 TCP 端口，可由 ingress 补齐服务和目标端口。Agent 从 Host 的回环地址发起 GET，收到 2xx 才算成功。容器内的 Docker 健康检查可以另行声明，其非零时长至少为 1ms。Compose 应用变更后，常驻服务须在约 50 秒内全部运行、Docker 健康状态离开 `starting` 并通过 HTTP 探测，否则操作以 `HEALTH_CHECK_FAILED` 结束；镜像拉取、依赖等待和 Compose 操作共用 12 分钟。只声明 `test` 的健康检查沿用 Docker 默认的 30 秒间隔，应用在首次检查时尚未就绪就要等下一次检查，容易超出期限，应把 `interval` 设为数秒。没有 HTTP 探测和 Docker 健康检查时，常驻服务一进入运行态就算就绪，启动后不久才退出的应用不会让操作失败。除 Secret 以外的必填字段都有默认值时，校验会用默认配置渲染一次部署（必填的 Secret 以占位值代替），默认值之间的端口冲突或探测歧义因此在发布前即可发现；通过校验后，具体实例配置仍可能导致端口冲突或探测目标不唯一。监听地址可引用字符串或枚举字段，枚举的每个选项都必须是 `127.0.0.1` 或 `0.0.0.0`。宿主机端口应做成配置字段，方便管理员避开同一 Host 上已占用的端口。[跨文件引用、端口和探测规则](../internal/apppackage/compose.go) · [验证期限](../internal/agent/operations.go) · [Host 端口保留](api/host-ports.md)
 
 存储声明与 Compose 挂载的源和容器内目标必须匹配。存储变量后缀取大写 ID，连字符换成下划线。ID 为 `data` 时也接受 `${HOMELAB_DATA_DIR}`。安装失败和卸载都会保留声明式数据。安装同包的新实例时可显式沿用同一 Host 上已卸载实例的数据。相同存储 ID 沿用原目录，新增 ID 创建空目录，旧包独有的目录随数据移入但不会挂载。`backup` 只标记备份意图。权限和数据目录见[状态与重启](operations.md#状态与重启)。
 

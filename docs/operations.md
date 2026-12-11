@@ -38,7 +38,7 @@ Web 只显示归类后的 Git 诊断，不转发 Git 的原始输出，因为其
 
 | 诊断 | 检查 |
 | --- | --- |
-| `the repository does not have Git ref …`、`the repository does not have the requested ref` | ref 的拼写。分支和标签同名时填写完整 ref。 |
+| `the repository does not have Git ref …`、`the repository does not have the requested ref`、`invalid Git ref …` | ref 的拼写。分支和标签同名时填写完整 ref。 |
 | `the repository did not serve the requested commit` | 远端须允许按 commit 拉取，例如 `uploadpack.allowReachableSHA1InWant`。否则改填分支或标签。 |
 | `Git authentication or authorization failed …` | HTTPS 检查专用配置中的 credential helper 和凭据权限。SSH 检查 Server 使用的密钥，以及它是否无口令或已加载到 agent。 |
 | `Git could not verify the HTTPS certificate` | Server 信任的 CA。私有 CA 可在专用配置中用 `http.<url>.sslCAInfo` 指定。 |
@@ -204,18 +204,19 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | Host 为 `offline` | 比较 `lastSeen` 与离线阈值。通过 `systemctl status duckyard-agent` 和 `journalctl -u duckyard-agent` 检查进程、Server 地址、CA 和连接。 |
 | Host 为 `online` 但 Docker `not_ready` | 查看 Host 的 `runtimeDetail`。用 `docker compose version` 和 `docker info` 核对插件和 Engine，同时检查 Agent 服务用户是否可访问配置的 socket，插件是否安装在系统目录。 |
 | 一直排队 | 检查指定 Host 的连接和 Docker 状态。已排队的任务等待原 Host 恢复。若安装请求被拒，另查 Host 是否处于维护状态。 |
-| 任务失败 | 查看 Operation 的错误码、事件和应用日志。用实例的 Compose Project 筛选 `docker ps --all`，核对实际容器。 |
+| 任务失败 | 查看 Operation 的错误码、`failure`、事件和应用日志。用实例的 Compose Project 筛选 `docker ps --all`，核对实际容器。 |
 | 镜像拉取失败（`IMAGE_PULL_FAILED`） | 在 Operation 中核对 `pulling_images` 阶段的诊断以及记录的服务名（如有）。到目标 Host 检查包的镜像引用、Agent 服务用户及其 Docker 配置和镜像仓库访问权限。Git 来源访问在 [Server 的 Marketplace 配置](#marketplace-来源)中单独验证。[Agent 使用的 Docker 配置](../internal/agent/agent.go) |
 | 端口冲突（`PORT_CONFLICT`） | 提交时返回 `409` 表示端口被同一 Host 上 `detail` 所指的实例保留。可换一个端口，或先卸载该实例。停止实例后端口仍保留。Operation 以此失败表示 Docker 未能绑定端口，可在目标 Host 用 `ss -ltnup` 和 `docker ps` 核对实际占用。解决占用后，失败安装用原实例 Start 重试，失败的配置更新按当前修订号重新提交。Host 详情列出各实例当前 Release 的绑定。 |
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。提交时被拒绝的安装可缩小配置或包后重提。实例已受理时，可按当前修订号提交更小的可修改配置。若需换包版本，先卸载再用新 ID 安装。刚卸载的实例有可沿用的数据时，可将它选为来源。 |
+| `UNINSTALL_INCOMPLETE` | 包的服务已移除，但项目下仍有 Compose 不管理的容器，例如手工 `docker compose run` 留下的一次性容器。到目标 Host 用 `docker ps --all --filter label=com.docker.compose.project=<composeProject>` 找到它们，确认不再需要后删除，再向原实例发送 DELETE。 |
 | `INHERITED_DATA_MISSING` | 到目标 Host 查看 Agent 日志中的部署 ID，按[数据位置](#状态与重启)核对候选目录，恢复数据目录访问。对安装失败的实例执行 Start。 |
 | `INHERITED_DATA_UNMOVABLE` | 到目标 Host 查看 Agent 日志中的文件系统、挂载或移动错误。按[挂载要求](#状态与重启)检查源和目标是否在同一受支持的挂载上，并确认数据目录可见。对安装失败的实例执行 Start。 |
 
-- **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
+- **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。验证失败时，清理前看到的服务和原因，以及可用的退出码和诊断（容器错误或日志末尾），保留在操作的 `failure` 中。修复端口冲突、Docker 故障或应用自身的问题后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
 - **托管启动失败。** 查看实例的 `services` 和操作的 `failure`，核对服务、阶段、原因、退出码或诊断。Agent 保留初始化状态和容器诊断。排除原因后在原实例执行 Start，继续未完成的任务。对照[依赖与初始化](app-package.md#依赖与初始化)区分 Start、Restart 和中断恢复。
-- **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，用 **Continue editing failed configuration** 恢复本次会话中的失败草稿，或按当前修订号通过 API 重提配置。如果草稿基于较旧的修订，先对照改过的非敏感字段旁的当前值，再选择 **Keep edits on revision …**；此操作不会提交，复核后再选择 **Apply configuration**。失败草稿不保存 Secret 值，需要时重新输入。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
-- **卸载失败。** 可再次向原实例发送 DELETE。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
+- **修改配置失败。** Agent 会尝试恢复先前部署。修改前部署已不健康时，恢复以当时的状态为准，操作保留候选配置的失败原因：服务未全部运行或 Docker 健康检查未通过时，只要求原先运行的服务重新运行；只有健康探测失败时，不再要求探测通过。普通包恢复时仍会重新启动全部服务，原本未运行的服务若无法启动（例如端口被其他进程占用），操作仍报告 `ROLLBACK_FAILED`。排除原因后，用 **Continue editing failed configuration** 恢复本次会话中的失败草稿，或按当前修订号通过 API 重提配置。如果草稿基于较旧的修订，先对照改过的非敏感字段旁的当前值，再选择 **Keep edits on revision …**；此操作不会提交，复核后再选择 **Apply configuration**。失败草稿不保存 Secret 值，需要时重新输入。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
+- **卸载失败。** 排除原因后，再次向原实例发送 DELETE。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
 
 ## 实例终端排障
 

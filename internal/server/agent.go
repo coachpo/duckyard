@@ -276,6 +276,7 @@ var taskErrors = map[string]string{
 	"IMAGE_PULL_FAILED":        "The Agent could not pull a pinned image.",
 	"COMPOSE_FAILED":           "Docker Compose could not complete the operation.",
 	"HEALTH_CHECK_FAILED":      "The application did not become healthy.",
+	"UNINSTALL_INCOMPLETE":     "Containers remain in the instance's Compose project after removal.",
 	"RESTART_UNCERTAIN":        "The Agent could not verify whether the interrupted restart completed.",
 	"ROLLBACK_FAILED":          "The Agent could not recover the deployment after the failed change.",
 }

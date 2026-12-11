@@ -5,9 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"duckyard/internal/apppackage"
 	"duckyard/internal/model"
@@ -710,6 +717,128 @@ func TestManagedConfigRollbackRestoresPreviouslyRunningUnhealthyDeployment(t *te
 	if serviceReportFor(t, result.Report, "client").State != "running" || serviceReportFor(t, result.Report, "db").Health != "unhealthy" ||
 		docker.running["migrate"].ID != migrationID {
 		t.Fatalf("rollback did not restore the former running state and preserve initialization: %+v", result.Report)
+	}
+}
+
+func TestManagedConfigRollbackKeepsOriginalFailureWhenProbeWasFailing(t *testing.T) {
+	a, docker, install := testStartup(t)
+	docker.readyChecks = 1
+	docker.applyGeneration = make(map[string]int64)
+	var status atomic.Int32
+	status.Store(http.StatusNoContent)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(int(status.Load())) }))
+	t.Cleanup(server.Close)
+	address := server.Listener.Addr().(*net.TCPAddr)
+	app := install.Plan.Compose.Services["web"]
+	app.Ports = []apppackage.Port{{Host: address.IP.String(), Published: address.Port, Target: 80, Protocol: "tcp"}}
+	install.Plan.Compose.Services["web"] = app
+	install.Plan.Health = &apppackage.Probe{Service: "web", Host: address.IP.String(), Port: address.Port, Path: "/", IntervalSeconds: 30, TimeoutSeconds: 5}
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install failed: %q", result.ErrorCode)
+	}
+	// Docker still reports every resident as ready, but the application stopped answering.
+	status.Store(http.StatusServiceUnavailable)
+	shortVerification(t)
+
+	update := install
+	update.OperationID, update.Type, update.Deployment.Generation = "op_config", "apply_config", 2
+	update.Plan.Compose.Services = maps.Clone(install.Plan.Compose.Services)
+	docker.failUp = func(service string, generation int64) error {
+		if service == "web" && generation == 2 {
+			return dockerError{diagnostic: "candidate service could not start"}
+		}
+		return nil
+	}
+	// The startup fake rejects starting web before the restored database is healthy again.
+	result := runTask(t, a, update)
+	if result.ErrorCode != "COMPOSE_FAILED" || result.Failure == nil || result.Failure.Service != "web" || docker.applyGeneration["web"] != 1 {
+		t.Fatalf("rollback did not keep the original failure: code=%q failure=%+v web generation=%d", result.ErrorCode, result.Failure, docker.applyGeneration["web"])
+	}
+	if serviceReportFor(t, result.Report, "web").State != "running" || serviceReportFor(t, result.Report, "db").Health != "healthy" {
+		t.Fatalf("rollback did not restore the previous residents in order: %+v", result.Report)
+	}
+}
+
+func TestHealthBaselineKeepsTheFullCheckForSlowProbes(t *testing.T) {
+	saved := baselineProbeLimit
+	baselineProbeLimit = 100 * time.Millisecond
+	t.Cleanup(func() { baselineProbeLimit = saved })
+	probe := func(handler http.HandlerFunc) *apppackage.Probe {
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		address := server.Listener.Addr().(*net.TCPAddr)
+		return &apppackage.Probe{Host: address.IP.String(), Port: address.Port, Path: "/", IntervalSeconds: 30, TimeoutSeconds: 10}
+	}
+	// The package allows 10 s, so an answer slower than the baseline bound is not a failure.
+	slow := probe(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	if !probeBaseline(t.Context(), slow) {
+		t.Fatal("a probe cut short by the baseline bound relaxed the rollback check")
+	}
+	failing := probe(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	if probeBaseline(t.Context(), failing) {
+		t.Fatal("a failing probe was taken as healthy")
+	}
+}
+
+func TestFailedServiceNamesTheFailingPrerequisiteFirst(t *testing.T) {
+	exit := 1
+	plan := apppackage.Plan{Compose: apppackage.Composition{Services: map[string]apppackage.Service{
+		"app": {DependsOn: apppackage.Dependencies{"db": {Condition: apppackage.ServiceStarted}}},
+		"db":  {},
+	}}}
+	report := &model.InstanceReport{Services: []model.ServiceReport{
+		{Service: "app", State: "restarting", ExitCode: &exit},
+		{Service: "db", State: "restarting", ExitCode: &exit},
+	}}
+	if failure := failedService(report, &recipe{Plan: plan}); failure == nil || failure.detail.Service != "db" {
+		t.Fatalf("failure = %+v, want the database that app depends on", failure)
+	}
+}
+
+func TestFailureDiagnosticKeepsTheOrderTheServiceWrote(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	id := strings.Repeat("c", 64)
+	// Without Docker timestamps, the tail would be ordered by the application's own
+	// stamps and an unstamped panic would move ahead of the lines before it.
+	fakeDocker := `#!/bin/sh
+shift 4
+case "$*" in
+  *' ps --all --no-trunc --format '*)
+    printf '%s\n' '{"ID":"` + id + `","Name":"dy-test-web-1","Service":"web","State":"restarting","Health":"","OneOff":"False","ExitCode":1,"Publishers":[]}' ;;
+  *' logs --no-color --timestamps --tail 6 web')
+    printf '%s\n' 'web-1  | 2026-12-11T10:00:00.000000001Z 2026-12-11T09:59:59Z INFO starting' \
+      'web-1  | 2026-12-11T10:00:00.000000002Z 2026-12-11T09:59:59.5Z ERROR cannot open the database' \
+      'web-1  | 2026-12-11T10:00:00.000000003Z panic: no database' ;;
+  *' logs --no-color --tail 6 web')
+    printf '%s\n' 'web-1  | 2026-12-11T09:59:59Z INFO starting' 'web-1  | 2026-12-11T09:59:59.5Z ERROR cannot open the database' \
+      'web-1  | panic: no database' ;;
+  'container inspect --format {{json .State.Error}} '*) printf '""\n' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDocker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	a := &agent{runtime: docker{socket: filepath.Join(dir, "unused.sock"), config: dir, lock: lock}}
+	record := deploymentRecord{Deployment: model.Deployment{ComposeProject: "dy-test"}}
+	candidate := &recipe{Generation: 1, Plan: apppackage.Plan{Compose: apppackage.Composition{Services: map[string]apppackage.Service{"web": {}}}}}
+	failure := &model.OperationFailure{Service: "web"}
+	a.captureFailureDiagnostic(t.Context(), dir, record, candidate, failure)
+	starting, failed, panicked := strings.Index(failure.Diagnostic, "INFO starting"), strings.Index(failure.Diagnostic, "ERROR cannot open"), strings.Index(failure.Diagnostic, "panic:")
+	if starting < 0 || !(starting < failed && failed < panicked) {
+		t.Fatalf("diagnostic reordered the service output: %q", failure.Diagnostic)
 	}
 }
 

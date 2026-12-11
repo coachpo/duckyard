@@ -96,6 +96,8 @@ function deferred() {
 }
 
 const isFocused = (locator) => locator.evaluate((element) => element === document.activeElement)
+// Safari's default Tab order on macOS skips buttons and links; Option+Tab includes them.
+const tabKey = () => browser.browserType() === webkit && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab'
 
 browserTest('terminal uses the selected running service in a degraded instance and starts a fresh shell on reconnect', async ({ page, open, handlers }) => {
   if (browser.browserType() === chromium) await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
@@ -165,16 +167,21 @@ browserTest('terminal uses the selected running service in a degraded instance a
   const input = page.locator('.xterm-helper-textarea')
   assert.equal(await isFocused(input), true)
   await page.keyboard.press('x')
-  await page.evaluate(() => {
-    window.addEventListener('keydown', (event) => {
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      window.clipboardWritten = navigator.clipboard.writeText('paste-ä')
-    }, { capture: true, once: true })
-  })
-  await page.keyboard.press('F2')
-  await page.evaluate(() => window.clipboardWritten)
-  await page.keyboard.press('ControlOrMeta+v')
+  if (process.platform === 'darwin') {
+    await page.evaluate(() => {
+      window.addEventListener('keydown', (event) => {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        window.clipboardWritten = navigator.clipboard.writeText('paste-ä')
+      }, { capture: true, once: true })
+    })
+    await page.keyboard.press('F2')
+    await page.evaluate(() => window.clipboardWritten)
+    await page.keyboard.press('ControlOrMeta+v')
+  } else {
+    // xterm sends Ctrl+V to the shell as ^V, and only Cmd+V pastes, so type the text elsewhere.
+    await page.keyboard.insertText('paste-ä')
+  }
   await page.keyboard.press('Control+c')
   assert.equal(await received.promise, 'xpaste-ä\x03')
   await page.setViewportSize({ width: 750, height: 840 })
@@ -320,10 +327,10 @@ browserTest('shell controls fit a narrow screen and return keyboard focus after 
   const connect = page.getByRole('button', { name: 'Connect', exact: true })
   await container.selectOption(longTarget.id)
   await container.focus()
-  await page.keyboard.press('Tab')
+  await page.keyboard.press(tabKey())
   assert.equal(await isFocused(shell), true)
   await shell.selectOption('ash')
-  await page.keyboard.press('Tab')
+  await page.keyboard.press(tabKey())
   assert.equal(await isFocused(connect), true)
   await page.evaluate(() => document.fonts.ready)
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
@@ -355,7 +362,7 @@ browserTest('Escape and Cancel restore focus to the dialog opener', async ({ pag
 
 browserTest('mobile navigation moves focus to the new page and the selected page', async ({ page, open }) => {
   await open('apps')
-  const tab = browser.browserType() === webkit && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab'
+  const tab = tabKey()
   for (const name of ['Catalog', 'Catalog']) {
     await page.getByRole('button', { name: 'Open navigation' }).press('Enter')
     await page.keyboard.press(tab)
@@ -531,6 +538,133 @@ browserTest('a running instance can be started again after configuration rollbac
   assert.equal(await start.isEnabled(), true)
   await start.click()
   assert.deepEqual(await posted.promise, { action: 'start' })
+})
+
+const focusedText = (page, text) => page.waitForFunction((expected) => document.activeElement?.textContent?.trim() === expected, text)
+
+browserTest('instance actions keep keyboard focus when rejected and move it to the queued operation', async ({ page, open, handlers }) => {
+  let latest = instance
+  const queuedOperation = (id, type) => {
+    latest = { ...instance, operationId: id, operationStatus: 'succeeded', desiredState: type === 'uninstall' ? 'uninstalled' : 'running' }
+    handlers.set(`GET /operations/${id}`, (route) => route.fulfill({ json: { ...operation, id, type } }))
+    handlers.set(`GET /operations/${id}/events`, (route) => route.fulfill({ json: [] }))
+    return { status: 202, json: { operationId: id, instanceId: instance.id, status: 'queued' } }
+  }
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: latest }))
+  let release = deferred()
+  let accept = false
+  handlers.set(`POST /instances/${instance.id}/actions`, async (route) => {
+    if (accept) return route.fulfill(queuedOperation('op_2', 'restart'))
+    await release.promise
+    return route.fulfill({ status: 503, json: { detail: 'The Server is restarting.' } })
+  })
+  handlers.set(`DELETE /instances/${instance.id}`, (route) => route.fulfill(queuedOperation('op_3', 'uninstall')))
+  await open(`instances/${instance.id}`)
+  const restart = page.getByRole('button', { name: 'Restart', exact: true })
+  const rejected = page.getByRole('alert').filter({ hasText: 'The Server is restarting.' })
+  await restart.focus()
+  await page.keyboard.press('Enter')
+  await page.waitForFunction((button) => button.disabled, await restart.elementHandle())
+  release.resolve()
+  await rejected.waitFor()
+  await focusedText(page, 'Restart')
+
+  // Focus the administrator moves while the request runs stays where they put it.
+  release = deferred()
+  await page.keyboard.press('Enter')
+  await page.waitForFunction((button) => button.disabled, await restart.elementHandle())
+  const logs = page.getByRole('button', { name: 'Logs', exact: true })
+  await logs.focus()
+  release.resolve()
+  await page.waitForFunction((button) => !button.disabled, await restart.elementHandle())
+  assert.equal(await isFocused(logs), true)
+
+  accept = true
+  await restart.focus()
+  await page.keyboard.press('Enter')
+  await focusedText(page, 'Latest operation')
+  assert.equal(await isFocused(page.getByRole('heading', { name: 'Latest operation' })), true)
+
+  const uninstall = page.getByRole('button', { name: 'Uninstall app', exact: true })
+  await page.waitForFunction((button) => !button.disabled, await uninstall.elementHandle())
+  await uninstall.click()
+  await page.getByRole('button', { name: 'Uninstall application', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  await focusedText(page, 'Latest operation')
+})
+
+browserTest('an operation accepted while the terminal is open does not move focus later', async ({ page, open, handlers }) => {
+  let latest = instance
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: latest }))
+  handlers.set('GET /operations/op_2', (route) => route.fulfill({ json: { ...operation, id: 'op_2', type: 'restart' } }))
+  handlers.set('GET /operations/op_2/events', (route) => route.fulfill({ json: [] }))
+  const release = deferred()
+  handlers.set(`POST /instances/${instance.id}/actions`, async (route) => {
+    await release.promise
+    latest = { ...instance, operationId: 'op_2' }
+    return route.fulfill({ status: 202, json: { operationId: 'op_2', instanceId: instance.id, status: 'queued' } })
+  })
+  await open(`instances/${instance.id}`)
+  const restart = page.getByRole('button', { name: 'Restart', exact: true })
+  await restart.focus()
+  await page.keyboard.press('Enter')
+  await page.waitForFunction((button) => button.disabled, await restart.elementHandle())
+  await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+  const detail = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/operations/op_2'))
+  release.resolve()
+  await detail
+  const overview = page.getByRole('button', { name: 'Overview', exact: true })
+  await overview.focus()
+  await page.keyboard.press('Enter')
+  await page.getByRole('heading', { name: 'Latest operation' }).waitFor()
+  assert.equal(await isFocused(overview), true)
+})
+
+browserTest('configuration submissions keep keyboard focus when rejected and move it to the queued operation', async ({ page, open, handlers }) => {
+  let latest = instance
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: latest }))
+  let release = deferred()
+  let reply = 'port conflict'
+  handlers.set(`PATCH /instances/${instance.id}/config`, async (route) => {
+    if (reply === 'accept') {
+      latest = { ...latest, operationId: 'op_2', operationStatus: 'queued' }
+      handlers.set('GET /operations/op_2', (next) => next.fulfill({ json: { ...operation, id: 'op_2', type: 'apply_config', status: 'queued', phase: 'queued' } }))
+      handlers.set('GET /operations/op_2/events', (next) => next.fulfill({ json: [] }))
+      return route.fulfill({ status: 202, json: { operationId: 'op_2', instanceId: instance.id, status: 'queued' } })
+    }
+    await release.promise
+    if (reply === 'revision conflict') {
+      latest = { ...instance, revision: 2, config: { ...instance.config, COUNT: 2 } }
+      return route.fulfill({ status: 409, json: { code: 'REVISION_CONFLICT', detail: 'Reload the instance before saving changes.' } })
+    }
+    return route.fulfill({ status: 409, json: { code: 'PORT_CONFLICT', detail: 'Port 8081/tcp on this Host is reserved by instance other.' } })
+  })
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Title' }).fill('changed')
+  const apply = await page.getByRole('button', { name: 'Apply configuration' }).elementHandle()
+  await apply.focus()
+  await page.keyboard.press('Enter')
+  await page.waitForFunction((button) => button.disabled, apply)
+  release.resolve()
+  await page.getByRole('alert').filter({ hasText: 'reserved by instance other' }).waitFor()
+  await focusedText(page, 'Apply configuration')
+
+  // Apply stays disabled after a revision conflict, so focus returns to the editor.
+  reply = 'revision conflict'
+  release = deferred()
+  await page.keyboard.press('Enter')
+  await page.waitForFunction((button) => button.disabled, apply)
+  release.resolve()
+  await page.getByRole('button', { name: 'Keep edits on revision 2' }).waitFor()
+  await focusedText(page, 'Deployment configuration')
+
+  reply = 'accept'
+  await page.getByRole('button', { name: 'Keep edits on revision 2' }).click()
+  await focusedText(page, 'Apply configuration')
+  await page.keyboard.press('Enter')
+  await focusedText(page, 'Latest operation')
 })
 
 browserTest('instance and operation details show managed startup outcomes', async ({ page, open, handlers }) => {
@@ -1421,6 +1555,37 @@ browserTest('a late unauthorized reply from before sign-in does not close the ne
   await password.waitFor()
 })
 
+browserTest('errors from a proxy without problem details still explain the failure', async ({ page, open }) => {
+  // HTTP/2 responses carry no status text, and route.fulfill always sends one.
+  await page.addInitScript((initial) => {
+    const fetch = window.fetch
+    window.failingRequests = new Set(initial)
+    window.fetch = (input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (window.failingRequests.has(`${method} ${new URL(input, location.href).pathname}`)) {
+        return Promise.resolve(new Response('<html><body>Bad gateway</body></html>', {
+          status: 502, statusText: '', headers: { 'Content-Type': 'text/html' },
+        }))
+      }
+      return fetch(input, init)
+    }
+  }, ['GET /api/v1/session'])
+  const failing = (requests) => page.evaluate((list) => { window.failingRequests = new Set(list) }, requests)
+  const message = 'The request failed with HTTP 502.'
+
+  await open('apps')
+  await page.getByRole('alert').filter({ hasText: message }).waitFor()
+  await failing(['GET /api/v1/instances'])
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await page.getByRole('heading', { name: 'Applications' }).waitFor()
+  await page.getByRole('alert').filter({ hasText: message }).waitFor()
+
+  await failing([`POST /api/v1/instances/${instance.id}/actions`])
+  await page.evaluate((id) => { location.hash = `#/instances/${id}` }, instance.id)
+  await page.getByRole('button', { name: 'Restart', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: message }).waitFor()
+})
+
 browserTest('a failed copy replaces earlier enrollment token success feedback', async ({ page, open, handlers }) => {
   await page.addInitScript(() => {
     let attempts = 0
@@ -1608,6 +1773,44 @@ browserTest('installation requires review when the same Git package version move
     hostId: host.id, instanceId: 'git-review', config: { TITLE: 'preserve this', MODE: 'updated' },
   })
   assert.notEqual(posts[0].key, posts[1].key)
+})
+
+browserTest('installation retries after a lost or unavailable reply reuse the idempotency key until an input changes', async ({ page, open, handlers }) => {
+  const unavailable = 'The Server is temporarily unavailable.'
+  const replies = [
+    (route) => route.fulfill({ status: 503, json: { detail: unavailable } }),
+    (route) => route.abort('connectionreset'),
+    (route) => route.fulfill({ status: 503, json: { detail: unavailable } }),
+    (route) => route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } }),
+  ]
+  const posts = []
+  handlers.set('POST /instances', (route) => {
+    posts.push({ body: route.request().postDataJSON(), key: route.request().headers()['idempotency-key'] })
+    return replies[posts.length - 1](route)
+  })
+
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog')
+  const titleField = install.getByRole('textbox', { name: 'Title', exact: true })
+  const submit = install.getByRole('button', { name: 'Install application' })
+  const unavailableAlert = install.getByRole('alert').filter({ hasText: unavailable })
+  await install.getByLabel('Target host').selectOption(host.id)
+  await titleField.fill('first draft')
+  await submit.click()
+  await unavailableAlert.waitFor()
+  await titleField.fill('second draft')
+  await submit.click()
+  await install.getByRole('alert').filter({ hasNotText: unavailable }).waitFor()
+  await submit.click()
+  await unavailableAlert.waitFor()
+  await submit.click()
+  await page.waitForURL(`**/#/instances/${instance.id}`)
+
+  const [first, changed, ...retries] = posts
+  assert.deepEqual(retries, [changed, changed])
+  assert.deepEqual(changed.body, { ...first.body, config: { TITLE: 'second draft' } })
+  assert.notEqual(changed.key, first.key)
 })
 
 browserTest('install suggests a valid instance ID for a package with consecutive or trailing hyphens', async ({ page, open, handlers }) => {
@@ -1839,6 +2042,49 @@ browserTest('reinstallation explains when the original Host cannot reuse retaine
   await install.getByText(/This host cannot reuse data/).waitFor()
   assert.equal(await install.getByRole('button', { name: 'Install and reuse data' }).isDisabled(), true)
   assert.equal(lookedUpRetainedData, false)
+})
+
+browserTest('installing on a host that cannot move data mentions reuse only when retained data exists', async ({ page, open, handlers }) => {
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [{ ...host, dataInheritanceSupported: undefined }] }))
+  let sources = []
+  let held = deferred()
+  const requested = deferred()
+  handlers.set(`GET /hosts/${host.id}/retained-data`, async (route) => {
+    requested.resolve()
+    await held.promise
+    return route.fulfill({ json: sources })
+  })
+  const lookup = () => page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/retained-data'))
+  const settled = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const install = page.getByRole('dialog')
+  const target = install.getByLabel('Target host')
+  const hint = install.getByText(/This host cannot reuse data/)
+
+  let looked = lookup()
+  await target.selectOption(host.id)
+  // The lookup only decides whether to explain the missing choice, so it does not hold up Install.
+  await requested.promise
+  await settled()
+  assert.equal(await install.getByRole('button', { name: 'Install application' }).isEnabled(), true)
+  assert.equal(await install.getByText('Checking for retained data…').count(), 0)
+  held.resolve()
+  await looked
+  await settled()
+  assert.equal(await hint.count(), 0)
+  assert.equal(await install.getByRole('button', { name: 'Install application' }).isEnabled(), true)
+
+  sources = [{ instanceId: 'retired-fixture', deploymentId: 'dep_old', packageVersion: '1.0.0', updatedAt: instance.updatedAt }]
+  held = deferred()
+  held.resolve()
+  looked = lookup()
+  await target.selectOption('')
+  await target.selectOption(host.id)
+  await looked
+  await hint.waitFor()
+  assert.equal(await install.getByLabel('Reuse data').count(), 0)
+  assert.equal(await install.getByRole('button', { name: 'Install application' }).isEnabled(), true)
 })
 
 browserTest('Marketplaces preserve keyboard focus and report the current sync result', async ({ page, open, handlers }) => {

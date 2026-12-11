@@ -22,6 +22,9 @@ type recipe struct {
 
 type partialStartup struct {
 	Running map[string]bool `json:"running,omitempty"`
+	// ProbeFailed means Docker reported every resident ready and only the HTTP
+	// probe failed, so a rollback restores as usual but does not require the probe.
+	ProbeFailed bool `json:"probeFailed,omitempty"`
 }
 
 type receipt struct {

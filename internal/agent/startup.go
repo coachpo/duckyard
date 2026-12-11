@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -155,11 +156,13 @@ func managedContainerState(plan apppackage.Plan, containers []container) (string
 	}
 }
 
+// snapshotPartialStartup records the residents that were running before a
+// change if the deployment would not have passed verification then, so a
+// rollback restores and verifies that state rather than a health it never had.
+// When Docker reported every resident ready and only the HTTP probe failed, the
+// rollback keeps its usual restore and Docker checks and skips only the probe.
 func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record deploymentRecord) (*partialStartup, error) {
 	previous := record.Runtime
-	if !previous.Plan.HasStartupDependencies() {
-		return nil, nil
-	}
 	containers, err := a.runtime.containers(ctx, dir, record.Deployment.ComposeProject, previous.Generation)
 	if err != nil {
 		return nil, err
@@ -185,10 +188,41 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 			complete = false
 		}
 	}
-	if complete {
+	if !complete {
+		return partial, nil
+	}
+	if previous.Plan.Health == nil || probeBaseline(ctx, previous.Plan.Health) {
 		return nil, nil
 	}
-	return partial, nil
+	// A canceled probe says nothing about the deployment.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &partialStartup{ProbeFailed: true}, nil
+}
+
+// baselineProbeLimit bounds each probe of a deployment's health before a change.
+var baselineProbeLimit = 5 * time.Second
+
+// probeBaseline reports whether a deployment passes its HTTP probe before a
+// change. One transient failure must not relax the rollback check. Each attempt
+// is bounded so a hung endpoint cannot consume the change's budget, and an
+// attempt cut short by that bound keeps the full check, because it shows
+// nothing about a probe the package allows more time.
+func probeBaseline(ctx context.Context, probe *apppackage.Probe) bool {
+	for i := range 3 {
+		if i > 0 && !wait(ctx, time.Second) {
+			return false
+		}
+		attempt, cancel := context.WithTimeout(ctx, baselineProbeLimit)
+		healthy := probeHealth(attempt, probe)
+		bounded := errors.Is(attempt.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+		if healthy || bounded {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *agent) releaseConflictingPorts(ctx context.Context, dir, project string, desired *recipe) error {
@@ -274,7 +308,10 @@ func (a *agent) restorePartialStartup(ctx context.Context, dir, project string, 
 	return restoreErr
 }
 
-func (p partialStartup) restored(services []model.ServiceReport) bool {
+func (p partialStartup) restored(plan apppackage.Plan, services []model.ServiceReport) bool {
+	// A managed restore keeps formerly inactive residents unstarted. A plain
+	// restore starts the whole project as before, so they may run or fail again.
+	gated := plan.HasStartupDependencies()
 	for _, service := range services {
 		if service.Init {
 			continue
@@ -283,7 +320,7 @@ func (p partialStartup) restored(services []model.ServiceReport) bool {
 			if service.State != "running" {
 				return false
 			}
-		} else if service.State != "pending" && service.State != "created" && service.State != "stopped" {
+		} else if gated && service.State != "pending" && service.State != "created" && service.State != "stopped" {
 			return false
 		}
 	}
@@ -446,6 +483,11 @@ func failedService(report *model.InstanceReport, candidate *recipe) *startupFail
 		return nil
 	}
 	reports := slices.Clone(report.Services)
+	// Among failures of the same kind, name a prerequisite before its dependents.
+	order := startupOrder(candidate.Plan)
+	slices.SortStableFunc(reports, func(a, b model.ServiceReport) int {
+		return cmp.Compare(slices.Index(order, a.Service), slices.Index(order, b.Service))
+	})
 	sort.SliceStable(reports, func(i, j int) bool {
 		return reports[i].ExitCode != nil && reports[j].ExitCode == nil
 	})
@@ -483,7 +525,8 @@ func (a *agent) captureFailureDiagnostic(ctx context.Context, dir string, record
 			return
 		}
 	}
-	output, err := a.runtime.compose(ctx, dir, project, candidate.Generation, "logs", "--no-color", "--tail", "6", failure.Service)
+	// Docker timestamps keep the tail in the order the service wrote it.
+	output, err := a.runtime.compose(ctx, dir, project, candidate.Generation, "logs", "--no-color", "--timestamps", "--tail", "6", failure.Service)
 	if err != nil {
 		return
 	}

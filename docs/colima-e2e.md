@@ -800,7 +800,7 @@ A08 的并行认领变体在常规安装和定向重装各打开一份指向同�
 | --- | --- | --- | --- |
 | T01 多服务 TTY 和 shell | A04 Probe Online/Ready。**Terminal** 从 `web`/`worker` 选 `worker`，先 **Auto**，再选 **bash**。运行 `id -u`、`id -g` 和 `stty size`；改浏览器尺寸、粘贴命令、运行 `sleep 20` 并 Ctrl+C，再执行标记命令。检查 fixture 的 startup/history 标记 | Auto 报实际 `/bin/sh`，手选 Bash 报实际 Bash 路径；UID/GID 均 10001，窗口变化反映到 PTY，粘贴、Ctrl+C 和后续输入有效。Bash 启动文件和 hook 未产生 `/tmp/e2e-unwanted-startup`，退出未生成指定历史。浏览器断开后重新连接是新 session | `T01/` 保存非敏感终端截图、WS 状态/帧类型、尺寸、所选服务与容器完整 ID。退出每次会话，删除意外测试标志并定位错误 |
 | T02 断开、权限和回收 | T01。每个子项重新 Connect。分别测试 `exit 7`、Disconnect、关闭页面、管理员退出、Agent/Server 重启、已有终端时从另一页面 Restart 实例。API 对 Basic 或错误 Origin 提交 session；保留旧容器目标，配置更新重建后用旧代次/ID 创建会话 | 每次断开关联的两个 Docker exec 均停止。正常退出显示 code 7；只断终端时 App 主进程继续提供 HTTP，实例重启后恢复 HTTP。Basic 创建为 `401`，跨源拒绝，旧目标 `409 CONTAINER_REPLACED` 并提示刷新。新目标可再次登录连接 | `T02/` 保存会话列表、Docker `exec_create`/inspect 的安全字段、App 启动时间和请求。恢复 Agent/Server，退出临时会话 |
-| T03 不可用、Degraded 与候选路径 | 用已装 Whoami 试 Auto/手选 `sh`。Probe 的 `worker` 创建 `/tmp/e2e-degraded` 并等待其 Docker health 失败；停 Agent、停 App 或触发 F03 时查询 targets。候选路径变体验证下列镜像 | Whoami 显示无 shell 或指定 shell 不可用；Degraded 实例仍列运行容器并可连。离线、Engine 不可用、无运行容器分别显示对应状态。每个单路径镜像的 Auto 和对应手选都显示实际路径，选择不存在的候选组得到可解释错误 | `T03/` 保存 targets JSON、实际路径、界面错误、worker 健康、App 请求；删除健康标志，恢复 Agent/实例，卸载变体 |
+| T03 不可用、Degraded 与候选路径 | 用已装 Whoami 试 Auto/手选 `sh`。Probe 的 `worker` 创建 `/tmp/e2e-degraded` 并等待其 Docker health 失败；停 Agent、停 App 或触发 F03 时查询 targets。候选路径变体验证下列镜像 | Whoami 显示无 shell 或指定 shell 不可用；Degraded 实例仍列运行容器并可连。离线、Engine 不可用、无运行容器分别显示对应状态。每个单路径镜像的 Auto 和对应手选都显示实际路径，选择不存在的候选组得到可解释错误。`bash-sh` 变体的 Bash 启动时输出 locale 警告，Auto、`sh` 和 `bash` 仍能连接并执行命令 | `T03/` 保存 targets JSON、实际路径、界面错误、worker 健康、App 请求；删除健康标志，恢复 Agent/实例，卸载变体 |
 
 T03 的候选镜像可在同一 `image/Dockerfile` 追加下列 stage。用 `dvm build --build-arg "BASE=$base_digest" --build-arg "SHELL_VARIANT=$variant" --target shell-variant -t "duckyard-e2e/worker-$variant:1.0.0" "$vm_root/image"` 构建 `bash`、`ash` 和 `busybox`。在创建 A 前为每种复制一份 Probe 包并用唯一 App ID，把 `worker` 镜像换为对应标签，加入 Marketplace 索引。每次安装用独立端口和 ID。T03 的 unsupported 分支需要确实缺少相应协议信号的旧 Agent 构建，当前构建不能产生该条件。
 
@@ -817,6 +817,33 @@ RUN rm -f /bin/sh /usr/bin/sh /bin/ash \
       *) exit 1 ;; \
     esac
 USER 10001:10001
+```
+
+`bash-sh` 变体须基于 glibc：musl 的 setlocale 接受任意名称，Alpine 上的 Bash 不会输出 locale 警告。把下列内容另存为 `image/shell-locale.Dockerfile`，不要并入共用的 `image/Dockerfile`，以免其他构建也须提供该基础镜像。按下面的命令构建 `duckyard-e2e/worker-bash-sh:1.0.0`，同样复制一份 Probe 包使用它。先用 `dvm run --rm duckyard-e2e/worker-bash-sh:1.0.0 sh -c :` 确认 stderr 有 `setlocale: LC_ALL: cannot change locale`，保存为前置证据。终端不显示就绪前的 shell 输出，所以界面上看不到这条警告。
+
+```dockerfile
+ARG GLIBC_BASE
+FROM $GLIBC_BASE
+RUN groupadd -g 10001 e2e \
+    && useradd -m -u 10001 -g e2e e2e \
+    && printf '%s\n' 'touch /tmp/e2e-unwanted-startup' > /home/e2e/.bashrc \
+    && cp /home/e2e/.bashrc /home/e2e/.bash_profile \
+    && cp /home/e2e/.bashrc /home/e2e/startup.sh \
+    && ln -sf bash /bin/sh
+ENV HOME=/home/e2e BASH_ENV=/home/e2e/startup.sh ENV=/home/e2e/startup.sh \
+    HISTFILE=/tmp/e2e-unwanted-history PROMPT_COMMAND="touch /tmp/e2e-unwanted-startup" \
+    LC_ALL=en_US.UTF-8
+USER 10001:10001
+CMD ["python3", "-c", "import time; time.sleep(86400)"]
+```
+
+```bash
+glibc_tag=python:3.12-slim
+dvm pull "$glibc_tag"
+glibc_digest=$(dvm image inspect --format '{{index .RepoDigests 0}}' "$glibc_tag")
+printf '%s\n' "$glibc_digest" >"$run_root/evidence/shell-locale-base.txt"
+dvm build -f "$vm_root/image/shell-locale.Dockerfile" --build-arg "GLIBC_BASE=$glibc_digest" \
+  -t duckyard-e2e/worker-bash-sh:1.0.0 "$vm_root/image"
 ```
 
 在 T02 开启会话前记录 Engine 事件的开始时间，按 `label=com.docker.compose.project=$project`、`event=exec_create` 录制。用容器完整 ID、会话 ID 和时间窗找出 guard 与 TTY 两个 exec。事件 `Action` 含终端会话 ID，因而可以排除同一容器中的健康检查 exec。可按下面模板取单个 exec 的指定字段。正常退出时同时核对 TTY 的退出码。只归档用例自己的 exec 证据。
@@ -840,8 +867,8 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
 | F02 Server 重启与回执补报 | A04，原状态目录。先在 Agent 停止时排一条任务，关闭 Server 并直接请求 App，再启动 Server/Agent。第二轮使用下述健康门槛让已经领取的操作在 Server 停机时完成，并在 Server 恢复前重启 Agent | Server 停机时应用继续响应，原 CA、Host ID、快照、历史和队列保留，旧浏览器 Cookie 需要重新登录。原 queued 操作最终执行。第二轮在 VM 有 `completed` 且未上报的原回执；重连后原 Operation `succeeded`，无额外的容器重启或重复项目 | `F02/` 保存两个 Operation ID、原 CA 指纹、队列/快照、回执白名单字段、响应与 StartedAt。原配置恢复，移除健康标志 |
 | F03 Docker 不可用 | 专用 VM 的 Docker 单元基线 active、Agent 在线。用 `vm sudo -n systemctl stop docker.service docker.socket`，等 Host 状态；提交新安装，再启动原来的 socket/Engine | heartbeat 继续更新，Host `online/not_ready`，`runtimeDetail=docker_unavailable`；稳定 NotReady 后新任务留在 `queued`。Engine 恢复后 Agent Ready、原任务成功并有真实 HTTP。停 Engine 时现有容器样本单独记录 | `F03/` 保存单元状态、runtimeDetail、队列、Container 与 HTTP。恢复两单元至初始状态，卸载临时实例 |
 | F04 端口占用与真实绑定冲突 | Whoami 持有 `$who_port`。在 Catalog 选 A 安装 Whoami，确认表单列出 `$who_port/tcp` 已被原实例占用；用另一实例 ID 和另一个 HOSTNAME 提交同一端口。停止原实例后重试。在 VM 新建本轮专用空目录 `$empty_dir`，运行 `python3 -m http.server "$free_port" --bind 127.0.0.1 --directory "$empty_dir"`，以第二实例 ID 安装到 `$free_port`。终态后结束该进程并对新实例点 **Start** | 两次提交都同步返回 `409 PORT_CONFLICT`，`detail` 指明原实例，不创建实例和 Operation，原实例停止期间端口仍保留。外部进程占用时 Operation `failed/PORT_CONFLICT`，清理后失败项目无容器，外部进程的响应不变。进程结束后新实例 Start 成功，GET 显示新的 HOSTNAME，旧失败 Operation 保留 | `F04/` 保存两次 409 响应、Engine 项目/端口、外部进程 PID 与两个 HTTP 标记。卸载第二实例，确认外部进程已退出，清理本轮空目录，再启动原实例 |
-| F05 HTTP 健康失败与配置回滚 | 固定 A 来源。在新端口以 `HEALTH_MODE=bad` 安装 Probe，验证 503。另在已运行 Probe 的配置页提交新标记、替换 Secret 和 `HEALTH_MODE=bad`。回滚后打开 **View operation** 查看失败原因，再返回同一实例点 **Continue editing failed configuration**，恢复 `HEALTH_MODE=ok` 后重新提交。最后给健康实例设置数据目录内 `fail-health` 标志，收到 503 后移除 | 初装 `failed/HEALTH_CHECK_FAILED`，Compose 清理后无容器、端口不通，保留声明数据。运行态 PATCH 失败后旧 revision/Release、实例响应和 `healthy` 恢复。继续编辑时保留新标记与失败的健康选项，Secret 输入为空。修正健康选项重试成功，修订号增加，HTTP 和原 sentinel 恢复。运行期标志导致 `observedState=running,health=unhealthy`，旧 Operation 仍 `succeeded`；清标志后健康恢复，无新 Operation | `F05/` 保存 503、终态、当前修订、容器/网络、回滚后 200 和 sentinel。清标志、卸载初装失败实例，保留主 Probe |
-| F06 Compose 失败、卸载重试 | 安装现成的 `e2e-fail-exec` 包，使用预置镜像和独立端口。另给一个可清理的已成功实例，暂将 journal `runtime.generation` 对应的 Compose 文件原子移动到同目录测试名，提交正常 DELETE。失败后还原文件，再发 DELETE | 缺少容器可执行文件触发 `failed/COMPOSE_FAILED`，清理项目容器与网络。故障卸载 `failed/COMPOSE_FAILED`，实例与历史仍可查，且原应用仍响应。还原后第二次使用新 Operation，`succeeded`，端口关闭、项目清理、历史保留 | `F06/` 保存诊断、两个卸载 ID 和前后 Engine/HTTP 状态。以退出 trap 还原准确的 recipe 路径，保存证据时略过配置文件内容。卸载失败安装实例 |
+| F05 HTTP 健康失败与配置回滚 | 固定 A 来源。在新端口以 `HEALTH_MODE=bad` 安装 Probe，验证 503。另在已运行 Probe 的配置页提交新标记、替换 Secret 和 `HEALTH_MODE=bad`。回滚后打开 **View operation** 查看失败原因，再返回同一实例点 **Continue editing failed configuration**，恢复 `HEALTH_MODE=ok` 后重新提交。最后给健康实例设置数据目录内 `fail-health` 标志，收到 503 后再提交一次 `HEALTH_MODE=bad` 的配置，终态后移除标志 | 初装 `failed/HEALTH_CHECK_FAILED`，`failure` 指明探测的服务、`http_probe_failed` 和日志摘要；Compose 清理后无容器、端口不通，保留声明数据。运行态 PATCH 失败后旧 revision/Release、实例响应和 `healthy` 恢复。继续编辑时保留新标记与失败的健康选项，Secret 输入为空。修正健康选项重试成功，修订号增加，HTTP 和原 sentinel 恢复。运行期标志导致 `observedState=running,health=unhealthy`，旧 Operation 仍 `succeeded`。标志存在时提交的配置以 `HEALTH_CHECK_FAILED` 失败而非 `ROLLBACK_FAILED`，原 revision 和运行中的容器恢复；清标志后健康恢复，此后无新 Operation | `F05/` 保存 503、终态、当前修订、容器/网络、回滚后 200 和 sentinel。清标志、卸载初装失败实例，保留主 Probe |
+| F06 Compose 失败、卸载重试 | 安装现成的 `e2e-fail-exec` 包，使用预置镜像和独立端口。另给一个可清理的已成功实例，暂将 journal `runtime.generation` 对应的 Compose 文件原子移动到同目录测试名，提交正常 DELETE。失败后还原文件，再发 DELETE | 缺少容器可执行文件触发 `failed/COMPOSE_FAILED`，清理项目容器与网络。故障卸载 `failed/COMPOSE_FAILED`，实例与历史仍可查，且原应用仍响应。还原后第二次使用新 Operation，`succeeded`，端口关闭、项目清理、历史保留。另一实例的项目下用 `docker compose run` 留下已退出的一次性容器时，DELETE 以 `failed/UNINSTALL_INCOMPLETE` 结束；删除该容器后再次 DELETE `succeeded` | `F06/` 保存诊断、两个卸载 ID 和前后 Engine/HTTP 状态。以退出 trap 还原准确的 recipe 路径，保存证据时略过配置文件内容。卸载失败安装实例 |
 | F07 已领取操作中断 | 主 Probe 的数据目录放 `slow-stop`，先清除旧 `stopping`。提交 Restart，在 VM 观察同一 `operationId` 的持久 `applying` 与新 `stopping` 标志，立即停本轮 Agent，再用原状态重启。另可在 `checking_health` 门槛做一次中断，用健康文件有界释放 | 命中 `applying` 时终态 `failed/RESTART_UNCERTAIN`，恢复不重新发 Compose restart；保留 Engine 的实际状态，检查后显式恢复。命中 `checking_health` 时重启 Agent 后接续验证，释放门槛后同一操作能成功，无重复 restart。未观察到指定阶段的运行缺少此场景的证据 | `F07/` 保存 journal 精简字段、同一 Operation ID、Engine 事件与 HTTP。删 `slow-stop`/`stopping`/`fail-health`，必要时按实际状态执行明确的新 Start/Restart，验证 200 |
 | F08 托管初始化失败与中断恢复 | 在新实例安装[托管启动测试包](#托管启动测试包)。`db` 运行后只创建 `db-ready`，等失败进入终态。在原实例创建 `allow-migration`，提交 Start，按下述门槛中断 Agent 后接续 | 安装 `failed`，`failure` 标明 `migrate`、`applying`、`exit_nonzero`、退出码 17，诊断包含 `fixture migration denied`。`setup` 为 `completed`，`migrate` 为 `failed`，`web` 未启动。恢复后同一 Start Operation 成功，`setup.log` 仍一行，`migrate.log` 共两行。成功的重试容器未因 Agent 中断重新启动，真实 HTTP 返回预期内容 | `F08/` 保存两条 Operation、失败诊断、门槛前后 Agent 和 Engine 状态、初始化计数及 HTTP。恢复测试 Agent 后按正常入口卸载，并在两项用例均完成后移除独立来源 |
 
@@ -1027,3 +1054,16 @@ A07、F08 和终端实例均 `202→succeeded` 卸载；项目容器和网络为
 | 缺失 | TLS 成功后，Git 源收到不带 Authorization 的 `GET info/refs`，返回 `401`；未调用 helper。Duckyard 返回 `422 MARKETPLACE_IMPORT_FAILED`，诊断为 `Git authentication or authorization failed`，来源列表保持空。 |
 | 错误 | Git 源第一次返回 `401`，Git 调用限定到该 URL 的 helper 一次；源收到凭据但不匹配，仍返回 `401`。Duckyard 返回相同 `422` 及认证诊断，无来源注册。 |
 | 正确 | 认证后，两次 `info/refs` 和三次 `git-upload-pack` 均返回 `200`。Duckyard 返回 `201`，保存 `refs/heads/valid` 的实际 commit，Catalog 列出该来源的 Whoami。 |
+
+### OrbStack 引擎上的失败诊断、回滚与卸载
+
+2026-12-11，基于 `6ad97f5c99f182b9cdfb2d0f01634df6f40bdfbb` 的未提交工作区。Server 运行在 macOS，Linux Agent 以 `docker:cli` 容器（Compose v5.8.1）运行在 OrbStack 引擎（Docker Engine 29.8.2，aarch64），使用主机网络，并按原路径挂载 Docker socket 和状态目录。拓扑不同于本方案的 Colima VM，不更新上表的通过提交或评估基点。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| A01 | 内置 Whoami 安装 `succeeded`，实例 `running/healthy`，引擎主机回环端口 19180 返回 `Name: orb-e2e-whoami`。 |
+| F05：初装失败的诊断 | 带 HTTP 探测、启动即以退出码 3 退出的普通包，安装 52 秒后 `failed/HEALTH_CHECK_FAILED`。`failure` 为 `app / checking_health / exit_nonzero`、退出码 3，诊断按写入顺序列出 6 行带 Docker 时间戳的日志（INFO、ERROR、panic 各两次）。清理后项目无容器。 |
+| F05：修改前已不健康 | 文件健康探测的包安装成功后，删除数据目录中的健康文件，探测返回 404。候选端口被另一容器占用，配置更新 13 秒后 `failed/PORT_CONFLICT`，revision 仍为 1，原端口 19184 的容器运行，探测仍为 404。HEAD 版本的 Agent 对同一实例重放同一更新，62 秒后 `failed/ROLLBACK_FAILED`，原端口同样恢复。 |
+| F06：剩余一次性容器 | 在 Whoami 实例的项目中用 `docker compose run --no-deps` 留下已退出的一次性容器，DELETE 52 秒后 `failed/UNINSTALL_INCOMPLETE`。删除该容器后再次 DELETE `succeeded`，项目无容器，端口关闭。 |
+
+未声明 HTTP 探测和 Docker 健康检查、启动即退出的普通包，安装在容器首次进入运行态时就 `succeeded`。本轮未在 Colima 或 systemd 拓扑上复核，也未复测托管启动和终端。测试实例、容器和 Server 状态已清理。

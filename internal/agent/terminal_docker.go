@@ -150,18 +150,23 @@ func (t *dockerTerminal) start(ctx context.Context) error {
 		return err
 	}
 	t.output = bufio.NewReaderSize(t.tty, 4096)
-	line, err := t.output.ReadSlice('\n')
-	if err != nil {
-		return err
-	}
-	if shellExecRejected(string(line), t.shellPath) {
-		return errTerminalShellUnavailable
-	}
 	// The marker comes from the interactive shell after exec, not the wrapper.
-	if string(bytes.TrimSpace(line)) != terminalInteractive {
-		return errors.New("invalid terminal readiness response")
+	// Startup diagnostics before it, such as an unusable locale, are dropped.
+	for skipped := 0; ; {
+		line, err := t.output.ReadSlice('\n')
+		if err != nil {
+			return err
+		}
+		if shellExecRejected(string(line), t.shellPath) {
+			return errTerminalShellUnavailable
+		}
+		if string(bytes.TrimSpace(line)) == terminalInteractive {
+			return nil
+		}
+		if skipped += len(line); skipped > terminalStartupOutputLimit {
+			return errors.New("invalid terminal readiness response")
+		}
 	}
-	return nil
 }
 
 func (t *dockerTerminal) request(ctx context.Context, method, path string, input any) (*http.Response, error) {
@@ -283,29 +288,41 @@ func (t *dockerTerminal) attach(ctx context.Context, id string, tty bool) (io.Re
 	return stream, nil
 }
 
+// terminalStartupOutputLimit bounds the shell startup diagnostics skipped
+// before the guard PID and before the readiness marker.
+const terminalStartupOutputLimit = 4096
+
 func guardPID(stream io.Reader, path string) (string, error) {
-	// Docker multiplexes stdout and stderr for non-TTY attachments.
+	// Docker multiplexes stdout and stderr for non-TTY attachments. The shell
+	// may write startup diagnostics to stderr before the guard prints its PID.
 	var header [8]byte
-	if _, err := io.ReadFull(stream, header[:]); err != nil {
-		return "", err
+	for skipped := 0; ; {
+		if _, err := io.ReadFull(stream, header[:]); err != nil {
+			return "", err
+		}
+		size := binary.BigEndian.Uint32(header[4:])
+		if (header[0] != 1 && header[0] != 2) || size == 0 || size > 4096 {
+			return "", errors.New("invalid terminal guard response")
+		}
+		payload := make([]byte, size)
+		if _, err := io.ReadFull(stream, payload); err != nil {
+			return "", err
+		}
+		value := strings.TrimSpace(string(payload))
+		if shellExecRejected(value, path) {
+			return "", errTerminalShellUnavailable
+		}
+		if header[0] == 1 {
+			pid, err := strconv.ParseUint(value, 10, 31)
+			if err != nil || pid < 2 || value != strconv.FormatUint(pid, 10) {
+				return "", errors.New("invalid terminal guard PID")
+			}
+			return value, nil
+		}
+		if skipped += int(size); skipped > terminalStartupOutputLimit {
+			return "", errors.New("invalid terminal guard response")
+		}
 	}
-	size := binary.BigEndian.Uint32(header[4:])
-	if (header[0] != 1 && header[0] != 2) || size < 2 || size > 4096 {
-		return "", errors.New("invalid terminal guard response")
-	}
-	payload := make([]byte, size)
-	if _, err := io.ReadFull(stream, payload); err != nil {
-		return "", err
-	}
-	value := strings.TrimSpace(string(payload))
-	if shellExecRejected(value, path) {
-		return "", errTerminalShellUnavailable
-	}
-	pid, err := strconv.ParseUint(value, 10, 31)
-	if header[0] != 1 || err != nil || pid < 2 || value != strconv.FormatUint(pid, 10) {
-		return "", errors.New("invalid terminal guard PID")
-	}
-	return value, nil
 }
 
 func shellExecRejected(message, path string) bool {

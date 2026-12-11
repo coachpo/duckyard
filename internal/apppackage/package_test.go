@@ -265,6 +265,77 @@ func TestPackageValidatesPortDefaultsWithRequiredConfiguration(t *testing.T) {
 	}
 }
 
+func TestEmptyPackageDocumentsRequireAnObject(t *testing.T) {
+	for _, empty := range []string{"", "\n", "# to do\n"} {
+		if _, err := Parse([]byte(empty), []byte(baseCompose)); err == nil || err.Error() != "app.yaml: a YAML object is required" {
+			t.Errorf("app.yaml %q: %v", empty, err)
+		}
+		if _, err := Parse([]byte(baseApp), []byte(empty)); err == nil || err.Error() != "compose.yaml: a YAML object is required" {
+			t.Errorf("compose.yaml %q: %v", empty, err)
+		}
+	}
+}
+
+func TestPackageRendersDefaultsDespiteRequiredSecret(t *testing.T) {
+	// baseApp requires a secret, so no installation can omit configuration.
+	app := strings.Replace(baseApp, "    path: /health\n", "    path: /health\n    port: 80\n", 1)
+	app = strings.Replace(app, "  health:", `    - key: ADMIN_PORT
+      label: Admin port
+      type: integer
+      default: 8082
+    - key: FIRST_TARGET
+      label: First target
+      type: integer
+      default: 80
+    - key: SECOND_TARGET
+      label: Second target
+      type: integer
+      default: 80
+  health:`, 1)
+	for _, test := range []struct {
+		name, ports, defaults, want string
+	}{
+		{"valid defaults", "'${HOST_PORT}:80', '${ADMIN_PORT}:81'", "", ""},
+		{"colliding port defaults", "'${HOST_PORT}:80', '${ADMIN_PORT}:81'", "8081", "publishes port 8081/tcp more than once"},
+		{"ambiguous probe defaults", "'${HOST_PORT}:${FIRST_TARGET}', '${ADMIN_PORT}:${SECOND_TARGET}'", "", "single published TCP port"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			app := app
+			if test.defaults != "" {
+				app = strings.Replace(app, "default: 8082", "default: "+test.defaults, 1)
+			}
+			compose := strings.Replace(baseCompose, "'${HOST_PORT}:80'", test.ports, 1)
+			_, err := Parse([]byte(app), []byte(compose))
+			if test.want == "" {
+				if err != nil {
+					t.Fatalf("valid defaults were rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "default configuration") || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("default configuration problem was not reported: %v", err)
+			}
+		})
+	}
+}
+
+func TestPackageRejectsHostOptionsThatCannotBind(t *testing.T) {
+	app := strings.Replace(baseApp, "  health:", `    - key: BIND_ADDRESS
+      label: Bind address
+      type: enum
+      options: [127.0.0.1, 0.0.0.0]
+      default: 127.0.0.1
+  health:`, 1)
+	compose := strings.Replace(baseCompose, "${HOST_PORT}:80", "${BIND_ADDRESS}:${HOST_PORT}:80", 1)
+	if _, err := Parse([]byte(app), []byte(compose)); err != nil {
+		t.Fatalf("valid host options: %v", err)
+	}
+	invalid := strings.Replace(app, "options: [127.0.0.1, 0.0.0.0]", "options: [127.0.0.1, 0.0.0.0, '::']", 1)
+	if _, err := Parse([]byte(invalid), []byte(compose)); err == nil || !strings.Contains(err.Error(), "BIND_ADDRESS options") {
+		t.Fatalf("an option that can never bind was accepted: %v", err)
+	}
+}
+
 func TestSnapshotStillAcceptsExplicitOverrideOfStoredPortDefault(t *testing.T) {
 	p, err := Parse([]byte(baseApp), []byte(baseCompose))
 	if err != nil {

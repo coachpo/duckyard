@@ -31,6 +31,7 @@ var errorDetails = map[string]string{
 	"IMAGE_PULL_FAILED":        "Docker could not pull an image in this release.",
 	"COMPOSE_FAILED":           "Docker Compose could not apply the requested change.",
 	"HEALTH_CHECK_FAILED":      "The application did not become healthy within the verification window.",
+	"UNINSTALL_INCOMPLETE":     "Containers remain in the deployment's Compose project after removal.",
 	"RESTART_UNCERTAIN":        "The Agent was interrupted during restart. Inspect the application before retrying.",
 	"ROLLBACK_FAILED":          "The Agent could not recover the deployment after the failed change.",
 }
@@ -370,7 +371,18 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		return change, nil
 	}
 	change.code = "HEALTH_CHECK_FAILED"
-	if managedStartup && task.DesiredState == "running" {
+	if task.Type == "uninstall" {
+		// Compose removed the package services, but a container it does not
+		// manage, such as a one-off, still holds the project.
+		inspectCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		containers, err := a.runtime.containers(inspectCtx, dir, d.ComposeProject, candidate.Generation)
+		cancel()
+		if err == nil && len(containers) != 0 {
+			change.code = "UNINSTALL_INCOMPLETE"
+		}
+	}
+	// Record the cause before a failed install's cleanup or a rollback replaces the containers.
+	if task.DesiredState == "running" {
 		if failure := failedService(change.report, candidate); failure != nil {
 			change.failure = &failure.detail
 			a.captureFailureDiagnostic(ctx, dir, *record, candidate, change.failure)
@@ -446,7 +458,7 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	default:
 		if restore.Plan.HasStartupDependencies() {
 			err = a.releaseConflictingPorts(rollback, dir, d.ComposeProject, restore)
-			if partial := record.Operation.PartialStartup; partial != nil {
+			if partial := record.Operation.PartialStartup; partial != nil && !partial.ProbeFailed {
 				err = errors.Join(err, a.restorePartialStartup(rollback, dir, d.ComposeProject, restore, partial))
 			} else {
 				failure, reconcileErr := a.reconcileStartup(rollback, dir, &record, restore, startupRestore)
@@ -468,8 +480,12 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	return report, record.Operation.Failure
 }
 
+// verificationWindow bounds how long a deployment may take to reach its desired
+// state after Compose applies a change.
+var verificationWindow = 50 * time.Second
+
 func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string, partial *partialStartup) (*model.InstanceReport, bool) {
-	startup, cancel := context.WithTimeout(ctx, 50*time.Second)
+	startup, cancel := context.WithTimeout(ctx, verificationWindow)
 	defer cancel()
 	var observed *model.InstanceReport
 	for startup.Err() == nil {
@@ -477,13 +493,13 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 		if report != nil {
 			observed = report
 			switch {
-			case partial != nil:
-				if partial.restored(report.Services) {
+			case partial != nil && !partial.ProbeFailed:
+				if partial.restored(candidate.Plan, report.Services) {
 					return report, true
 				}
 			case desired == "running":
 				if report.State == "running" && report.Health != "starting" {
-					if candidate.Plan.Health == nil {
+					if candidate.Plan.Health == nil || partial != nil {
 						return report, true
 					}
 					// A probe started in the startup window gets its full configured timeout.

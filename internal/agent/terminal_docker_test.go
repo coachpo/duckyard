@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -23,16 +24,21 @@ func TestDockerTerminalShellSelection(t *testing.T) {
 	const invalidExec = "OCI runtime exec failed: exec failed: unable to start container process: exec: \"/bin/sh\": permission denied\r\n"
 	const badFormat = "exec /bin/sh: exec format error\r\n"
 	shAndBash := []string{"/bin/sh", "/bin/bash"}
+	const localeWarning = "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8): No such file or directory"
 	for _, test := range []struct {
-		name        string
-		shell       model.TerminalShell
-		present     []string
-		rejectTTY   string
-		guardFail   string
-		guardStderr bool
-		wantExecs   []string
-		wantPath    string
-		wantExit    string
+		name          string
+		shell         model.TerminalShell
+		present       []string
+		rejectTTY     string
+		guardFail     string
+		guardStderr   bool
+		guardWarnings []string
+		guardStdout   string
+		ttyWarning    string
+		wantExecs     []string
+		wantPath      string
+		wantGuard     string
+		wantExit      string
 	}{
 		{
 			name: "prefers sh", shell: "auto", present: []string{"/bin/sh", "/usr/bin/bash"},
@@ -62,6 +68,22 @@ func TestDockerTerminalShellSelection(t *testing.T) {
 			name: "does not accept a guard PID from stderr", shell: "auto", present: shAndBash, guardFail: "23\n", guardStderr: true,
 			wantExecs: []string{"/bin/sh"}, wantExit: "setup_failed",
 		}, {
+			name: "takes the guard PID only from stdout", shell: "auto", present: shAndBash, guardWarnings: []string{"23\n"}, guardStdout: "24\n",
+			wantExecs: []string{"/bin/sh", "/bin/sh"}, wantPath: "/bin/sh", wantGuard: "24",
+		}, {
+			name: "skips shell startup warnings", shell: "bash", present: []string{"/bin/sh", "/usr/bin/bash"},
+			guardWarnings: []string{"bash: warning: ", localeWarning[len("bash: warning: "):], "\n"},
+			ttyWarning:    localeWarning + "\r\n" + localeWarning + "\r\n",
+			wantExecs:     []string{"/usr/bin/bash", "/usr/bin/bash"}, wantPath: "/usr/bin/bash", wantGuard: "23",
+		}, {
+			name: "limits diagnostics before the guard PID", shell: "bash", present: []string{"/usr/bin/bash"},
+			guardWarnings: slices.Repeat([]string{strings.Repeat("w", 1000)}, 5),
+			wantExecs:     []string{"/usr/bin/bash"}, wantExit: "setup_failed",
+		}, {
+			name: "limits diagnostics before readiness", shell: "bash", present: []string{"/usr/bin/bash"},
+			ttyWarning: strings.Repeat(strings.Repeat("w", 99)+"\n", 42),
+			wantExecs:  []string{"/usr/bin/bash", "/usr/bin/bash"}, wantExit: "setup_failed",
+		}, {
 			name: "stops on wrapper failure", shell: "auto", present: shAndBash, rejectTTY: "wrapper failed\n",
 			wantExecs: []string{"/bin/sh", "/bin/sh"}, wantExit: "setup_failed",
 		}, {
@@ -86,6 +108,7 @@ func TestDockerTerminalShellSelection(t *testing.T) {
 			container := "/containers/" + task.Target.ID
 			var mu sync.Mutex
 			var cmds []string
+			var guards []string
 			var candidates []string
 			running := make(map[string]bool)
 			inspected := make(map[string]bool)
@@ -120,6 +143,9 @@ func TestDockerTerminalShellSelection(t *testing.T) {
 					if input.Tty && input.Cmd[len(input.Cmd)-1] != input.Cmd[0] {
 						t.Errorf("wrapper does not launch its own shell path: %v", input.Cmd)
 					}
+					if input.Tty {
+						guards = append(guards, input.Cmd[4])
+					}
 					if test.rejectTTY == invalidExec && input.Cmd[0] == "/bin/bash" {
 						for _, id := range []string{fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2)} {
 							if running[id] || !inspected[id] {
@@ -152,27 +178,31 @@ func TestDockerTerminalShellSelection(t *testing.T) {
 						}
 						fmt.Fprint(stream, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
 						keepOpen := false
+						frame := func(kind byte, payload string) {
+							header := [8]byte{kind}
+							binary.BigEndian.PutUint32(header[4:], uint32(len(payload)))
+							stream.Write(header[:])
+							stream.WriteString(payload)
+						}
 						if input.Tty {
 							if cmds[len(cmds)-1] == "/bin/sh" && test.rejectTTY != "" {
 								fmt.Fprint(stream, test.rejectTTY)
 							} else {
-								fmt.Fprint(stream, terminalInteractive+"\r\n$ ")
+								fmt.Fprint(stream, test.ttyWarning+terminalInteractive+"\r\n$ ")
 								keepOpen = true
 							}
+						} else if cmds[len(cmds)-1] == "/bin/sh" && test.guardFail != "" {
+							kind := byte(1)
+							if test.guardStderr {
+								kind = 2
+							}
+							frame(kind, test.guardFail)
 						} else {
-							payload := "23\n"
-							header := [8]byte{1}
-							if cmds[len(cmds)-1] == "/bin/sh" && test.guardFail != "" {
-								payload = test.guardFail
-								if test.guardStderr {
-									header[0] = 2
-								}
-							} else {
-								keepOpen = true
+							for _, warning := range test.guardWarnings {
+								frame(2, warning)
 							}
-							binary.BigEndian.PutUint32(header[4:], uint32(len(payload)))
-							stream.Write(header[:])
-							stream.WriteString(payload)
+							frame(1, cmp.Or(test.guardStdout, "23\n"))
+							keepOpen = true
 						}
 						if err := stream.Flush(); err != nil {
 							t.Error(err)
@@ -219,6 +249,9 @@ func TestDockerTerminalShellSelection(t *testing.T) {
 			defer mu.Unlock()
 			if !slices.Equal(cmds, test.wantExecs) {
 				t.Errorf("exec paths = %v, want %v", cmds, test.wantExecs)
+			}
+			if test.wantGuard != "" && (len(guards) == 0 || guards[len(guards)-1] != test.wantGuard) {
+				t.Errorf("wrapper guard PIDs = %v, want %s", guards, test.wantGuard)
 			}
 			if test.wantExit == "no_shell" {
 				want := []string{"/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash", "/bin/ash", "/busybox/sh"}

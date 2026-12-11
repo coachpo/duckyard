@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,23 +13,27 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"duckyard/internal/apppackage"
 	"duckyard/internal/model"
 )
 
 type testDocker struct {
-	commands   []string
-	instances  []container
-	failChange int64
-	failDown   bool
-	onFailedUp func()
-	onDown     func()
+	commands    []string
+	instances   []container
+	failChange  int64
+	crashChange int64
+	logs        string
+	afterDown   []container
+	failDown    bool
+	onFailedUp  func()
+	onDown      func()
 }
 
 func (*testDocker) ready(context.Context) (bool, string) { return true, "" }
 
-func (d *testDocker) compose(_ context.Context, _, _ string, generation int64, args ...string) ([]byte, error) {
+func (d *testDocker) compose(_ context.Context, _, project string, generation int64, args ...string) ([]byte, error) {
 	d.commands = append(d.commands, args[0])
 	switch args[0] {
 	case "up":
@@ -38,11 +44,17 @@ func (d *testDocker) compose(_ context.Context, _, _ string, generation int64, a
 			}
 			return nil, dockerError{diagnostic: "port is already allocated"}
 		}
+		if generation == d.crashChange {
+			d.instances = []container{{ID: strings.Repeat("c", 64), Name: project + "-web-1", Service: "web", State: "restarting", ExitCode: 3}}
+			return nil, nil
+		}
 		state := "running"
 		if slices.Contains(args, "--no-start") {
 			state = "created"
 		}
-		d.instances = []container{{Service: "web", State: state}}
+		d.instances = []container{{ID: strings.Repeat("a", 64), Name: project + "-web-1", Service: "web", State: state}}
+	case "logs":
+		return []byte(d.logs), nil
 	case "stop":
 		d.instances = []container{{Service: "web", State: "exited"}}
 	case "down":
@@ -52,7 +64,7 @@ func (d *testDocker) compose(_ context.Context, _, _ string, generation int64, a
 		if d.failDown {
 			return nil, dockerError{}
 		}
-		d.instances = nil
+		d.instances = slices.Clone(d.afterDown)
 	}
 	return nil, nil
 }
@@ -92,6 +104,14 @@ func testAgent(t *testing.T) (*agent, *testDocker, model.Task) {
 		},
 	}
 	return a, docker, task
+}
+
+// shortVerification lets tests reach a failed verification without waiting for the full window.
+func shortVerification(t *testing.T) {
+	t.Helper()
+	saved := verificationWindow
+	verificationWindow = 1500 * time.Millisecond
+	t.Cleanup(func() { verificationWindow = saved })
 }
 
 func runTask(t *testing.T, a *agent, task model.Task) model.TaskResult {
@@ -267,7 +287,8 @@ func TestOperationReceiptsReuseVerifiedHealth(t *testing.T) {
 	change.OperationID, change.Type, change.Deployment.Generation = "op_config", "apply_config", 2
 	docker.failChange = change.Deployment.Generation
 	result = runTask(t, a, change)
-	if result.ErrorCode != "PORT_CONFLICT" || result.Report == nil || result.Report.Health != "healthy" || requests.Load() != 2 {
+	// One probe records the health before the change and one verifies the rollback.
+	if result.ErrorCode != "PORT_CONFLICT" || result.Report == nil || result.Report.Health != "healthy" || requests.Load() != 3 {
 		t.Fatalf("rollback result = %+v, code = %q, probe requests = %d", result.Report, result.ErrorCode, requests.Load())
 	}
 
@@ -280,7 +301,7 @@ func TestOperationReceiptsReuseVerifiedHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	result = runTask(t, a, restart)
-	if result.ErrorCode != "RESTART_UNCERTAIN" || result.Report == nil || result.Report.State != "running" || result.Report.Health != "unknown" || requests.Load() != 2 {
+	if result.ErrorCode != "RESTART_UNCERTAIN" || result.Report == nil || result.Report.State != "running" || result.Report.Health != "unknown" || requests.Load() != 3 {
 		t.Fatalf("interrupted restart result = %+v, code = %q, probe requests = %d", result.Report, result.ErrorCode, requests.Load())
 	}
 }
@@ -487,6 +508,201 @@ func TestFailedConfigurationWithoutPriorRecipeRecovers(t *testing.T) {
 				t.Fatalf("start did not materialize the current release: %s, %v", definition, err)
 			}
 		})
+	}
+}
+
+func TestFailedPlainInstallReportsFailureBeforeCleanup(t *testing.T) {
+	shortVerification(t)
+	a, docker, install := testAgent(t)
+	install.Plan.SecretRefs = map[string]string{"DB_PASSWORD": "ref"}
+	web := install.Plan.Compose.Services["web"]
+	web.Environment = map[string]apppackage.EnvValue{"DB_PASSWORD": {SecretKey: "DB_PASSWORD"}}
+	install.Plan.Compose.Services["web"] = web
+	install.Secrets = map[string]string{"DB_PASSWORD": "hunter2-secret"}
+	docker.crashChange = install.Deployment.Generation
+	docker.logs = "dy-test-app-web-1  | fatal: cannot open the database with password hunter2-secret\n"
+
+	result := runTask(t, a, install)
+	failure := result.Failure
+	if result.Success || result.ErrorCode != "HEALTH_CHECK_FAILED" || failure == nil || failure.Service != "web" ||
+		failure.Phase != "checking_health" || failure.Reason != "exit_nonzero" || failure.ExitCode == nil || *failure.ExitCode != 3 ||
+		failure.Diagnostic != "fatal: cannot open the database with password [redacted]" {
+		t.Fatalf("failed install = %#v, failure = %#v", result, failure)
+	}
+	if !slices.Equal(docker.commands, []string{"pull", "up", "logs", "down"}) || len(docker.instances) != 0 {
+		t.Fatalf("diagnostic was not captured before cleanup: commands %v, containers %v", docker.commands, docker.instances)
+	}
+}
+
+func TestFailedPlainConfigReportsProbeFailureAndRestoresPrevious(t *testing.T) {
+	probe := func(status int) (*httptest.Server, *apppackage.Probe) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(server.Close)
+		address := server.Listener.Addr().(*net.TCPAddr)
+		return server, &apppackage.Probe{Service: "web", Host: address.IP.String(), Port: address.Port, Path: "/", IntervalSeconds: 30, TimeoutSeconds: 5}
+	}
+	withProbe := func(task model.Task, health *apppackage.Probe) model.Task {
+		task.Plan.Compose.Services = maps.Clone(task.Plan.Compose.Services)
+		web := task.Plan.Compose.Services["web"]
+		web.Ports = []apppackage.Port{{Host: health.Host, Published: health.Port, Target: 80, Protocol: "tcp"}}
+		task.Plan.Compose.Services["web"] = web
+		task.Plan.Health = health
+		return task
+	}
+	_, healthy := probe(http.StatusNoContent)
+	_, failing := probe(http.StatusServiceUnavailable)
+
+	a, docker, install := testAgent(t)
+	install = withProbe(install, healthy)
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install = %#v", result)
+	}
+	shortVerification(t)
+	docker.logs = "dy-test-app-web-1  | listening on the wrong port\n"
+	change := withProbe(install, failing)
+	change.OperationID, change.Type, change.Deployment.Generation = "op_config", "apply_config", 2
+
+	result := runTask(t, a, change)
+	failure := result.Failure
+	if result.ErrorCode != "HEALTH_CHECK_FAILED" || failure == nil || failure.Service != "web" || failure.Phase != "checking_health" ||
+		failure.Reason != "http_probe_failed" || failure.Diagnostic != "listening on the wrong port" {
+		t.Fatalf("failed configuration = %#v, failure = %#v", result, failure)
+	}
+	if result.Report == nil || result.Report.State != "running" || result.Report.Health != "healthy" || a.store.load(change.Deployment.ID).Runtime.Generation != 1 {
+		t.Fatalf("previous deployment was not restored: report %+v", result.Report)
+	}
+	if !slices.Equal(docker.commands, []string{"pull", "up", "pull", "up", "logs", "up"}) {
+		t.Fatalf("diagnostic was not captured before rollback: commands %v", docker.commands)
+	}
+}
+
+func TestFailedPlainConfigRollbackMatchesThePreviousHealth(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		probe         bool
+		failingBefore bool
+		flakyBefore   bool
+		crashBefore   bool
+		failingAfter  bool
+		wantCode      string
+		wantState     string
+	}{
+		{name: "failing HTTP probe before the change", probe: true, failingBefore: true, wantCode: "PORT_CONFLICT", wantState: "running"},
+		{name: "crash looping before the change", crashBefore: true, wantCode: "PORT_CONFLICT", wantState: "degraded"},
+		{name: "healthy deployment that does not recover", probe: true, failingAfter: true, wantCode: "ROLLBACK_FAILED", wantState: "running"},
+		{name: "one failed probe of a healthy deployment", probe: true, flakyBefore: true, failingAfter: true, wantCode: "ROLLBACK_FAILED", wantState: "running"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a, docker, install := testAgent(t)
+			var status, flakes atomic.Int32
+			status.Store(http.StatusNoContent)
+			if test.probe {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if flakes.Add(-1) >= 0 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(int(status.Load()))
+				}))
+				t.Cleanup(server.Close)
+				address := server.Listener.Addr().(*net.TCPAddr)
+				web := install.Plan.Compose.Services["web"]
+				web.Ports = []apppackage.Port{{Host: address.IP.String(), Published: address.Port, Target: 80, Protocol: "tcp"}}
+				install.Plan.Compose.Services["web"] = web
+				install.Plan.Health = &apppackage.Probe{Service: "web", Host: address.IP.String(), Port: address.Port, Path: "/", IntervalSeconds: 30, TimeoutSeconds: 5}
+			}
+			if result := runTask(t, a, install); !result.Success {
+				t.Fatalf("install = %#v", result)
+			}
+			if test.failingBefore {
+				status.Store(http.StatusServiceUnavailable)
+			}
+			if test.flakyBefore {
+				flakes.Store(1)
+			}
+			if test.crashBefore {
+				docker.crashChange = install.Deployment.Generation
+				docker.instances = []container{{ID: strings.Repeat("c", 64), Name: "dy-test-app-web-1", Service: "web", State: "restarting", ExitCode: 3}}
+			}
+			if test.failingAfter {
+				docker.onFailedUp = func() { status.Store(http.StatusServiceUnavailable) }
+			}
+			shortVerification(t)
+			docker.failChange = 2
+			change := install
+			change.OperationID, change.Type, change.Deployment.Generation = "op_config", "apply_config", 2
+
+			result := runTask(t, a, change)
+			if result.ErrorCode != test.wantCode || result.Report == nil || result.Report.State != test.wantState {
+				t.Fatalf("failed configuration = %#v, report = %+v", result, result.Report)
+			}
+			if got := a.store.load(change.Deployment.ID).Runtime.Generation; got != 1 {
+				t.Fatalf("active recipe generation = %d", got)
+			}
+			if !slices.Equal(docker.commands, []string{"pull", "up", "pull", "up", "up"}) {
+				t.Fatalf("commands = %v", docker.commands)
+			}
+		})
+	}
+}
+
+func TestUninstallReportsContainersLeftInTheProject(t *testing.T) {
+	a, docker, install := testAgent(t)
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install = %#v", result)
+	}
+	shortVerification(t)
+	// Compose down keeps an exited "docker compose run" container.
+	docker.afterDown = []container{{ID: strings.Repeat("d", 64), Name: "dy-test-app-web-run-1", Service: "web", State: "exited", OneOff: "True"}}
+	uninstall := install
+	uninstall.OperationID, uninstall.Type, uninstall.DesiredState, uninstall.Deployment.Generation = "op_remove", "uninstall", "uninstalled", 2
+	result := runTask(t, a, uninstall)
+	if result.Success || result.ErrorCode != "UNINSTALL_INCOMPLETE" || result.Error != errorDetails["UNINSTALL_INCOMPLETE"] {
+		t.Fatalf("uninstall with a leftover container = %#v", result)
+	}
+
+	docker.afterDown = nil
+	retry := uninstall
+	retry.OperationID, retry.Deployment.Generation = "op_remove_again", 3
+	if result := runTask(t, a, retry); !result.Success || result.Report.State != "uninstalled" {
+		t.Fatalf("uninstall after removing the leftover = %#v", result)
+	}
+}
+
+func TestCanceledHealthBaselineIsNotRecorded(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The Agent stops while it probes the deployment before the change.
+		if requests.Add(1) == 2 {
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	a, _, install := testAgent(t)
+	address := server.Listener.Addr().(*net.TCPAddr)
+	web := install.Plan.Compose.Services["web"]
+	web.Ports = []apppackage.Port{{Host: address.IP.String(), Published: address.Port, Target: 80, Protocol: "tcp"}}
+	install.Plan.Compose.Services["web"] = web
+	install.Plan.Health = &apppackage.Probe{Service: "web", Host: address.IP.String(), Port: address.Port, Path: "/", IntervalSeconds: 30, TimeoutSeconds: 5}
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install = %#v", result)
+	}
+
+	change := install
+	change.OperationID, change.Type, change.Deployment.Generation = "op_config", "apply_config", 2
+	if _, err := a.execute(ctx, change); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted change returned %v, want the cancellation", err)
+	}
+	if operation := a.store.load(change.Deployment.ID).Operation; operation.PartialStartup != nil || operation.Phase == "applying" {
+		t.Fatalf("an interrupted probe was recorded as the deployment's health: %+v", operation)
+	}
+	if result := runTask(t, a, change); !result.Success || requests.Load() < 3 {
+		t.Fatalf("resumed change = %#v after %d probe requests", result, requests.Load())
 	}
 }
 
