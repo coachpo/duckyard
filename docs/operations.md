@@ -47,6 +47,8 @@ Web 只显示归类后的 Git 诊断，不转发 Git 的原始输出，因为其
 | `Git could not find the repository …` | 地址拼写和读取权限。很多托管平台对无权读取的私有仓库也报告不存在。 |
 | `Git transport is not allowed for this repository URL` | 专用配置中的 `insteadOf` 是否把来源改写成了其他协议。 |
 | `Git could not read the repository …` | 用下面的命令查看 Git 的原始输出。 |
+| `<文件>: not found in the Git commit` | 核对所选 ref、文件路径和大小写，并确认文件已提交；仅存在于工作区的文件不会被导入。 |
+| `must be a regular file in the Git commit`、`parent path … must be a directory in the Git commit` | 所需路径的叶项必须是普通文件，父级必须是目录。导入不会跟随符号链接或读取子模块内容。 |
 | `marketplace.yaml: …`、`<包目录>: …` | 索引或包文件。发布前用 [`duckyard-server validate`](app-package.md#发布到-git-marketplace) 检查。 |
 
 个人终端能克隆，不代表 Server 也能读取。需要原始输出时，在 Server 上以服务用户身份、用与拉取相同的环境运行 `git ls-remote`。输出只在自己的终端查看。`setsid` 让命令脱离终端，与 Server 一样无法交互。
@@ -212,7 +214,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 - **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。修复端口冲突或 Docker 故障后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
 - **托管启动失败。** 查看实例的 `services` 和操作的 `failure`，核对服务、阶段、原因、退出码或诊断。Agent 保留初始化状态和容器诊断。排除原因后在原实例执行 Start，继续未完成的任务。对照[依赖与初始化](app-package.md#依赖与初始化)区分 Start、Restart 和中断恢复。
-- **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，按当前修订号重提配置。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
+- **修改配置失败。** Agent 会尝试恢复先前部署。排除原因后，用 **Continue editing failed configuration** 恢复本次会话中的失败草稿，或按当前修订号通过 API 重提配置。如果草稿基于较旧的修订，先对照改过的非敏感字段旁的当前值，再选择 **Keep edits on revision …**；此操作不会提交，复核后再选择 **Apply configuration**。失败草稿不保存 Secret 值，需要时重新输入。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
 - **卸载失败。** 可再次向原实例发送 DELETE。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。
 
 ## 实例终端排障

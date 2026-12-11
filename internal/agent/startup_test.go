@@ -717,7 +717,7 @@ func TestManagedStartupReportsSanitizedContainerRuntimeError(t *testing.T) {
 	a, docker, task := testStartup(t)
 	docker.runtimeError = "OCI runtime denied alpha-line\rbeta-line: " + strings.Repeat("界", 2000)
 	docker.running["oneoff"] = container{
-		ID: strings.Repeat("b", 64), Service: "web", State: "exited", Labels: composeOneOffLabel + "=True",
+		ID: strings.Repeat("b", 64), Service: "web", State: "exited", OneOff: "True",
 	}
 	task.Plan.SecretRefs = map[string]string{"APP_SECRET": "ref"}
 	web := task.Plan.Compose.Services["web"]

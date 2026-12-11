@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -25,13 +26,20 @@ func writeMarketplaceFile(t *testing.T, path string, data []byte) {
 func commitMarketplace(t *testing.T, dir string) string {
 	t.Helper()
 	for _, args := range [][]string{{"init", "--quiet", "--template="}, {"add", "--all"}, {"commit", "--quiet", "--allow-empty", "-m", "snapshot"}} {
-		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
+		marketplaceGit(t, dir, args...)
 	}
 	return (&url.URL{Scheme: "file", Path: dir}).String()
+}
+
+func marketplaceGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func problemsOf(t *testing.T, err error) Problems {
@@ -68,6 +76,8 @@ func TestValidateMarketplaceMatchesGitImport(t *testing.T) {
 	writePackage("duplicate", app, compose)
 	writePackage("missing", app, nil)
 	writePackage("file-link", nil, compose)
+	writePackage("file-tree", nil, compose)
+	writeMarketplaceFile(t, filepath.Join(dir, "packages", "file-tree", "app.yaml", "README"), []byte("not a file"))
 	writePackage("large", append(bytes.Clone(app), bytes.Repeat([]byte("#"), MaxPackageFileBytes)...), compose)
 	if err := os.Symlink("good", filepath.Join(dir, "packages", "dir-link")); err != nil {
 		t.Fatal(err)
@@ -76,7 +86,7 @@ func TestValidateMarketplaceMatchesGitImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte(`name: Test
-packages: [packages/good, packages/broken, packages/duplicate, packages/missing, packages/file-link, packages/dir-link, packages/large, ../outside]
+packages: [packages/good, packages/broken, packages/duplicate, packages/missing, packages/file-link, packages/file-tree, packages/dir-link, packages/dir-link/nested, packages/large, ../outside]
 `))
 	repositoryURL := commitMarketplace(t, dir)
 
@@ -91,12 +101,22 @@ packages: [packages/good, packages/broken, packages/duplicate, packages/missing,
 		return out
 	}
 	want := []string{"packages/broken", "packages/duplicate", "packages/missing/compose.yaml", "packages/file-link/app.yaml",
-		"packages/dir-link/app.yaml", "packages/large/app.yaml", "marketplace.yaml"}
+		"packages/file-tree/app.yaml", "packages/dir-link/app.yaml", "packages/dir-link/nested/app.yaml", "packages/large/app.yaml", "marketplace.yaml"}
 	if !slices.Equal(paths(local), want) || !slices.Equal(paths(imported), want) {
 		t.Fatalf("problem locations differ:\nlocal:    %q\nimported: %q\nwant:     %q", local, imported, want)
 	}
 	if local[0] != imported[0] {
 		t.Errorf("package errors differ: %q != %q", local[0], imported[0])
+	}
+	wantFileProblems := Problems{
+		{"packages/missing/compose.yaml", "not found in the Git commit"},
+		{"packages/file-link/app.yaml", "must be a regular file in the Git commit"},
+		{"packages/file-tree/app.yaml", "must be a regular file in the Git commit"},
+		{"packages/dir-link/app.yaml", `parent path "packages/dir-link" must be a directory in the Git commit`},
+		{"packages/dir-link/nested/app.yaml", `parent path "packages/dir-link" must be a directory in the Git commit`},
+	}
+	if got := imported[2 : 2+len(wantFileProblems)]; !slices.Equal(got, wantFileProblems) {
+		t.Errorf("Git file diagnostics = %q, want %q", got, wantFileProblems)
 	}
 
 	writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte("name: Test\npackages: [packages/good]\n"))
@@ -106,6 +126,46 @@ packages: [packages/good, packages/broken, packages/duplicate, packages/missing,
 	}
 	if snapshot, err := FetchMarketplace(context.Background(), repositoryURL, "", ""); err != nil || len(snapshot.Packages) != 1 {
 		t.Fatalf("valid marketplace import: %+v %v", snapshot, err)
+	}
+}
+
+func TestFetchMarketplaceRequiresCommittedIndex(t *testing.T) {
+	dir := t.TempDir()
+	repositoryURL := commitMarketplace(t, dir)
+	writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte("name: Test\npackages: []\n"))
+	if err := ValidateMarketplace(dir); err != nil {
+		t.Fatalf("valid working tree rejected: %v", err)
+	}
+	_, err := FetchMarketplace(t.Context(), repositoryURL, "", "")
+	want := Problems{{"marketplace.yaml", "not found in the Git commit"}}
+	if got := problemsOf(t, err); !slices.Equal(got, want) {
+		t.Fatalf("Git diagnostics = %q, want %q", got, want)
+	}
+}
+
+func TestFetchMarketplaceRejectsGitlinks(t *testing.T) {
+	linked := t.TempDir()
+	commitMarketplace(t, linked)
+	oid := marketplaceGit(t, linked, "rev-parse", "HEAD")
+	for _, test := range []struct {
+		name, gitlink string
+		want          Problem
+	}{
+		{"index", "marketplace.yaml", Problem{"marketplace.yaml", "must be a regular file in the Git commit"}},
+		{"package file", "packages/linked/nested/app.yaml", Problem{"packages/linked/nested/app.yaml", "must be a regular file in the Git commit"}},
+		{"ancestor", "packages/linked", Problem{"packages/linked/nested/app.yaml", `parent path "packages/linked" must be a directory in the Git commit`}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeMarketplaceFile(t, filepath.Join(dir, "marketplace.yaml"), []byte("name: Test\npackages: [packages/linked/nested]\n"))
+			repositoryURL := commitMarketplace(t, dir)
+			marketplaceGit(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+oid+","+test.gitlink)
+			marketplaceGit(t, dir, "commit", "--quiet", "-m", "record Gitlink")
+			_, err := FetchMarketplace(t.Context(), repositoryURL, "", "")
+			if got := problemsOf(t, err); !slices.Equal(got, Problems{test.want}) {
+				t.Fatalf("Git diagnostics = %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 

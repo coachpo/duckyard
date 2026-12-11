@@ -205,13 +205,18 @@ type publishedPort struct {
 	Protocol string `json:"Protocol"`
 }
 
+// Request complete IDs without collecting the unbounded command and label display fields.
+const composeStatusFormat = `{"ID":{{json .ID}},"Name":{{json .Name}},"Service":{{json .Service}},` +
+	`"State":{{json .State}},"Health":{{json .Health}},"OneOff":{{json (.Label "` + composeOneOffLabel + `")}},` +
+	`"ExitCode":{{json .ExitCode}},"Publishers":{{json .Publishers}}}`
+
 type container struct {
 	ID         string          `json:"ID"`
 	Name       string          `json:"Name"`
 	Service    string          `json:"Service"`
 	State      string          `json:"State"`
 	Health     string          `json:"Health"`
-	Labels     string          `json:"Labels"`
+	OneOff     string          `json:"OneOff"`
 	ExitCode   int             `json:"ExitCode"`
 	Publishers []publishedPort `json:"Publishers"`
 }
@@ -226,11 +231,11 @@ type composeRuntime interface {
 }
 
 func (d docker) containers(ctx context.Context, dir, project string, generation int64) ([]container, error) {
-	output, err := d.compose(ctx, dir, project, generation, "ps", "--all", "--no-trunc", "--format", "json")
+	output, err := d.compose(ctx, dir, project, generation, "ps", "--all", "--no-trunc", "--format", composeStatusFormat)
 	if err != nil {
 		return nil, err
 	}
-	containers, err := decodeDockerList[container](output)
+	containers, err := decodeDockerRows[container](output)
 	if err != nil {
 		return nil, err
 	}
@@ -288,17 +293,8 @@ func (d docker) containerError(ctx context.Context, dir, id string) string {
 	return detail
 }
 
-// Compose v2 releases have emitted both JSON arrays and newline-delimited objects.
-func decodeDockerList[T any](output []byte) ([]T, error) {
+func decodeDockerRows[T any](output []byte) ([]T, error) {
 	var values []T
-	output = bytes.TrimSpace(output)
-	if len(output) == 0 {
-		return values, nil
-	}
-	if output[0] == '[' {
-		err := json.Unmarshal(output, &values)
-		return values, err
-	}
 	decoder := json.NewDecoder(bytes.NewReader(output))
 	for {
 		var value T
@@ -333,7 +329,7 @@ func (d docker) stats(ctx context.Context, containers []container) model.Resourc
 	if err != nil {
 		return model.Resources{}
 	}
-	stats, err := decodeDockerList[containerStats](output)
+	stats, err := decodeDockerRows[containerStats](output)
 	if err != nil || len(stats) != len(args)-4 {
 		return model.Resources{}
 	}
@@ -433,24 +429,26 @@ func containerState(plan apppackage.Plan, containers []container) (state, health
 	if plan.HasStartupDependencies() {
 		return managedContainerState(plan, containers)
 	}
-	if len(containers) == 0 {
-		return "stopped", "unknown"
-	}
+	managed := 0
 	live := 0
 	degraded := false
 	checking := false
 	unhealthy := false
 	healthy := false
 	running := make(map[string]bool, len(containers))
-	for _, container := range containers {
-		switch container.State {
+	for _, c := range containers {
+		if !isManagedContainer(plan, c) {
+			continue
+		}
+		managed++
+		switch c.State {
 		case "running":
 			live++
-			running[container.Service] = true
+			running[c.Service] = true
 		case "restarting", "dead", "paused":
 			degraded = true
 		}
-		health := containerHealth(container, plan.Compose.Services[container.Service].Healthcheck)
+		health := containerHealth(c, plan.Compose.Services[c.Service].Healthcheck)
 		checking = checking || health == "starting"
 		unhealthy = unhealthy || health == "unhealthy"
 		healthy = healthy || health == "healthy"
@@ -458,13 +456,8 @@ func containerState(plan apppackage.Plan, containers []container) (state, health
 	if live == 0 && !degraded {
 		return "stopped", "unknown"
 	}
-	if live != len(containers) || len(running) != len(plan.Compose.Services) || unhealthy {
+	if live != managed || len(running) != len(plan.Compose.Services) || unhealthy {
 		return "degraded", "unhealthy"
-	}
-	for service := range plan.Compose.Services {
-		if !running[service] {
-			return "degraded", "unhealthy"
-		}
 	}
 	if checking {
 		return "running", "starting"

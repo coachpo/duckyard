@@ -1,7 +1,7 @@
 import { Activity, ChevronRight, CircleDot, Play, RotateCcw, RotateCw, Square, Trash2 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { api, dateTime, key, missing, pending, title, useQuery, write } from './api'
+import { api, APIError, dateTime, key, missing, pending, title, useQuery, write } from './api'
 import type { Accepted, Host, Instance, LogLine, Operation, OperationEvent, Resources, RetainedData, ServiceReport } from './api'
 import { ConfigInput, DetailLink, Form, FormActions, Header, Help, Loading, Modal, Notice, Panel, PortsInUse, ResourceView, Status } from './components'
 import { decodeConfigResponse, encodeConfigRequest, isSecret } from './config'
@@ -223,7 +223,7 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
       {keepConfigEditor && <div hidden={section !== 'configuration'}>
         <ConfigEditor key={configDraft?.recoveryId} instance={instance} disabled={busy || removing} working={working} setWorking={setWorking}
           heading={configHeading} draft={configDraft} setDraft={setConfigDraft} onDiscard={discardConfiguration}
-          onSubmitStart={startConfigurationSubmission} />
+          onSubmitStart={startConfigurationSubmission} refreshInstance={refreshInstance} instanceError={query.error} />
       </div>}
       {section === 'logs' && <Logs path={path} stale={stale} />}
       {section === 'terminal' && <ContainerTerminal path={path} />}
@@ -323,19 +323,24 @@ function configPatch(config: Config, base: Config, fields: ConfigField[]) {
   return patch
 }
 
-function ConfigEditor({ instance, disabled, working, setWorking, heading, draft, setDraft, onDiscard, onSubmitStart }: {
+function ConfigEditor({ instance, disabled, working, setWorking, heading, draft, setDraft, onDiscard, onSubmitStart, refreshInstance, instanceError }: {
   instance: Instance; disabled: boolean; working: boolean; setWorking: (working: boolean) => void;
   heading: RefObject<HTMLHeadingElement | null>; draft?: EditorDraft
   setDraft: (update: (prior?: EditorDraft) => EditorDraft) => void; onDiscard: () => void
   onSubmitStart: () => (accepted: Accepted, draft: ConfigDraft) => void
+  refreshInstance: () => void; instanceError?: string
 }) {
   const fields = instance.configFields ?? []
   const [error, setError] = useState<string>()
+  const [rejectedRevision, setRejectedRevision] = useState<number>()
+  const applyButton = useRef<HTMLButtonElement>(null)
   const base = instance.config ?? {}
   const patch = configPatch(draft?.config ?? {}, base, fields)
   const changed = Object.keys(patch).length > 0
   const revision = draft?.revision ?? instance.revision
   const stale = changed && instance.revision !== revision
+  const waitingForRevision = instance.revision === rejectedRevision
+  const canApply = changed && !disabled && !working && !stale && !waitingForRevision
 
   function update(name: string, value?: ConfigValue) {
     setError(undefined)
@@ -349,7 +354,14 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
     })
   }
 
+  function keepEditsOnCurrentRevision() {
+    setError(undefined)
+    setDraft((prior) => ({ ...prior, config: patch, revision: instance.revision }))
+    window.requestAnimationFrame(() => applyButton.current?.focus())
+  }
+
   async function save() {
+    if (!canApply) return
     const onQueued = onSubmitStart()
     setWorking(true)
     setError(undefined)
@@ -366,7 +378,12 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
       }
       onQueued(accepted, { config, revision, reenterSecrets })
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Configuration could not be queued.')
+      if (failure instanceof APIError && failure.code === 'REVISION_CONFLICT') {
+        setRejectedRevision(revision)
+        refreshInstance()
+      } else {
+        setError(failure instanceof Error ? failure.message : 'Configuration could not be queued.')
+      }
     } finally {
       setWorking(false)
     }
@@ -379,6 +396,8 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
     </div>
     <div className="settings-panel">
       {fields.length ? <Form onSubmit={save} error={error}>
+        {waitingForRevision && !instanceError && <Loading label="Loading the latest configuration…" />}
+        {stale && <Notice>Configuration was updated elsewhere. Compare your edits with the current values before keeping them.</Notice>}
         <fieldset disabled={disabled || working}>
           <legend className="sr-only">Configuration fields</legend>
           {!!instance.ports?.length && fields.some((field) => field.type === 'integer' && !field.immutable)
@@ -387,14 +406,17 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
             const secret = isSecret(field)
             return <ConfigInput key={field.key} field={field} current={base[field.key]} value={draft?.config[field.key] ?? (secret ? undefined : base[field.key] ?? field.default)}
               onChange={(value) => update(field.key, value)}
-              editing configured={instance.configuredSecrets?.includes(field.key)} />
+              editing configured={instance.configuredSecrets?.includes(field.key)} showCurrent={stale && Object.hasOwn(patch, field.key)} />
           })}
         </fieldset>
-        {stale && <Notice>Configuration was updated elsewhere. Discard changes to load the latest revision.</Notice>}
         {disabled && <p className="inline-empty">Configuration is unavailable while an operation is pending or the application is removed.</p>}
         <div className="form-actions">
           {hasConfigDraft(draft) && <button type="button" className="button" disabled={working} onClick={() => { setError(undefined); onDiscard() }}>Discard changes</button>}
-          <button className="button primary" type="submit" disabled={!changed || disabled || stale || working}>{working ? 'Submitting…' : 'Apply configuration'}</button>
+          {stale && <button type="button" className="button" disabled={disabled || working} onClick={keepEditsOnCurrentRevision}>Keep edits on revision {instance.revision}</button>}
+          <button ref={applyButton} className="button primary" type="submit" disabled={!canApply} onKeyDown={(event) => {
+            // A held Enter can repeat after focus moves here from Keep edits.
+            if (event.key === 'Enter' && event.repeat) event.preventDefault()
+          }}>{working ? 'Submitting…' : 'Apply configuration'}</button>
         </div>
       </Form> : <p className="inline-empty">This package has no configurable fields.</p>}
     </div>

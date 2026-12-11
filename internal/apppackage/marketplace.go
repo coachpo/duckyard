@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -200,23 +201,43 @@ func FetchMarketplace(ctx context.Context, repositoryURL, ref, configFile string
 		return Marketplace{}, fmt.Errorf("resolve Git commit: %w", err)
 	}
 	snapshot := Marketplace{Commit: strings.TrimSpace(string(out)), Ref: ref}
-	read := func(path string) ([]byte, error) {
-		out, err := git("--literal-pathspecs", "ls-tree", "-zl", "--full-tree", snapshot.Commit, "--", path)
+	listEntry := func(name string) ([]byte, error) {
+		return git("--literal-pathspecs", "ls-tree", "-zl", "--full-tree", snapshot.Commit, "--", name)
+	}
+	read := func(name string) ([]byte, error) {
+		out, err := listEntry(name)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		metadata, name, _ := strings.Cut(string(out), "\t")
+		if len(out) == 0 {
+			// Git also returns no entry below a symlink or another non-tree object.
+			for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+				entry, err := listEntry(parent)
+				if err != nil {
+					return nil, fmt.Errorf("%s: inspect parent path %q: %w", name, parent, err)
+				}
+				if len(entry) == 0 {
+					continue
+				}
+				if !strings.HasPrefix(string(entry), "040000 tree ") {
+					return nil, Problem{name, fmt.Sprintf("parent path %q must be a directory in the Git commit", parent)}
+				}
+				break
+			}
+			return nil, Problem{name, "not found in the Git commit"}
+		}
+		metadata, actualName, _ := strings.Cut(string(out), "\t")
 		fields := strings.Fields(metadata)
-		if name != path+"\x00" || len(fields) != 4 ||
+		if actualName != name+"\x00" || len(fields) != 4 ||
 			(fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
-			return nil, Problem{path, "must be a regular file in the Git commit"}
+			return nil, Problem{name, "must be a regular file in the Git commit"}
 		}
 		if size, err := strconv.ParseInt(fields[3], 10, 64); err != nil || size > MaxPackageFileBytes {
-			return nil, Problem{path, "exceeds 1 MiB"}
+			return nil, Problem{name, "exceeds 1 MiB"}
 		}
 		out, err = git("cat-file", "blob", fields[2])
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		return out, nil
 	}

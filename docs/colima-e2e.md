@@ -768,6 +768,9 @@ M05 使用 `POST /api/v1/marketplaces/$source_id/sync`。创建 `$fixture/hold-s
 
 M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 `syncError` 仍在，再登录执行修复同步。也可在 B 阶段短暂替换 `git-client-password` 发一次失败同步，核对鉴权错误同样保留 B，然后恢复测试密码。
 
+- **M02–M04 Gitlink 变体。** 在本轮夹具的不同 ref 中，分别用 `git update-index --add --replace --cacheinfo "160000,$test_oid,$gitlink_path"` 把根索引、包文件或其祖先目录替换为指向测试 commit 的 Gitlink。提交已暂存的索引，不重新 `git add`。把测试 ref 更新到本轮 `$fixture/market.git`，若走 SSH 则同步更新 VM 中的 `ssh-market.git` 副本。用 `git ls-tree` 确认相应副本中的模式 `160000`。导入时，根索引和包文件应报告不是普通文件，祖先则应报告该路径不是目录；均为 `422 MARKETPLACE_IMPORT_FAILED`，无新来源。
+- **M03 缺失凭据变体。** 保持同一个 HTTPS 源和 CA，在独立测试 Server 配置中不设置 helper，再添加相同 ref。确认 TLS 成功、源在无 Authorization 时返回 `401`，Duckyard 返回 `422 MARKETPLACE_IMPORT_FAILED` 及 Git 鉴权诊断，不注册来源。错误凭据变体应在挑战后向源发送 Authorization、仍返回 `401`；取证只记录凭据有无及校验结果，不记录值。
+
 ### App 生命周期与观察
 
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
@@ -780,6 +783,12 @@ M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 
 | A06 卸载与保留 | Whoami、Probe 和故障实例已完成其他用例。UI **Uninstall app** 后先 Cancel，复核无任务，再确认；API 对另一实例 DELETE。另试 `?purge=true`、已卸载实例 Start 与复用原实例 ID | `purge` `422 INVALID_ACTION`。正常卸载 `202→succeeded`，全局和 Host 列表移除，按 ID 查询 `uninstalled` 且历史保留。无项目容器与网络，端口连接失败，Probe 原 sentinel 在原目录。已卸载实例 Start `409 INSTANCE_UNINSTALLED`，新安装复用 ID `409 INSTANCE_EXISTS` | `A06/` 保存卸载回执/历史、列表差异、容器/网络空结果、连接退出码和保留数据。全轮验收后清理专用 VM |
 | A07 托管启动与普通重启 | 目标 Host 宣告 `managedStartupSupported`。从 Catalog 安装[托管启动测试包](#托管启动测试包)。确认 `db` 的健康检查为 `starting` 且下游尚未启动。先创建 `allow-migration` 和 `finish-migration`，再创建 `db-ready`。安装成功后在原实例执行 Restart | `db` 就绪后初始化才开始，`setup` 和 `migrate` 均以 0 退出并显示 `completed`。VM 请求 `/` 返回 200 及预期 message 和本轮 sentinel。Restart 后常驻服务重新启动，两个初始化容器的 ID、启动时间及各自的一条记录保持一致，HTTP 恢复 | `A07/` 保存来源 commit、安装和重启 Operation、门槛前后的 Engine 与服务状态、初始化日志行数及 HTTP。按正常入口卸载 |
 | A08 沿用已卸载实例的数据 | Host 宣告 `dataInheritanceSupported`。从固定的 file 来源依次在同一 Host 安装 Probe 实例 X、A、B，使用三个新 ID 和不同的 `RUN_MARKER`。每次传入仅用于测试的 `API_SECRET`，将 `HOST_PORT` 设置为 VM 中的空闲端口。先正常安装并卸载 X，从卸载结果点 **Reinstall with retained data**，选择版本并确认沿用数据后安装 A。卸载 A 后查询 `GET /api/v1/hosts/{id}/retained-data?packageId=e2e-probe`，用另一个新 ID 直接提交 `inheritDataFrom` 为 X 的安装请求，再从 A 沿用数据安装 B | 卸载结果的链接带入原包与 Host。安装表单预选已验证可沿用的 X。A 和 B 安装成功且 `/` 返回 X 写入的 sentinel，各自的 `data/data/sentinel` 内容与 X 相同，直接来源部署下的 `data/` 已移走。A 卸载后，候选列表包括 A 且排除 X，显式选择 X 返回 `409 INHERIT_SOURCE_CLAIMED`，`detail` 指明 A | `A08/` 保存表单中的选择、安装和卸载的 Operation、候选列表、拒绝响应、三个 `deploymentId`、VM HTTP、sentinel 及目录检查。按正常入口卸载 B |
+
+A01/A03 的一次性容器变体在专用 Host 给运行中的测试项目添加一个已退出的 `docker compose run` 容器，以及一个不在包定义中的孤立容器。确认两者仍被 `docker compose ps --all` 列出，但不会改变应用的 `running/healthy`，也不会阻止 Stop 或 Start 的正常验证。保存项目容器清单、实例状态和重新启动后的 HTTP 结果，卸载前只移除本用例创建的额外容器。
+
+A01 的长命令变体使用带 HTTP 健康检查的测试包，令多个已声明服务分别使用较长的普通命令参数，使 `docker compose ps --all --no-trunc --format json` 的输出超过 256 KiB。安装仍须到达 `succeeded` 并上报 `running/healthy`。核对项目服务、端口、发布服务的实际 HTTP 响应，并用实例终端目标接口核对运行服务的完整容器 ID。只记录原状态输出的字节数，不保存全量命令或标签。
+
+A02 的并发配置变体在 Web 保留一个草稿，另用 API 或另一标签页更新同一实例的配置并等待成功。确认旧表单显示已修改字段的当前值、保留草稿，且不能直接提交。选择 **Keep edits on revision …** 后不产生新 Operation；再次提交时使用新修订号，补丁不包含未编辑的字段。
 
 A08 的并行认领变体在常规安装和定向重装各打开一份指向同一来源的表单，再由另一安装先认领。两份旧表单均应在 `409 INHERIT_SOURCE_CLAIMED` 后显示接替实例、刷新候选并保留输入。常规表单可以改选或清空选择，定向表单只接受原来源。
 
@@ -853,6 +862,7 @@ print(json.dumps({
 ```
 
 - **F02 回执门槛**。停止 Probe，创建 `data/data/fail-health`，提交 Start。等 Engine 容器启动、HTTP 503 且指定 Operation 进入 `checking_health`，立即停止本轮 Server 并确认进程退出。移除标志以便在验证窗口内得到 200。等 `completed`、`hasResult=true` 且 `reported=false`，记录容器 ID/StartedAt，再停 Agent。依次启动原 Server 和原 Agent，验证补报前后 StartedAt 一致。断连阶段停止/启动操作要明确使用本轮 PID 和单元。
+- **F05 并发配置变体**。在打开失败草稿之前，用另一标签页成功应用新配置。确认 **Continue editing failed configuration** 仍恢复非敏感编辑，Secret 输入为空；使用 A02 的复核步骤时提交最新修订且保留另一页未被草稿修改的值。
 - **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<VM 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
 - **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
 - **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL "$agent_unit"` 中断本轮 Agent。确认原进程退出、迁移容器仍在运行，再用 `start_agent` 和原状态目录启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
@@ -931,3 +941,89 @@ E03 用输入框读取令牌，本轮未实测 E03 与 A01 的系统剪贴板写
 | A08 并行认领 | 复用 Whoami 镜像并声明目录存储。另一安装先认领来源后，两个打开的表单均收到 `409 INHERIT_SOURCE_CLAIMED`，显示接替实例、刷新候选并保留输入。定向重装仍禁止提交。常规表单可以清空选择，改选后实际安装 `202→succeeded`，应用返回 HTTP 200，VM 数据目录保留第二个来源的 sentinel。 |
 
 本轮未重新执行 F01 的 attention 筛选及重复变更，也未用实机重跑 F05 的健康故障变体。任务详情 HTTP 503、首次心跳前及 Docker 未就绪由浏览器替身覆盖。
+
+### 2026-12-11 未提交工作区复核
+
+基于 `6cd8de0dfc80ce6098bcfcda670d24e8c4a99988` 的工作区，使用本机 HTTPS Server、Colima 0.10.3 独占 profile `dycbaf3b`（VZ、Linux aarch64、Docker Engine 29.5.2、校验过的系统级 Compose 2.39.4）。以下是用例变体，不更新上表通过提交或评估基点。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| A01/A03/A06：一次性容器 | 内置 Whoami 安装成功且 VM HTTP 200。一次性容器仍在运行时，Stop `succeeded` 并上报 `stopped/unknown`，应用端口断开。单独停止该容器后，Start `succeeded` 且应用恢复 `running/healthy` 和 HTTP 200。一次性容器继续保留为 exited 时，PATCH 成功至 revision 2，Restart 成功。移除测试容器后正常卸载，项目容器和网络均为空。 |
+| A02：并发修订 | Firefox 在 320px 视口登录并从 Catalog 安装 Whoami。保留显示名草稿，再通过独立 API 请求改显示名及端口；旧修订 PATCH 返回 `409 REVISION_CONFLICT`。界面同时显示草稿和当前名称，不允许直接提交。**Keep edits on revision 2** 不改变 Operation；**Apply configuration** 仅发送显示名和 revision 2。成功至 revision 3 后，另一请求设置的端口仍返回 HTTP 200，响应含草稿名称。卸载 `202→succeeded`。 |
+| A01/A06：长命令 | 三个服务各包含 90 KiB 普通参数，真实项目的默认完整 `compose ps` 输出为 281,111 B。修复后的真实安装 `succeeded`，三个服务运行，实例 `running/healthy`，VM 的 `127.0.0.1:19582`（`web:80/tcp`）返回 HTTP 200 和 `compose-output-ready`；终端候选为三个运行服务，没有打开终端会话。加入已退出的 one-off 后，新心跳仍为 `running/healthy`。移除测试 one-off 后卸载成功、项目容器及网络均为空。 |
+
+独立 Compose 夹具用 `ps --all --no-trunc` 比较新旧格式（281,246 B 和 893 B），确认完整容器 ID、服务、状态、健康、端口、退出码和 one-off 标签一致。实际环境未重做 F05 并发失败草稿、孤立容器变体和 Compose 5 验证；前两者由浏览器或 Go 替身覆盖。
+
+### Compose 5 补充验收
+
+2026-12-11，基于 `6cd8de0dfc80ce6098bcfcda670d24e8c4a99988` 的未提交工作区。使用独占 Colima 0.10.3 profile `dyd6e0f0`（Linux aarch64、Docker Engine 29.5.2）。在 Agent 实际使用的环境中执行 `docker compose version --short` 得 `5.5.0`；系统级插件来自 Docker Compose 发布资产，SHA-256 核对通过。此变体不替代上表的 Compose v2 记录。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| E03、A01–A03、A06 | 真实 Linux Agent 完成 HTTPS 注册并上报 `online/ready`。两服务测试包安装成功；重放同一幂等键返回原 Operation。运行态配置、Stop、停止态配置、Start、Restart 均 `succeeded`，修订从 1 增至 3。VM 回环 HTTP 响应依次为 `a → b → 无连接 → 无连接 → c → c`，Restart 后容器 `StartedAt` 改变。卸载 `202→succeeded`，实例退出列表，项目容器和网络为空，VM HTTP 返回 `curl: (7) Failed to connect`。 |
+| T01、T02 | Chromium 使用管理员会话经真实 WSS 连接 `worker`。Auto 和手选 `sh` 均进入 `/bin/sh`（UID/GID `10001/10001`），`stty size` 随窗口从 `25×89` 变为 `29×112`。UTF-8 粘贴、Ctrl+C、主动断开、重连和 `exit 7` 通过。连接中执行 Restart，原会话收到 `deployment_changed` 并结束，任务成功。三次会话在 Engine 事件中各对应两个 exec，均确认 `Running:false`；正常 `exit 7` 的 TTY 退出码为 7。 |
+
+本轮未覆盖完整 Compose 5 矩阵、托管初始化恢复、Bash/ash 候选、多 Host 隔离，或 Agent/Server 重启时的终端回收。专用 profile 和测试凭据已移除。
+
+### Compose 5 托管恢复与终端回收
+
+2026-12-11，基于 `6cd8de0dfc80ce6098bcfcda670d24e8c4a99988` 的未提交工作区。使用独占 Colima 0.10.3 profile `dy2bc4e7`（Linux arm64、Docker Engine 29.5.2），Agent 环境下 `docker compose version --short` 返回 `5.5.0`，系统级插件来自 Docker Compose 发布资产并通过 SHA-256 校验。托管测试包来自本轮独立 file Marketplace 的 commit `7028b0243a69ddb3dab11a734f033ec85e15a805`。不更新已验提交或评估基点。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| A07：托管初始化和普通重启 | DB 健康检查为 `starting` 时项目只有 DB。释放就绪门槛后，Engine 时间戳确认 `setup` 完成、`migrate` 完成、Web 启动的顺序；两项初始化退出码均为 0。安装和 Restart 均 `succeeded`，前后 HTTP 都为 200。Restart 改变 DB、Web 的 `StartedAt`，两个初始化容器的 ID、`StartedAt` 和日志行数 `1/1` 保持不变。 |
+| F08：失败后中断并接续 | 初装 `failed/HEALTH_CHECK_FAILED`，诊断为 `migrate / applying / exit_nonzero`、退出码 17、`fixture migration denied`，未创建 Web 容器。重试 Start `op_5457c3caa4c162f728e54b81254b930e9c60501a0d3cf77f` 持久记录为 `applying` 且无结果、迁移容器正在运行且已写第 2 行时，对本轮 Agent 发 `SIGKILL`。用原状态重启后，原 Host 回到就绪；迁移容器 ID 和 `StartedAt` 未变。释放门槛后同一 Operation `succeeded`，迁移退出 0，初始化日志行数为 `1/2`，Web 返回 HTTP 200 和预期标记。 |
+| T02：仅重启 Agent | Chromium 经真实 WSS 执行命令后停止原 Agent。旧会话收到 `agent_disconnected`，对应 guard 和 TTY 的 Engine `Running` 均从 true 变为 false。Server 持续健康，应用 HTTP 200，容器 ID 和 `StartedAt` 不变。用原 Agent 状态启动后收到原 Host 的新心跳，可建立新的终端会话。 |
+| T02：仅重启 Server | 在真实终端运行时以 `SIGTERM` 停止 Server。旧会话收到 `server_closed`，两个 exec 的 `Running` 均从 true 变为 false，停机期间应用仍返回 HTTP 200，容器 ID 和 `StartedAt` 不变。用原状态启动后 CA 不变，旧 Cookie 返回 `401`；重新登录后原 Host 上报新心跳，新终端可执行命令并正常断开。 |
+
+A07、F08 和终端实例均 `202→succeeded` 卸载；项目容器和网络为空，VM HTTP 返回 `curl: (7)`，数据哨兵仍在原目录。测试 Marketplace 已移除。
+
+终端重启变体未覆盖对活跃会话的 `SIGKILL`、非 `sh` 候选或多 Host。F08 的 Agent `SIGKILL` 只针对正在执行的初始化任务。
+
+### 本地 Git gitlink 导入
+
+2026-12-11，通过真实本地 HTTPS Server 向 `/api/v1/marketplaces` 提交 `file:///` 测试来源。`git ls-tree` 确认三个测试位置都是 `160000 commit`。有效 ref 返回 `201`。gitlink 位于根索引或包文件位置时，返回 `422 MARKETPLACE_IMPORT_FAILED`，原因是 `must be a regular file in the Git commit`；位于包文件的父路径时，同一错误码指出该父路径 `must be a directory in the Git commit`。失败请求未注册来源，有效来源保持不变。
+
+### Compose 5 强制中断、Bash/ash 与双 Host 隔离
+
+2026-12-11，基于 `6cd8de0dfc80ce6098bcfcda670d24e8c4a99988` 的未提交工作区。两台独占 Colima 0.10.3 profile `dya175ca`（A）和 `dy1d4675`（B）均为 Linux arm64，分别运行 Docker Engine 29.5.2，Engine ID 不同。系统级 Compose 5.5.0 发布二进制通过 SHA-256 校验。不更新已验提交或评估基点。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| H01：任务、运行时和界面隔离 | A 停止处理任务时，使用 B 的 mTLS 身份领取得到 `204`，提交 A 的结果得到 `404 NOT_FOUND`。A 的 HEAD 得到 `405`（`Allow: GET`）；原任务始终 `queued`，恢复 A 后仍由原 Host 执行并成功。A、B 各装一份实例，分别在 VM 回环端口 `19882` 返回 `h01-a-retry`、`h01-b-retry`，对端 Engine 均无该项目的容器或网络。两个 Host API 与 Chromium 的 Host 详情都只列己方实例；在线 Host 为 1 或 2 时，分别汇总 2 或 4 个 CPU 核，内存和磁盘容量与在线项求和一致。 |
+| T01/T03：显式 Bash 和 ash | Chromium 经真实 WSS 连接 A 的 `worker`，显式 `bash` 进入 `/bin/bash`，执行命令读得 `5.2.37(1)-release`；Bash 启动文件未写入测试标记。显式 `ash` 进入 `/bin/ash`，运行中的 shell 可执行文件为 `/bin/busybox`。两者执行 `id` 得 UID/GID `10001/10001`。 |
+| T02：仅对活跃终端的 Agent 发 `SIGKILL` | 发信号前 guard 与 TTY 的 `Running` 均为 true。Agent 原进程退出后，浏览器收到 `agent_disconnected`，两 exec 均 `Running:false`；Server 健康，应用 HTTP 200、容器 ID 和 `StartedAt` 不变。用原状态启动 Agent 后，原 Host 上报新心跳，浏览器可开新会话。 |
+| T02：仅对活跃终端的 Server 发 `SIGKILL` | 原 Server 进程退出，浏览器 WSS 无退出帧即关闭；两 exec 均由 `Running:true` 变为 `false`。停机期间应用 HTTP 200、容器 ID 和 `StartedAt` 不变。Server 以原状态启动后 CA 不变，旧 Cookie 得 `401`；重新登录后原 Host 上报新心跳，并可打开和正常关闭新的真实 ash 会话。 |
+
+安装夹具首试缺少 `/bin/httpd`，操作 `HEALTH_CHECK_FAILED`；正常卸载后改用包含 HTTP 服务的临时镜像，以新实例 ID 复验通过。最终 A/B 卸载均 `succeeded`，各自 Engine 的项目容器和网络为空，两个 VM 的 `19882` 均返回 `curl: (7)`。
+
+### 本地 HTTPS 与 SSH Git gitlink 导入
+
+2026-12-11，用同一未提交工作区构建真实 Duckyard HTTPS Server，分别连接本机回环 smart HTTPS 和 OpenSSH Git 来源。Apple Git 2.50.1 的 `git ls-tree` 确认根索引、包文件和父路径三类测试条目均为 `160000 commit`。两种传输的有效 ref 均返回 `201`；触发 gitlink 的请求均返回 `422 MARKETPLACE_IMPORT_FAILED`。根索引和包文件的诊断为 `must be a regular file in the Git commit`，父路径的诊断指出具体路径 `must be a directory in the Git commit`。失败不注册来源，原有效来源和包仍在 Catalog。
+
+| 传输 | 实测证据 |
+| --- | --- |
+| HTTPS | 本轮 CA 尚未受信时，有效 ref 被证书校验拒绝，Git 后端未收到请求；配置信任该 CA 且保持 `sslVerify=true` 后成功导入。`git http-backend` 实收 6 次引用查询和 9 次 `upload-pack` 请求。源是回环只读夹具，未测 Git 源账户鉴权。 |
+| SSH | OpenSSH 10.5p1，使用独立测试 host/client key、`StrictHostKeyChecking=yes` 与 `IdentityAgent none`。回环 sshd 记录 9 次经公钥认证的 `git upload-pack` 会话。 |
+
+### Compose 5 终端路径回退与自然到期
+
+2026-12-11，基于 `6cd8de0dfc80ce6098bcfcda670d24e8c4a99988` 的未提交工作区。专用 Colima 0.10.3 profile `dye4b484` 为 Linux arm64，运行经发布校验值验证的系统级 Compose 5.5.0。测试镜像从 VM 本地 shell 和静态 HTTP 程序构成，不更新已验提交或评估基点。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| T03：候选路径回退 | Chromium 的真实 WSS 在缺少靠前候选时，Auto 分别选中 `/usr/bin/sh`、`/bin/bash`、`/usr/bin/bash`、`/bin/ash` 和 `/busybox/sh`，均执行了命令并正常回收 exec。手选 `sh`、`bash`、`ash` 分别回退到 `/usr/bin/sh`、`/usr/bin/bash`、`/busybox/sh`。所有路径均缺失时给 `no_shell`；容器有 Bash 但无 `sh` 组时，手选 `sh` 给 `shell_unavailable`。本轮两个 ash 路径用真实 Dash 可执行文件验证选择和交互，未复验 BusyBox 实现。 |
+| T02：未接齐超时 | 默认构建中，创建会话后停本轮 Agent，只让浏览器接入。WSS 在 15.108 秒收到 `attachment_timeout` 并关闭；未启动 Docker exec，VM 应用仍返回 HTTP 200。 |
+| T02：活跃终端随登录到期 | `go build -overlay` 只在本轮测试 Server 中将管理员登录期限从 12 小时缩为 60 秒，工作区源代码未改。真实终端成功执行命令，且保持活跃超过接入期限；登录后 60.116 秒收到 `login_ended`，WSS 关闭，guard 和 TTY 的 `Running` 均变为 false。显式重放旧 Cookie 得 `401`，容器 `StartedAt` 不变，VM HTTP 仍为 200。未实等默认 12 小时。 |
+
+首轮 Server 误装载含未预置标签的旧夹具。VM 的 `dockerd` 日志记录了对 Docker Hub 的查询及 `pull access denied … insufficient_scope: authorization failed`，操作 `IMAGE_PULL_FAILED`；未成功拉取镜像，也未用真实账户凭据。失败实例正常卸载后，最终夹具全部改用闭合回环 `127.0.0.1:1` 标签复验通过；最终安装窗口的 `dockerd` 日志未记录外部 registry 查询。最终实例卸载成功、项目容器和网络为空，VM 端口 `19982` 返回 `curl: (7)`。
+
+### 本地 HTTPS Git 源凭据
+
+2026-12-11，以同一未提交工作区构建真实 Duckyard HTTPS Server，导入本机回环的只读 smart HTTPS 源。Duckyard API 与 Git 传输分别校验本轮 CA，Git 仅使用限定到仓库 URL 路径的测试 credential helper。测试值留在内存，响应和记录不含凭据。
+
+| 凭据 | 源与导入 API 的实测证据 |
+| --- | --- |
+| 缺失 | TLS 成功后，Git 源收到不带 Authorization 的 `GET info/refs`，返回 `401`；未调用 helper。Duckyard 返回 `422 MARKETPLACE_IMPORT_FAILED`，诊断为 `Git authentication or authorization failed`，来源列表保持空。 |
+| 错误 | Git 源第一次返回 `401`，Git 调用限定到该 URL 的 helper 一次；源收到凭据但不匹配，仍返回 `401`。Duckyard 返回相同 `422` 及认证诊断，无来源注册。 |
+| 正确 | 认证后，两次 `info/refs` 和三次 `git-upload-pack` 均返回 `200`。Duckyard 返回 `201`，保存 `refs/heads/valid` 的实际 commit，Catalog 列出该来源的 Whoami。 |

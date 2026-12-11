@@ -125,6 +125,7 @@ func TestHeartbeatBatchesRespectEncodedSizeAndReportOrder(t *testing.T) {
 type samplingRuntime struct {
 	onContainers func() error
 	logErr       error
+	rows         []container
 }
 
 func (samplingRuntime) ready(context.Context) (bool, string) { return true, "" }
@@ -138,6 +139,9 @@ func (r samplingRuntime) containers(context.Context, string, string, int64) ([]c
 		if err := r.onContainers(); err != nil {
 			return nil, err
 		}
+	}
+	if r.rows != nil {
+		return r.rows, nil
 	}
 	return []container{{Service: "web", State: "running"}}, nil
 }
@@ -213,6 +217,63 @@ func TestSnapshotsDistinguishUnavailableAndEmptyTelemetry(t *testing.T) {
 	a.runtime = samplingRuntime{}
 	if got := m.snapshot(t.Context(), t.Context(), a, record); got == nil || got.Logs == nil || len(got.Logs) != 0 {
 		t.Fatalf("successful empty logs were treated as missing: %+v", got)
+	}
+}
+
+func TestSnapshotHealthIgnoresUnmanagedContainers(t *testing.T) {
+	web := container{Service: "web", State: "running", Health: "healthy"}
+	stoppedWeb := container{Service: "web", State: "exited"}
+	oneOff := container{Service: "web", State: "exited", OneOff: "True"}
+	runningOneOff := container{Service: "web", State: "running", OneOff: "True"}
+	orphan := container{Service: "old-worker", State: "running"}
+	for _, test := range []struct {
+		name          string
+		rows          []container
+		state, health string
+	}{
+		{"running app with exited one-off", []container{web, oneOff}, "running", "healthy"},
+		{"running app with orphan", []container{web, orphan}, "running", "healthy"},
+		{"only unmanaged containers", []container{runningOneOff, orphan}, "stopped", "unknown"},
+		{"stopped app with running one-off", []container{stoppedWeb, runningOneOff}, "stopped", "unknown"},
+		{"stopped managed replica", []container{web, stoppedWeb, oneOff, orphan}, "degraded", "unhealthy"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := monitor{}
+			a := &agent{runtime: samplingRuntime{rows: test.rows}}
+			report := m.snapshot(t.Context(), t.Context(), a, monitoredDeployment("dep-a"))
+			if report == nil || report.State != test.state || report.Health != test.health {
+				t.Fatalf("expected %s/%s, got %+v", test.state, test.health, report)
+			}
+		})
+	}
+}
+
+func TestUninstallVerificationRequiresAllProjectContainersToBeGone(t *testing.T) {
+	record := monitoredDeployment("dep-a")
+	for _, test := range []struct {
+		name string
+		rows []container
+	}{
+		{"running one-off", []container{{Service: "web", State: "running", OneOff: "True"}}},
+		{"exited orphan", []container{{Service: "old-worker", State: "exited"}}},
+		{"empty project", []container{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, desired := range []string{"stopped", "uninstalled"} {
+				ctx, cancel := context.WithCancel(t.Context())
+				// Check one observation without waiting for the verification deadline.
+				a := &agent{runtime: samplingRuntime{rows: test.rows, onContainers: func() error {
+					cancel()
+					return nil
+				}}}
+				report, verified := a.verify(ctx, t.TempDir(), record, record.Runtime, desired, nil)
+				cancel()
+				wantVerified := desired == "stopped" || len(test.rows) == 0
+				if verified != wantVerified || report == nil || report.State != "stopped" {
+					t.Errorf("verify %s = %+v, %t; want stopped report, %t", desired, report, verified, wantVerified)
+				}
+			}
+		})
 	}
 }
 
@@ -296,7 +357,7 @@ func TestMemoryMetricsDistinguishZeroFromMissing(t *testing.T) {
 	}
 }
 
-func TestDockerContainersRecoversExitCodeOmittedByCompose(t *testing.T) {
+func TestDockerContainersCollectsStateWithoutFullComposeOutput(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 	restartingID, deadID := strings.Repeat("a", 64), strings.Repeat("b", 64)
@@ -304,18 +365,28 @@ func TestDockerContainersRecoversExitCodeOmittedByCompose(t *testing.T) {
 		{ID: restartingID, State: "restarting"},
 		{ID: deadID, State: "dead"},
 		{ID: strings.Repeat("c", 64), State: "restarting", ExitCode: 17},
-		{ID: strings.Repeat("d", 64), State: "running"},
+		{ID: strings.Repeat("d", 64), Name: "dy-test-web-1", Service: "web", State: "running", Health: "healthy", OneOff: "False",
+			Publishers: []publishedPort{{Number: 8081, Protocol: "tcp"}}},
 		{ID: strings.Repeat("e", 64), State: "exited", ExitCode: 4},
 	}
-	composeOutput, err := json.Marshal(rows)
-	if err != nil {
+	var projected strings.Builder
+	for _, row := range rows {
+		if err := json.NewEncoder(&projected).Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	largeRow := `{"Command":"` + strings.Repeat("a", 90<<10) + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "full.json"), []byte(strings.Repeat(largeRow+"\n", 3)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	fakeDocker := fmt.Sprintf(`#!/bin/sh
 shift 4
 if [ "$1" = compose ]; then
-  printf '%%s\n' '%s'
-  exit 0
+  case "$*" in
+    *' ps --all --no-trunc --format json') exec /bin/cat full.json ;;
+    *' ps --all --no-trunc --format '*) printf '%%s' '%s'; exit 0 ;;
+    *) exit 1 ;;
+  esac
 fi
 printf '%%s\n' "$*" >> inspect-calls
 case "$*" in
@@ -323,7 +394,7 @@ case "$*" in
   'container inspect --format {{json .State.ExitCode}} %s') printf '137\n' ;;
   *) exit 1 ;;
 esac
-`, composeOutput, restartingID, deadID)
+`, projected.String(), restartingID, deadID)
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDocker), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -339,6 +410,11 @@ esac
 	}
 	if len(got) != len(rows) {
 		t.Fatalf("Compose returned %d containers, want %d", len(got), len(rows))
+	}
+	web := got[3]
+	if web.ID != rows[3].ID || web.Name != "dy-test-web-1" || web.Service != "web" || web.State != "running" || web.Health != "healthy" || web.OneOff != "False" ||
+		len(web.Publishers) != 1 || web.Publishers[0] != (publishedPort{Number: 8081, Protocol: "tcp"}) {
+		t.Fatalf("invalid running container observation: %+v", web)
 	}
 	for i, want := range []int{23, 137, 17, 0, 4} {
 		if got[i].ExitCode != want {

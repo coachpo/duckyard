@@ -101,13 +101,14 @@ export function Modal({ heading, onClose, busy, children }: {
   )
 }
 
-export function ConfigInput({ field, value, current, onChange, editing = false, configured = false }: {
+export function ConfigInput({ field, value, current, onChange, editing = false, configured = false, showCurrent = false }: {
   field: ConfigField
   value?: ConfigValue
   current?: ConfigValue
   onChange: (value: ConfigValue | undefined) => void
   editing?: boolean
   configured?: boolean
+  showCurrent?: boolean
 }) {
   const id = useId()
   const [multilineMode, setMultilineMode] = useState(false)
@@ -155,7 +156,9 @@ export function ConfigInput({ field, value, current, onChange, editing = false, 
   const placeholder = editing ? 'Keep current value'
     : field.default !== undefined ? 'Use package default' : field.required ? 'Select a value' : 'Not set'
   const hint = field.description || (disabled ? 'Set during installation.' : secret && editing && configured ? 'Configured. Leave blank to keep the current value.' : undefined)
-  const props = { id, disabled, required, 'aria-describedby': hint ? `${id}-hint` : undefined }
+  const showCurrentValue = showCurrent && !secret
+  const description = [hint && `${id}-hint`, showCurrentValue && `${id}-current`].filter(Boolean).join(' ')
+  const props = { id, disabled, required, 'aria-describedby': description || undefined }
   const selectProps = { ...props, required: required && field.default === undefined }
   const options = field.options ?? []
   const selected = typeof value === 'string' ? options.indexOf(value) : -1
@@ -238,6 +241,8 @@ export function ConfigInput({ field, value, current, onChange, editing = false, 
         Set an empty value
       </label>}
       {hint && <small id={`${id}-hint`}>{hint}</small>}
+      {showCurrentValue && <small id={`${id}-current`}>Current value: {current === undefined ? 'Not set'
+        : current === '' ? 'Empty' : <code className="current-config-value">{String(current)}</code>}</small>}
     </div>
   )
 }

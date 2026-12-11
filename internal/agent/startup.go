@@ -79,9 +79,7 @@ func managedContainers(plan apppackage.Plan, containers []container) map[string]
 
 func isManagedContainer(plan apppackage.Plan, c container) bool {
 	_, exists := plan.Compose.Services[c.Service]
-	return exists && !slices.ContainsFunc(strings.Split(c.Labels, ","), func(label string) bool {
-		return strings.EqualFold(label, composeOneOffLabel+"=true")
-	})
+	return exists && !strings.EqualFold(c.OneOff, "true")
 }
 
 func containerHealth(c container, check *apppackage.Healthcheck) string {

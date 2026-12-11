@@ -294,6 +294,7 @@ fieldset { border: 0; padding: 0; }
 legend { padding: 0; margin: 7px 0 9px; font-size: 0.9375rem; font-weight: 600; }
 .field { display: grid; gap: 5px; min-width: 0; }
 .field label { font-weight: 500; overflow-wrap: anywhere; }
+.current-config-value { white-space: pre-wrap; overflow-wrap: anywhere; }
 .field-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
 .field-heading .plain-button { padding: 0; font-size: 0.75rem; color: var(--muted); }
 .field input:not([type="checkbox"]), select, textarea {

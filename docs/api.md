@@ -20,6 +20,8 @@ JSON 请求使用 `Content-Type: application/json`。业务失败以 `applicatio
 
 期望状态、最近观测、应用健康和最近一次操作结果各有含义。任务失败时，实例仍可能健康运行。判断观测是否新鲜，须结合所属 Host 的连接和运行时状态。实例日志是周期采集的近期快照，可用 SSE 跟随更新。Operation 的事件流会在任务进入终态后关闭。[日志和任务事件接口](../internal/server/telemetry.go)
 
+实例的观测状态与健康以包定义的服务为准，不计入 `docker compose run` 的一次性容器或不再属于包的孤立容器。卸载仍须确认项目下没有剩余容器。
+
 ## Agent 协议
 
 注册令牌在首次兑换时绑定公钥。令牌仍有效时，同一公钥可重试并取得原证书，其他公钥不能复用该令牌。注册后，Server 以 mTLS 客户端证书识别 Host。[注册接口](../internal/server/hosts.go)

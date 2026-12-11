@@ -831,12 +831,16 @@ browserTest('a failed configuration restores nonsecret edits for a successful re
   ])
 })
 
-browserTest('instance terminal status recovers the matching draft while unavailable details can be retried', async ({ page, open, handlers }) => {
+for (const choice of ['discard', 'keep']) browserTest(`instance terminal status recovers the matching draft while unavailable details can be retried (${choice})`, async ({ page, open, handlers }) => {
   const instancePath = `/instances/${instance.id}`
   const failed = { ...operation, id: 'op_2', type: 'apply_config', status: 'failed', phase: 'failed' }
   const later = { ...operation, id: 'op_3', type: 'apply_config' }
+  const retriedOperation = { ...operation, id: 'op_4', type: 'apply_config' }
   let latest = instance
   let detailsUnavailable = true
+  const requests = []
+  const retryReceived = deferred()
+  const releaseRetry = deferred()
   handlers.set(`GET ${instancePath}`, (route) => route.fulfill({ json: latest }))
   handlers.set('GET /operations/op_2', (route) => detailsUnavailable
     ? route.fulfill({ status: 503, json: { detail: 'Configuration diagnostics unavailable.' } })
@@ -844,9 +848,18 @@ browserTest('instance terminal status recovers the matching draft while unavaila
   handlers.set('GET /operations/op_2/events', (route) => route.fulfill({ json: [] }))
   handlers.set('GET /operations/op_3', (route) => route.fulfill({ json: later }))
   handlers.set('GET /operations/op_3/events', (route) => route.fulfill({ json: [] }))
-  handlers.set(`PATCH ${instancePath}/config`, (route) => {
-    latest = { ...instance, operationId: failed.id, operationStatus: 'failed' }
-    return route.fulfill({ status: 202, json: { operationId: failed.id, instanceId: instance.id, status: 'queued' } })
+  handlers.set(`GET /operations/${retriedOperation.id}`, (route) => route.fulfill({ json: retriedOperation }))
+  handlers.set(`GET /operations/${retriedOperation.id}/events`, (route) => route.fulfill({ json: [] }))
+  handlers.set(`PATCH ${instancePath}/config`, async (route) => {
+    const body = route.request().postDataJSON()
+    requests.push(body)
+    if (requests.length === 1) latest = { ...instance, operationId: failed.id, operationStatus: 'failed' }
+    else {
+      retryReceived.resolve()
+      await releaseRetry.promise
+      latest = { ...latest, operationId: retriedOperation.id, revision: 3, config: { ...latest.config, ...body.config } }
+    }
+    return route.fulfill({ status: 202, json: { operationId: latest.operationId, instanceId: instance.id, status: 'queued' } })
   })
 
   await open(`instances/${instance.id}`)
@@ -864,7 +877,7 @@ browserTest('instance terminal status recovers the matching draft while unavaila
   // The operation route can still return to the instance without loaded operation details.
   await page.getByRole('link', { name: 'View operation' }).click()
   await page.getByText('Configuration diagnostics unavailable.', { exact: true }).waitFor()
-  latest = { ...instance, operationId: later.id, revision: 2, config: { ...instance.config, TITLE: 'newer revision' } }
+  latest = { ...instance, operationId: later.id, revision: 2, config: { TITLE: 'newer revision', COUNT: 3 } }
   await page.getByRole('link', { name: instance.id, exact: true }).click()
   const oldError = page.getByRole('alert').filter({ hasText: 'Could not load the configuration operation details. Configuration diagnostics unavailable.' })
   await oldError.waitFor()
@@ -880,9 +893,94 @@ browserTest('instance terminal status recovers the matching draft while unavaila
   await recover.click()
   assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'failed changes')
   await page.getByText('Configuration was updated elsewhere.', { exact: false }).waitFor()
-  assert.equal(await page.getByRole('button', { name: 'Apply configuration' }).isDisabled(), true)
-  await page.getByRole('button', { name: 'Discard changes' }).click()
-  assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'newer revision')
+  await page.getByText('Current value: newer revision').waitFor()
+  assert.equal(await page.getByLabel('Count', { exact: true }).inputValue(), '3')
+  const apply = page.getByRole('button', { name: 'Apply configuration' })
+  assert.equal(await apply.isDisabled(), true)
+  if (choice === 'discard') {
+    await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
+    assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'newer revision')
+    assert.equal(await apply.isDisabled(), true)
+    await page.getByRole('button', { name: 'Overview', exact: true }).click()
+    await recover.waitFor({ state: 'hidden' })
+    assert.equal(requests.length, 1)
+    return
+  }
+  await page.getByRole('button', { name: 'Keep edits on revision 2' }).click()
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Apply configuration')
+  assert.equal(requests.length, 1)
+  try {
+    await apply.click()
+    await retryReceived.promise
+    await page.getByRole('button', { name: 'Submitting…', exact: true }).waitFor()
+  } finally {
+    releaseRetry.resolve()
+  }
+  await page.getByRole('button', { name: 'Overview', exact: true, pressed: true }).waitFor()
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click()
+  await page.getByText('Revision 3', { exact: true }).waitFor()
+  assert.deepEqual(requests, [
+    { config: { TITLE: 'failed changes' }, expectedRevision: 1 },
+    { config: { TITLE: 'failed changes' }, expectedRevision: 2 },
+  ])
+})
+
+browserTest('each rejected configuration revision refreshes the instance without submitting again', async ({ page, open, handlers }) => {
+  const instancePath = `/instances/${instance.id}`
+  const refreshed = deferred()
+  const release = deferred()
+  const requests = []
+  handlers.set(`GET ${instancePath}`, async (route) => {
+    if (requests.length === 0) return route.fulfill({ json: instance })
+    if (requests.length === 1) {
+      refreshed.resolve()
+      await release.promise
+      return route.fulfill({ json: { ...instance, revision: 2, config: { TITLE: 'other edit', COUNT: 9 } } })
+    }
+    return route.fulfill({ json: { ...instance, revision: 3, config: { TITLE: 'later edit', COUNT: 10 } } })
+  })
+  handlers.set(`PATCH ${instancePath}/config`, (route) => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ status: 409, json: { code: 'REVISION_CONFLICT', detail: 'Reload the instance before saving changes.' } })
+  })
+  await open(`instances/${instance.id}`)
+  await page.getByRole('button', { name: 'Configuration', exact: true }).click()
+  const titleField = page.getByLabel('Title', { exact: true })
+  const apply = page.getByRole('button', { name: 'Apply configuration' })
+  await titleField.fill('my edit')
+  await apply.click()
+  try {
+    await page.getByText('Loading the latest configuration…').waitFor()
+    await refreshed.promise
+    assert.equal(await apply.isDisabled(), true)
+  } finally {
+    release.resolve()
+  }
+  await page.getByText('Current value: other edit').waitFor()
+  assert.equal(await titleField.inputValue(), 'my edit')
+  assert.equal(await page.getByLabel('Count', { exact: true }).inputValue(), '9')
+  assert.equal(await apply.isDisabled(), true)
+  assert.deepEqual(requests, [{ config: { TITLE: 'my edit' }, expectedRevision: 1 }])
+  await page.getByRole('button', { name: 'Keep edits on revision 2' }).focus()
+  try {
+    await page.keyboard.down('Enter')
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Apply configuration')
+    await page.keyboard.down('Enter')
+    assert.equal(await apply.isEnabled(), true, 'holding Enter to keep edits must not submit them')
+    assert.equal(requests.length, 1)
+  } finally {
+    await page.keyboard.up('Enter')
+  }
+  await page.keyboard.press('Enter')
+  await page.getByText('Current value: later edit').waitFor()
+  assert.equal(await titleField.inputValue(), 'my edit')
+  assert.equal(await page.getByLabel('Count', { exact: true }).inputValue(), '10')
+  assert.equal(await apply.isDisabled(), true)
+  await page.getByRole('button', { name: 'Keep edits on revision 3' }).waitFor()
+  assert.deepEqual(requests, [
+    { config: { TITLE: 'my edit' }, expectedRevision: 1 },
+    { config: { TITLE: 'my edit' }, expectedRevision: 2 },
+  ])
 })
 
 browserTest('a delayed configuration response cannot resurrect a superseded draft', async ({ page, open, handlers }) => {

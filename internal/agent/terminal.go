@@ -40,9 +40,7 @@ func runningTerminalTargets(plan apppackage.Plan, containers []container) []mode
 			c.Name == "" || !model.ValidTerminalContainer(c.ID) {
 			continue
 		}
-		if slices.ContainsFunc(strings.Split(c.Labels, ","), func(label string) bool {
-			return strings.EqualFold(label, composeOneOffLabel+"=false")
-		}) {
+		if strings.EqualFold(c.OneOff, "false") {
 			targets = append(targets, model.TerminalTarget{ID: c.ID, Service: c.Service, Name: c.Name})
 		}
 	}

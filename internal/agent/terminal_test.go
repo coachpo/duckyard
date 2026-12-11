@@ -34,12 +34,13 @@ func TestTerminalTargetsIncludeRunningServicesOfDegradedDeployment(t *testing.T)
 	task := terminalRequest(install)
 	other := model.TerminalTarget{ID: strings.Repeat("b", 64), Service: "web", Name: "dy-test-app-web-2"}
 	docker.instances = []container{
-		{ID: other.ID, Service: other.Service, Name: other.Name, State: "running", Labels: "com.docker.compose.oneoff=False"},
-		{ID: strings.Repeat("c", 64), Service: "web", Name: "stopped", State: "exited"},
-		{ID: strings.Repeat("d", 64), Service: "foreign", Name: "foreign", State: "running"},
-		{ID: "abcd", Service: "web", Name: "truncated", State: "running"},
-		{ID: strings.Repeat("e", 64), Service: "web", Name: "dy-test-app-web-run-1234", State: "running", Labels: "com.docker.compose.project=dy-test-app,com.docker.compose.oneoff=True"},
-		{ID: task.Target.ID, Service: task.Target.Service, Name: task.Target.Name, State: "running", Labels: "com.docker.compose.project=dy-test-app,com.docker.compose.oneoff=False"},
+		{ID: other.ID, Service: other.Service, Name: other.Name, State: "running", OneOff: "False"},
+		{ID: strings.Repeat("c", 64), Service: "web", Name: "stopped", State: "exited", OneOff: "False"},
+		{ID: strings.Repeat("d", 64), Service: "foreign", Name: "foreign", State: "running", OneOff: "False"},
+		{ID: "abcd", Service: "web", Name: "truncated", State: "running", OneOff: "False"},
+		{ID: strings.Repeat("e", 64), Service: "web", Name: "dy-test-app-web-run-1234", State: "running", OneOff: "True"},
+		{ID: strings.Repeat("f", 64), Service: "web", Name: "unlabeled", State: "running"},
+		{ID: task.Target.ID, Service: task.Target.Service, Name: task.Target.Name, State: "running", OneOff: "False"},
 	}
 	report := (&monitor{}).snapshot(t.Context(), t.Context(), a, a.store.load(install.Deployment.ID))
 	if report == nil || report.State != "degraded" ||
