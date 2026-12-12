@@ -11,6 +11,7 @@ import type { Host } from './api'
 import { DuckMark, Form, FormActions, Loading, Notice } from './components'
 import { AppsPage, CatalogPage, HostPage, HostsPage } from './inventory'
 import { InstancePage, OperationPage } from './instances'
+import { OperationHistoryPage } from './operation-history'
 import type { ConfigurationRecovery, TrackConfigurationSubmission, UpdateConfigurationRecovery } from './instances'
 import { MarketplacesPage } from './marketplaces'
 
@@ -191,8 +192,12 @@ function Workspace({ focusOnEntry, onSignOut }: { focusOnEntry?: boolean; onSign
     if (route.section === 'hosts') return <HostsPage hosts={hosts} loaded={hostQuery.data !== undefined} error={hostQuery.error} retry={hostQuery.retry} startRegistration={route.params.get('register') === '1'} />
     if (route.section === 'instances' && route.id) return <InstancePage key={route.id} id={route.id} hosts={hosts} hostStatusUnavailable={hostStatusUnavailable}
       recovery={recoveries.get(route.id)?.recovery} trackSubmission={trackSubmission} updateRecovery={updateRecovery} />
-    if (route.section === 'operations' && route.id) return <OperationPage key={route.id} id={route.id} hosts={hosts}
-      hostStatusUnavailable={hostStatusUnavailable} returnInstanceId={route.params.get('instance') ?? undefined} />
+    if (route.section === 'operations') {
+      const instanceId = route.params.get('instance')?.trim() || undefined
+      if (!route.id) return <OperationHistoryPage instanceId={instanceId} />
+      return <OperationPage key={route.id} id={route.id} hosts={hosts} hostStatusUnavailable={hostStatusUnavailable}
+        returnInstanceId={instanceId} fromHistory={route.params.get('from') === 'history'} />
+    }
     return <AppsPage hosts={hosts} hostStatusUnavailable={hostStatusUnavailable} hostError={hostQuery.error} retryHosts={hostQuery.retry} />
   }
 

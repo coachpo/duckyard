@@ -26,6 +26,7 @@ const operation = {
 }
 const app = {
   source: { id: 'builtin', name: 'Built-in' },
+  requiresManagedStartup: false,
   apiVersion: 'homelab.dev/v1', kind: 'App',
   metadata: { id: 'fixture', name: 'W'.repeat(90), version: '1.0.0' },
   spec: { runtime: { type: 'docker-compose', file: 'compose.yaml' }, config: instance.configFields },
@@ -824,6 +825,110 @@ browserTest('queued operation shows generic waiting when Host status and event h
   assert.equal(await page.getByRole('link', { name: 'View target Host' }).count(), 0)
 })
 
+browserTest('operation history finds a retired application and preserves earlier failures after retry', async ({ page, open, handlers }) => {
+  const failed = {
+    ...operation, status: 'failed', phase: 'failed', errorCode: 'HEALTH_CHECK_FAILED', error: 'Health check failed.',
+    failure: { service: 'web', phase: 'checking_health', reason: 'timeout', diagnostic: 'worker changed during startup' },
+  }
+  const retry = { ...operation, type: 'start', id: 'op_2', deploymentGeneration: 2 }
+  const retired = { ...operation, type: 'uninstall', id: 'op_3', deploymentGeneration: 3 }
+  const other = { ...operation, instanceId: 'other', id: 'op_other' }
+  const requested = []
+  let unavailable = true
+  handlers.set('GET /instances', (route) => route.fulfill({ json: [] }))
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: {
+    ...instance, operationId: retired.id, desiredState: 'uninstalled', observedState: 'uninstalled',
+  } }))
+  handlers.set('GET /operations', (route) => {
+    const filter = new URL(route.request().url()).searchParams.get('instanceId')
+    requested.push(filter)
+    if (filter && unavailable) return route.fulfill({ status: 503, json: { detail: 'History unavailable.' } })
+    return route.fulfill({ json: [other, retired, retry, failed].filter((item) => !filter || item.instanceId === filter) })
+  })
+  for (const item of [failed, retired]) {
+    handlers.set(`GET /operations/${item.id}`, (route) => route.fulfill({ json: item }))
+    handlers.set(`GET /operations/${item.id}/events`, (route) => route.fulfill({ json: [{
+      phase: item.phase, message: item.error ?? 'Operation succeeded.', at: item.createdAt,
+    }] }))
+  }
+  await open('apps')
+  await page.getByRole('heading', { name: 'No applications installed' }).waitFor()
+  assert.deepEqual(requested, [])
+  await page.getByRole('link', { name: 'Operation history' }).press('Enter')
+  const table = page.getByRole('table', { name: 'Recent operations' })
+  await table.getByText('other', { exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await table.getByRole('link', { name: instance.id, exact: true }).first().click()
+  await page.getByRole('heading', { name: 'Latest operation', exact: true }).waitFor()
+  await page.getByRole('link', { name: 'Operation history' }).click()
+  const error = page.getByRole('alert').filter({ hasText: 'History unavailable.' })
+  await error.waitFor()
+  assert.equal(await table.count(), 0)
+  unavailable = false
+  await error.getByRole('button', { name: 'Retry' }).click()
+  await table.getByText('HEALTH_CHECK_FAILED', { exact: true }).waitFor()
+  assert.deepEqual(requested, [null, instance.id, instance.id])
+  assert.deepEqual(await table.locator('tbody th a').allInnerTexts(), ['Uninstall', 'Start', 'Install'])
+  assert.deepEqual(await table.locator('.status').allInnerTexts(), ['Succeeded', 'Succeeded', 'Failed'])
+  await table.getByRole('link', { name: /^Install / }).press('Enter')
+  await page.getByText(failed.failure.diagnostic, { exact: true }).waitFor()
+  await page.getByRole('link', { name: 'Operation history' }).press('Enter')
+  await table.getByText('HEALTH_CHECK_FAILED', { exact: true }).waitFor()
+  assert.equal(requested.at(-1), instance.id)
+  assert.equal(await table.getByText('other', { exact: true }).count(), 0)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await page.getByRole('link', { name: instance.id, exact: true }).click()
+  await page.getByRole('link', { name: 'Applications', exact: true }).last().click()
+  await page.getByRole('link', { name: 'Operation history' }).click()
+  await table.getByText('other', { exact: true }).waitFor()
+  assert.equal(await table.locator('thead th').evaluateAll((headers) => headers.every((header) => {
+    const text = document.createRange()
+    text.selectNodeContents(header)
+    return text.getClientRects().length === 1
+  })), true)
+})
+
+browserTest('history normalizes the instance filter before choosing columns and return links', async ({ page, open, handlers }) => {
+  const filters = []
+  handlers.set('GET /operations', (route) => {
+    filters.push(new URL(route.request().url()).searchParams.get('instanceId'))
+    return route.fulfill({ json: [operation] })
+  })
+  await open('operations?instance=%20')
+  const table = page.getByRole('table')
+  await table.waitFor()
+  assert.equal(await table.getByRole('link', { name: instance.id, exact: true }).count(), 1)
+  await open(`operations?instance=%20${instance.id}%20`)
+  await page.locator('.back-link').filter({ hasText: instance.id }).waitFor()
+  await table.waitFor()
+  assert.deepEqual(filters, [null, instance.id])
+  assert.equal(await page.locator('.back-link').getAttribute('href'), `#/instances/${instance.id}`)
+})
+
+browserTest('operation history refreshes a pending task through its final result', async ({ page, open, handlers }) => {
+  await page.clock.install()
+  let status = 'queued'
+  let reads = 0
+  handlers.set('GET /operations', (route) => {
+    reads++
+    return route.fulfill({ json: status ? [{ ...operation, status, phase: status }] : [] })
+  })
+  await open('operations')
+  const table = page.getByRole('table', { name: 'Recent operations' })
+  await table.locator('.status').filter({ hasText: 'Queued' }).waitFor()
+  status = 'succeeded'
+  await page.clock.runFor(3500)
+  await table.getByText('Succeeded', { exact: true }).waitFor()
+  const settled = reads
+  await page.clock.runFor(8000)
+  assert.equal(reads, settled)
+  status = ''
+  await page.getByRole('button', { name: 'Refresh operations' }).click()
+  await page.getByText('No operations found.', { exact: true }).waitFor()
+  assert.equal(await table.count(), 0)
+})
+
 browserTest('large service reports are browsable without rendering every row', async ({ page, open, handlers }) => {
   const services = Array.from({ length: 105 }, (_, index) => ({ service: `service-${index + 1}`, state: 'running' }))
   handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, services } }))
@@ -1082,6 +1187,7 @@ browserTest('each rejected configuration revision refreshes the instance without
   const titleField = page.getByLabel('Title', { exact: true })
   const apply = page.getByRole('button', { name: 'Apply configuration' })
   await titleField.fill('my edit')
+  await page.getByLabel('Count', { exact: true }).fill('01')
   await apply.click()
   try {
     await page.getByText('Loading the latest configuration…').waitFor()
@@ -1420,7 +1526,9 @@ browserTest('an integer formatting-only draft does not pin a later edit to an ol
   await page.clock.install()
   let revision = 1
   const posted = deferred()
-  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, revision } }))
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: {
+    ...instance, revision, config: { ...instance.config, COUNT: revision === 1 ? 1 : 9 },
+  } }))
   handlers.set(`PATCH /instances/${instance.id}/config`, (route) => {
     posted.resolve(route.request().postDataJSON())
     return route.fulfill({ status: 202, json: { operationId: 'op_2', instanceId: instance.id, status: 'queued' } })
@@ -1432,7 +1540,8 @@ browserTest('an integer formatting-only draft does not pin a later edit to an ol
   assert.equal(await apply.isEnabled(), false)
   revision = 2
   await page.clock.runFor(3100)
-  await page.getByText('Revision 2').waitFor()
+  await page.getByText('Revision 2', { exact: true }).waitFor()
+  assert.equal(await page.getByLabel('Count', { exact: true }).inputValue(), '9')
   await page.getByLabel('Title', { exact: true }).fill('changed at revision 2')
   assert.equal(await apply.isEnabled(), true)
   await apply.click()
@@ -1705,6 +1814,170 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   assert.equal(await pick.count(), 0)
 })
 
+browserTest('installation follows managed startup requirements and capability heartbeats', async ({ page, open, handlers }) => {
+  await page.clock.install()
+  let target = { ...host, dataInheritanceSupported: false, connectionStatus: 'offline' }
+  const managed = { ...app, requiresManagedStartup: true, metadata: { ...app.metadata, name: 'Records', id: 'records' } }
+  const requests = []
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [app, managed] }))
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [target] }))
+  handlers.set('POST /instances', (route) => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+  await open('catalog')
+  const dialog = page.getByRole('dialog')
+  const submit = dialog.getByRole('button', { name: 'Install application' })
+  const wait = dialog.getByText('Installation will wait until the agent and Docker are available.')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  await dialog.getByLabel('Target host').selectOption(host.id)
+  await wait.waitFor()
+  assert.equal(await submit.isEnabled(), true)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('button', { name: /^Install Records/ }).click()
+  await dialog.getByLabel('Title', { exact: true }).fill('draft')
+  await dialog.getByLabel('Target host').selectOption(host.id)
+  const requirement = dialog.getByText(/requires managed startup/i)
+  await requirement.waitFor()
+  assert.equal(await submit.isDisabled(), true)
+  assert.equal(await wait.count(), 0)
+  await dialog.getByLabel('Instance ID').press('Enter')
+  assert.equal(requests.length, 0)
+  target = { ...target, managedStartupSupported: true }
+  await page.clock.runFor(3600)
+  await wait.waitFor()
+  assert.equal(await requirement.count(), 0)
+  await submit.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.deepEqual(requests.map(({ appId, hostId, config }) => ({ appId, hostId, config })), [
+    { appId: 'records', hostId: host.id, config: { TITLE: 'draft' } },
+  ])
+})
+
+browserTest('a capability change does not prevent an exact replay of an unconfirmed install', async ({ page, open, handlers }) => {
+  await page.clock.install()
+  let supported = true
+  const posts = []
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [{ ...app, requiresManagedStartup: true }] }))
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [{ ...host, managedStartupSupported: supported }] }))
+  handlers.set('POST /instances', (route) => {
+    posts.push({ body: route.request().postDataJSON(), key: route.request().headers()['idempotency-key'] })
+    if (posts.length === 1) return route.abort('connectionreset')
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Target host').selectOption(host.id)
+  const title = dialog.getByLabel('Title', { exact: true })
+  await title.fill('records')
+  const submit = dialog.getByRole('button', { name: 'Install application' })
+  await submit.click()
+  await dialog.getByRole('alert').waitFor()
+  supported = false
+  const refresh = page.waitForResponse((response) => response.url().endsWith('/hosts'))
+  await page.clock.runFor(3600)
+  await refresh
+  await title.fill('changed')
+  await dialog.getByText(/requires managed startup/i).waitFor()
+  assert.equal(await submit.isDisabled(), true)
+  await title.fill('records')
+  await submit.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.equal(posts.length, 2)
+  assert.deepEqual(posts[1], posts[0])
+})
+
+browserTest('a lost retained install reply can be recovered after the source disappears', async ({ page, open, handlers }) => {
+  await page.clock.install()
+  let current = host
+  const source = { instanceId: 'original', packageVersion: '1.0.0', deploymentId: 'dep_1', updatedAt: instance.updatedAt }
+  const posts = []
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [current] }))
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => route.fulfill({ json: posts.length ? [] : [source] }))
+  handlers.set('POST /instances', (route) => {
+    posts.push([route.request().headers()['idempotency-key'], route.request().postDataJSON()])
+    if (posts.length === 1) return route.abort('connectionreset')
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+  await open(`catalog?reuseFrom=original&host=${host.id}&package=${app.metadata.id}`)
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const dialog = page.getByRole('dialog')
+  const submit = dialog.getByRole('button', { name: 'Install and reuse data' })
+  await submit.click()
+  await dialog.getByRole('alert').waitFor()
+  current = { ...host, dataInheritanceSupported: false, managementStatus: 'maintenance' }
+  await page.clock.runFor(3600)
+  await dialog.getByText(/original host is in maintenance/).waitFor()
+  assert.equal(await submit.isEnabled(), true)
+  current = host
+  const lookup = page.waitForResponse(r => r.url().includes('/retained-data'))
+  await page.clock.runFor(3600)
+  await lookup
+  const id = dialog.getByLabel('Instance ID')
+  await id.fill('other')
+  assert.equal(await submit.isEnabled(), false)
+  await id.fill('original-reused')
+  await submit.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.equal(posts.length, 2)
+  assert.deepEqual(posts[1], posts[0])
+  assert.equal(posts[1][1].inheritDataFrom, 'original')
+})
+
+browserTest('a rejected install keeps its key but cannot bypass a missing capability', async ({ page, open, handlers }) => {
+  await page.clock.install()
+  let supported = true
+  const keys = []
+  handlers.set('GET /apps', (route) => route.fulfill({ json: [{ ...app, requiresManagedStartup: true }] }))
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [{ ...host, managedStartupSupported: supported }] }))
+  handlers.set('POST /instances', (route) => {
+    keys.push(route.request().headers()['idempotency-key'])
+    if (keys.length === 1) return route.fulfill({ status: 409, json: { code: 'AGENT_UPGRADE_REQUIRED', detail: 'Agent unavailable.' } })
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install W/ }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Target host').selectOption(host.id)
+  const submit = dialog.getByRole('button', { name: 'Install application' })
+  await submit.click()
+  await dialog.getByText('Agent unavailable.').waitFor()
+  supported = false
+  await page.clock.runFor(3600)
+  const hint = dialog.getByText(/requires managed startup/i)
+  await hint.waitFor()
+  assert.equal(await submit.isDisabled(), true)
+  supported = true
+  await page.clock.runFor(3600)
+  await hint.waitFor({ state: 'hidden' })
+  await submit.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.equal(keys.length, 2)
+  assert.ok(keys[0] && keys[0] === keys[1], 'an unchanged retry must reuse the original key')
+})
+
+browserTest('instance shows the installed package source without looking up the current Catalog', async ({ page, open, handlers }) => {
+  const source = {
+    id: 'mkt_old', name: 'Original Marketplace', repositoryUrl: 'file:///fixtures/old-repository',
+    ref: 'refs/heads/main', commit: 'a'.repeat(64),
+  }
+  const catalogReads = []
+  handlers.set('GET /apps', (route) => {
+    catalogReads.push(route.request().url())
+    return route.fulfill({ json: [] })
+  })
+  handlers.set(`GET /instances/${instance.id}`, (route) => route.fulfill({ json: { ...instance, source } }))
+  await open(`instances/${instance.id}`)
+  const deployment = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Deployment', exact: true }) })
+  await deployment.getByText(source.name, { exact: true }).waitFor()
+  await deployment.getByText(source.commit, { exact: true }).waitFor()
+  assert.match(await deployment.innerText(), /file:\/\/\/fixtures\/old-repository/)
+  assert.match(await deployment.innerText(), /refs\/heads\/main/)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  assert.deepEqual(catalogReads, [])
+})
+
 browserTest('an empty Marketplace ID does not show all Catalog packages', async ({ page, open }) => {
   const builtin = page.getByRole('button', { name: /^Install .* from Built-in$/ })
   await open('catalog?sourceId=')
@@ -1882,6 +2155,75 @@ browserTest('installation can reuse data from an uninstalled instance on the sel
     sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId: app.metadata.id,
     hostId: host.id, inheritDataFrom: source.instanceId, config: {},
   })
+})
+
+browserTest('reusing the package ID as a source suggests a new ID and never submits a reserved ID', async ({ page, open, handlers }) => {
+  const source = { instanceId: app.metadata.id, deploymentId: 'dep_old', packageVersion: '1.0.0', updatedAt: instance.updatedAt }
+  const posts = []
+  const other = { ...host, id: 'host_other', name: 'Other host' }
+  handlers.set('GET /hosts', (route) => route.fulfill({ json: [host, other] }))
+  handlers.set(`GET /hosts/${other.id}/retained-data`, (route) => route.fulfill({ json: [] }))
+  handlers.set(`GET /hosts/${other.id}/instances`, (route) => route.fulfill({ json: [] }))
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => route.fulfill({ json: [source] }))
+  handlers.set('POST /instances', (route) => {
+    posts.push(route.request().postDataJSON())
+    return route.fulfill({ status: 202, json: { instanceId: instance.id, operationId: operation.id } })
+  })
+  await open('catalog')
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog')
+  const id = install.getByLabel('Instance ID')
+  const reuse = install.getByLabel('Reuse data')
+  await install.getByLabel('Target host').selectOption(host.id)
+  await reuse.selectOption(source.instanceId)
+  assert.equal(await id.inputValue(), `${source.instanceId}-reused`)
+  await id.fill(source.instanceId)
+  await id.press('Enter')
+  await install.getByText(/Choose a new instance ID/).waitFor()
+  assert.equal(await id.getAttribute('aria-invalid'), 'true')
+  assert.equal(posts.length, 0)
+  await install.getByLabel('Target host').selectOption(other.id)
+  await install.getByRole('button', { name: 'Install application' }).click()
+  await id.waitFor()
+  assert.equal(await isFocused(id), true)
+  assert.equal(posts.length, 0)
+  await id.fill('other-name')
+  await install.getByLabel('Target host').selectOption(host.id)
+  await reuse.selectOption(source.instanceId)
+  assert.equal(await id.inputValue(), 'other-name')
+  await install.getByRole('button', { name: 'Install and reuse data' }).click()
+  await install.waitFor({ state: 'hidden' })
+  assert.deepEqual(posts.map(({ instanceId, inheritDataFrom }) => [instanceId, inheritDataFrom]), [['other-name', source.instanceId]])
+})
+
+browserTest('successive long reinstall suggestions do not cycle through retired IDs', async ({ page, open, handlers }) => {
+  let id = 'a'.repeat(56) + '-reused'
+  const used = new Set([id])
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => route.fulfill({ json: [{ instanceId: id, packageVersion: '1.0.0' }] }))
+  for (let n = 0; n < 4; n++) {
+    await open(`catalog?reuseFrom=${id}&host=${host.id}&package=${app.metadata.id}`)
+    await page.getByRole('button', { name: /^Install W/ }).click()
+    await page.getByLabel('Reuse data').waitFor()
+    id = await page.getByLabel('Instance ID').inputValue()
+    assert.ok(!used.has(id), 'suggested a permanently reserved ancestor ID')
+    assert.ok(id.length <= 63 && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id))
+    used.add(id)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+  }
+})
+
+browserTest('reinstalling a truncated reused ID suggests another valid ID', async ({ page, open, handlers }) => {
+  const source = { instanceId: 'a'.repeat(56) + '-reused', deploymentId: 'dep_old', packageVersion: '1.0.0', updatedAt: instance.updatedAt }
+  handlers.set(`GET /hosts/${host.id}/retained-data`, (route) => route.fulfill({ json: [source] }))
+  await open(`catalog?reuseFrom=${source.instanceId}&host=${host.id}&package=${app.metadata.id}`)
+  await page.getByRole('button', { name: /^Install / }).click()
+  const install = page.getByRole('dialog')
+  await install.getByLabel('Reuse data').waitFor()
+  const id = await install.getByLabel('Instance ID').inputValue()
+  assert.notEqual(id, source.instanceId)
+  assert.match(id, /^[a-z0-9]+(-[a-z0-9]+)*$/)
+  assert.ok(id.length <= 63)
+  assert.equal(await install.getByRole('button', { name: 'Install and reuse data' }).isEnabled(), true)
 })
 
 browserTest('installation refreshes claimed retained data and waits for an explicit new choice', async ({ page, open, handlers }) => {
@@ -2085,6 +2427,139 @@ browserTest('installing on a host that cannot move data mentions reuse only when
   await hint.waitFor()
   assert.equal(await install.getByLabel('Reuse data').count(), 0)
   assert.equal(await install.getByRole('button', { name: 'Install application' }).isEnabled(), true)
+})
+
+browserTest('Marketplaces keep confirmed changes when the following list refresh fails', async ({ page, open, handlers }) => {
+  const source = {
+    id: 'mkt_main', name: 'Main', repositoryUrl: 'file:///fixtures/main',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z',
+  }
+  const updated = { ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z' }
+  let reads = 0
+  let denyRemoval = true
+  handlers.set('GET /marketplaces', (route) => {
+    reads++
+    if (reads === 1 || reads > 5) return route.fulfill({ json: [] })
+    return route.fulfill({ status: 503, json: { detail: `Read ${reads} failed.` } })
+  })
+  handlers.set('POST /marketplaces', (route) => route.fulfill({ status: 201, json: source }))
+  handlers.set('POST /marketplaces/mkt_main/sync', (route) => route.fulfill({ json: updated }))
+  handlers.set('DELETE /marketplaces/mkt_main', (route) => denyRemoval
+    ? route.fulfill({ status: 503, json: { detail: 'Removal failed.' } })
+    : route.fulfill({ status: 204 }))
+
+  await open('catalog/marketplaces')
+  const empty = page.getByRole('heading', { name: 'No marketplaces added' })
+  await empty.waitFor()
+  await page.getByRole('button', { name: 'Add Marketplace' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Git repository URL').fill(source.repositoryUrl)
+  await dialog.getByRole('button', { name: 'Add Marketplace' }).click()
+  await page.getByText('Read 2 failed.').waitFor()
+  assert.equal(await empty.count(), 0)
+  const row = page.getByRole('listitem').filter({ hasText: source.repositoryUrl })
+  await row.getByText(source.commit.slice(0, 12), { exact: true }).waitFor()
+
+  const sync = row.getByRole('button', { name: /^Sync / })
+  await sync.click()
+  await page.getByText('Read 3 failed.').waitFor()
+  const newCommit = row.getByText(updated.commit.slice(0, 12), { exact: true })
+  await newCommit.waitFor()
+  handlers.set('POST /marketplaces/mkt_main/sync', (route) => route.fulfill({
+    status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: 'Invalid package.' },
+  }))
+  await sync.click()
+  await page.getByText('Read 4 failed.').waitFor()
+  await row.getByText('Invalid package.').waitFor()
+  assert.equal(await newCommit.count(), 1)
+
+  await row.getByRole('button', { name: /^Remove / }).click()
+  const remove = dialog.getByRole('button', { name: 'Remove Marketplace' })
+  await remove.click()
+  await dialog.getByText('Removal failed.').waitFor()
+  assert.equal(await newCommit.count(), 1)
+  denyRemoval = false
+  await remove.click()
+  const readError = page.getByRole('alert').filter({ hasText: 'Read 5 failed.' })
+  await readError.waitFor()
+  assert.equal(await row.count(), 0)
+  await readError.getByRole('button', { name: 'Retry' }).click()
+  await readError.waitFor({ state: 'hidden' })
+  await empty.waitFor()
+})
+
+for (const success of [true, false]) browserTest(`a late error on the previous snapshot cannot hide a ${success ? 'successful' : 'failed'} Marketplace retry`, async ({ page, open, handlers }) => {
+  const original = { id: 'm', name: 'Example', repositoryUrl: 'file:///example', commit: 'a'.repeat(40), syncedAt: '2026-01-01T10:00:00Z' }
+  const updated = { ...original, commit: 'b'.repeat(40), syncedAt: '2026-01-01T11:00:00Z' }
+  const retry = deferred(), oldList = deferred(), requested = deferred()
+  let reads = 0, writes = 0
+  handlers.set('GET /marketplaces', async (route) => {
+    if (++reads === 1) return route.fulfill({ json: [original] })
+    if (reads > 2) return route.fulfill({ status: 503, json: { detail: 'Refresh unavailable.' } })
+    requested.resolve()
+    await oldList.promise
+    return route.fulfill({ json: [{ ...original, syncError: 'Old error.' }, { ...original, id: 'm2', name: 'Second source', commit: 'd'.repeat(40) }] })
+  })
+  handlers.set('POST /marketplaces/m/sync', async (route) => {
+    if (++writes === 1) return route.fulfill({ status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: 'Old error.' } })
+    await retry.promise
+    if (!success) return route.fulfill({ status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: 'New error.' } })
+    return route.fulfill({ json: updated })
+  })
+  await open('catalog/marketplaces')
+  const sync = page.getByRole('button', { name: /^Sync Example/ })
+  await sync.click()
+  await requested.promise
+  try {
+    await sync.click()
+    await page.getByRole('button', { name: /^Syncing Example/ }).waitFor()
+    oldList.resolve()
+    await page.getByRole('heading', { name: 'Second source' }).waitFor()
+  } finally {
+    oldList.resolve()
+    retry.resolve()
+  }
+  await page.getByText('Refresh unavailable.').waitFor()
+  const expected = success ? updated : original
+  assert.equal(await page.getByText(expected.commit.slice(0, 12), { exact: true }).count(), 1)
+  if (!success) assert.equal(await page.getByText('New error.').count(), 1)
+  assert.equal(await page.getByText('Old error.').count(), 0)
+})
+
+for (const newerList of [true, false]) browserTest(`a delayed Marketplace sync keeps the newest snapshot from the ${newerList ? 'list' : 'reply'}`, async ({ page, open, handlers }) => {
+  const source = {
+    id: 'mkt_old', name: 'Records', repositoryUrl: 'file:///fixtures/records',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z',
+  }
+  const other = { ...source, id: 'mkt_other', name: 'Other', repositoryUrl: 'file:///fixtures/other' }
+  const updated = { ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z' }
+  const latest = { ...source, commit: 'c'.repeat(40), syncedAt: newerList ? '2026-11-25T12:00:00Z' : '2026-11-25T11:00:00.000000001Z' }
+  const listed = newerList ? latest : updated
+  const release = deferred()
+  let reads = 0
+  handlers.set('GET /marketplaces', (route) => {
+    reads++
+    if (reads > 2) return route.fulfill({ status: 503, json: { detail: 'Refresh failed.' } })
+    return route.fulfill({ json: [reads === 1 ? source : listed, other] })
+  })
+  handlers.set('POST /marketplaces/mkt_old/sync', async (route) => {
+    await release.promise
+    return route.fulfill({ json: newerList ? updated : latest })
+  })
+  handlers.set('POST /marketplaces/mkt_other/sync', (route) => route.fulfill({ json: other }))
+  await open('catalog/marketplaces')
+  await page.getByRole('button', { name: /^Sync Records / }).click()
+  const current = page.getByText(latest.commit.slice(0, 12), { exact: true })
+  try {
+    await page.getByRole('button', { name: /^Syncing Records / }).waitFor()
+    await page.getByRole('button', { name: /^Sync Other / }).click()
+    await page.getByText(listed.commit.slice(0, 12), { exact: true }).waitFor()
+  } finally {
+    release.resolve()
+  }
+  await page.getByText('Refresh failed.').waitFor()
+  assert.equal(await current.count(), 1)
+  assert.equal(await page.getByText(updated.commit.slice(0, 12), { exact: true }).count(), 0)
 })
 
 browserTest('Marketplaces preserve keyboard focus and report the current sync result', async ({ page, open, handlers }) => {

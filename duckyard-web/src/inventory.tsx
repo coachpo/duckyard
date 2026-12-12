@@ -71,6 +71,7 @@ export function AppsPage({ hosts, hostStatusUnavailable, hostError, retryHosts }
       <div className="toolbar">
         <label className="search-field"><Search size={16} /><input placeholder="Find an application…" type="search" aria-label="Find an application" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
         {query.data !== undefined && (term || filter !== 'all') && <span>{rows.length} {rows.length === 1 ? 'match' : 'matches'}</span>}
+        {!needsFirstHost && <DetailLink href="#/operations">Operation history</DetailLink>}
       </div>
       {showHostStatus && (hostError
         ? <Notice retry={retryHosts}>Host status unavailable.{filter === 'attention' && ' Results may be incomplete.'}</Notice>
@@ -179,15 +180,22 @@ function reviewConfig(config: Config, previous: ConfigField[], current: ConfigFi
   return draft
 }
 
+function reusedInstanceId(source: string) {
+  const match = /^(.+)-reused(?:-([0-9]+))?$/.exec(source)
+  const next = match ? `-reused-${BigInt(match[2] ?? 1) + 1n}` : '-reused'
+  const suffix = next.length < 63 ? next : '-reused'
+  return (match?.[1] ?? source).slice(0, 63 - suffix.length).replace(/-$/, '') + suffix
+}
+
 function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
   initialApp: AppPackage; catalog: CatalogQuery; hostQuery: HostQuery; reuse?: ReinstallSource; onClose: () => void
 }) {
   const [app, setApp] = useState(initialApp)
   const fields = app.spec.config ?? []
   const hosts = hostQuery.data ?? []
-  const [instanceId, setInstanceID] = useState(() => reuse
-    ? `${reuse.instanceId.slice(0, 56).replace(/-$/, '')}-reused`
-    : app.metadata.id.replace(/-+/g, '-').replace(/-$/, ''))
+  const [customId, setCustomId] = useState<string>()
+  const [rejectedId, setRejectedId] = useState<string>()
+  const idInput = useRef<HTMLInputElement>(null)
   const [hostId, setHostId] = useState(reuse?.hostId ?? '')
   const [inheritDataFrom, setInheritDataFrom] = useState('')
   const [config, setConfig] = useState<Config>({})
@@ -195,7 +203,7 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
   const [error, setError] = useState<string>()
   const [claimError, setClaimError] = useState<string>()
   const [review, setReview] = useState<'current' | 'stale' | 'reviewed' | 'secrets-cleared'>('current')
-  const request = useRef<{ signature: string; token: string }>(undefined)
+  const [submission, setSubmission] = useState<{ body: string; token: string; unconfirmed: boolean }>()
   const packageOrigin = useRef<HTMLParagraphElement>(null)
   const host = hosts.find((entry) => entry.id === hostId)
   const hostOptions = reuse ? hosts.filter((entry) => entry.id === hostId) : hosts
@@ -209,14 +217,33 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
   const retainedSources = retained.loading || retained.error || !supportsReuse ? [] : retained.data ?? []
   const unusableRetained = !supportsReuse && !retained.loading && !retained.error && Boolean(retained.data?.length)
   const requestedSource = reuse?.instanceId ?? inheritDataFrom
+  const defaultId = app.metadata.id.replace(/-+/g, '-').replace(/-$/, '')
+  const instanceId = customId ?? (reuse || requestedSource === defaultId ? reusedInstanceId(requestedSource) : defaultId)
+  const showIdError = instanceId === rejectedId
+  const body = useMemo(() => {
+    try {
+      return encodeConfigRequest({
+        sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config,
+        expectedSourceCommit: app.source.commit,
+        ...(requestedSource ? { inheritDataFrom: requestedSource } : {}),
+      }, app.spec.config ?? [])
+    } catch (failure) {
+      return failure instanceof Error ? failure : new Error('Check the configuration values.')
+    }
+  }, [app, instanceId, hostId, config, requestedSource])
+  // An exact replay can retrieve a queued operation even after a later
+  // heartbeat no longer advertises the capability needed for a new install.
+  const previous = submission?.body === body ? submission : undefined
+  const startupBlocked = !previous?.unconfirmed && host?.managementStatus === 'active' && app.requiresManagedStartup && !host.managedStartupSupported
   const availableSources = retainedSources.filter(({ instanceId }) =>
     (!reuse || instanceId === reuse.instanceId) && (!claimError || instanceId !== requestedSource))
   const sourceSelected = availableSources.some((source) => source.instanceId === requestedSource)
-  const reuseBlocked = Boolean(requestedSource && !sourceSelected)
+  const reuseBlocked = Boolean(requestedSource && !sourceSelected && !previous?.unconfirmed)
   const reuseError = claimError ?? (reuseBlocked && supportsReuse && !retained.loading && !retained.error
     ? 'The selected retained data is no longer available on this host.' : undefined)
   const snapshotChanged = review === 'stale'
-  const canInstall = !snapshotChanged && !checkingRetained && host?.managementStatus === 'active' && !reuseBlocked
+  const canInstall = !snapshotChanged && (previous?.unconfirmed ||
+    (!checkingRetained && host?.managementStatus === 'active' && !startupBlocked && !reuseBlocked))
   const refreshedApp = snapshotChanged && !catalog.loading && !catalog.error && catalog.data?.find((candidate) =>
     candidate.source.id === app.source.id && candidate.metadata.id === app.metadata.id && candidate.metadata.version === app.metadata.version)
 
@@ -241,28 +268,35 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
 
   async function install() {
     if (working || !canInstall) return
+    if (showIdError || (!previous?.unconfirmed && retained.data?.some((source) => source.instanceId === instanceId))) {
+      setRejectedId(instanceId)
+      idInput.current?.focus()
+      return
+    }
+    if (body instanceof Error) {
+      setError(body.message)
+      return
+    }
     setWorking(true)
     setError(undefined)
+    const token = previous?.token ?? crypto.randomUUID()
     try {
-      const body = encodeConfigRequest({
-        sourceId: app.source.id, appId: app.metadata.id, version: app.metadata.version, instanceId, hostId, config,
-        expectedSourceCommit: app.source.commit,
-        ...(requestedSource ? { inheritDataFrom: requestedSource } : {}),
-      }, fields)
-      if (request.current?.signature !== body) request.current = { signature: body, token: crypto.randomUUID() }
-      const accepted = await api<Accepted>('/instances', { method: 'POST', body, headers: { 'Idempotency-Key': request.current.token } })
+      const accepted = await api<Accepted>('/instances', { method: 'POST', body, headers: { 'Idempotency-Key': token } })
       onClose()
       window.location.hash = `/instances/${key(accepted.instanceId)}`
     } catch (failure) {
       if (app.source.commit && failure instanceof APIError && (failure.code === 'CATALOG_SNAPSHOT_CHANGED' || failure.code === 'APP_NOT_FOUND')) {
-        request.current = undefined
+        setSubmission(undefined)
         setReview('stale')
         catalog.retry()
-      } else if (failure instanceof APIError && failure.code === 'INHERIT_SOURCE_CLAIMED') {
-        setClaimError(failure.message)
-        retained.retry()
       } else {
-        setError(failure instanceof Error ? failure.message : 'Installation could not be queued.')
+        setSubmission({ body, token, unconfirmed: !(failure instanceof APIError) || failure.status >= 500 })
+        if (failure instanceof APIError && failure.code === 'INHERIT_SOURCE_CLAIMED') {
+          setClaimError(failure.message)
+          retained.retry()
+        } else {
+          setError(failure instanceof Error ? failure.message : 'Installation could not be queued.')
+        }
       }
     } finally {
       setWorking(false)
@@ -287,18 +321,20 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
           <legend className="sr-only">Installation settings</legend>
           <div className="field">
             <label htmlFor="host-target">Target host</label>
-            <select id="host-target" name="hostId" aria-describedby="host-port-hint" required disabled={Boolean(reuse)} value={hostId} onChange={(event) => {
-              setHostId(event.target.value)
-              chooseData('')
-              retained.retry()
-            }}>
+            <select id="host-target" name="hostId" aria-describedby={startupBlocked ? 'startup-requirement host-port-hint' : 'host-port-hint'}
+              required disabled={Boolean(reuse)} value={hostId} onChange={(event) => {
+                setHostId(event.target.value)
+                chooseData('')
+                retained.retry()
+              }}>
               <option value="">Select a host</option>
               {hostOptions.map((host) => <option value={host.id} key={host.id} disabled={host.managementStatus !== 'active'}>
                 {hostName(host, hosts)} · {title(host.connectionStatus)} · {title(host.runtimeStatus)}
                 {host.managementStatus !== 'active' ? ` · ${title(host.managementStatus)}` : ''}
               </option>)}
             </select>
-            {hostsLoaded && host?.managementStatus === 'active' && (host.connectionStatus === 'offline' || host.runtimeStatus !== 'ready') && <small>Installation will wait until the agent and Docker are available.</small>}
+            {startupBlocked ? <small id="startup-requirement" role="status">This package requires managed startup. Check the Agent version and wait for the host to report support.</small>
+              : hostsLoaded && host?.managementStatus === 'active' && (host.connectionStatus === 'offline' || host.runtimeStatus !== 'ready') && <small>Installation will wait until the agent and Docker are available.</small>}
             <PortsInUse hostId={host?.id ?? ''} id="host-port-hint" />
             {hostQuery.error && <Notice retry={hostQuery.retry}>{hostQuery.error}</Notice>}
             {hostQuery.data === undefined && !hostQuery.error && <Loading label="Loading hosts…" />}
@@ -307,24 +343,28 @@ function InstallDialog({ initialApp, catalog, hostQuery, reuse, onClose }: {
             {!reuse && noActiveHosts && (hosts.length
               ? <small>No active hosts. {!working && <a className="text-link" href="#/hosts" onClick={onClose}>View hosts</a>}</small>
               : <small>No hosts registered. {!working && <a className="text-link" href="#/hosts?register=1" onClick={onClose}>Register host</a>}</small>)}
-            {hostsLoaded && host?.managementStatus === 'active' && !supportsReuse && (reuse || unusableRetained) && <small>This host cannot reuse data. Update its agent or check the agent logs for why it cannot move data.</small>}
+            {!previous?.unconfirmed && hostsLoaded && host?.managementStatus === 'active' && !supportsReuse && (reuse || unusableRetained) && <small>This host cannot reuse data. Update its agent or check the agent logs for why it cannot move data.</small>}
           </div>
           <div className="field">
             <label htmlFor="instance-id">Instance ID</label>
-            <input id="instance-id" name="instanceId" required maxLength={63} pattern="[a-z0-9]+(?:-[a-z0-9]+)*" value={instanceId} onChange={(event) => setInstanceID(event.target.value)} aria-describedby="instance-rule" />
             <small id="instance-rule">Use lowercase letters and digits, with single hyphens between groups.</small>
+            <input ref={idInput} id="instance-id" name="instanceId" required maxLength={63} pattern="[a-z0-9]+(?:-[a-z0-9]+)*"
+              autoCapitalize="none" autoCorrect="off" spellCheck={false} value={instanceId} onChange={(event) => setCustomId(event.target.value)}
+              aria-invalid={showIdError} aria-describedby={showIdError ? 'instance-rule instance-id-error' : 'instance-rule'} />
+            {showIdError && <Notice><span id="instance-id-error">Choose a new instance ID. This ID belongs to an uninstalled application.</span></Notice>}
           </div>
           {reuseError && <Notice><span id="inherit-data-error">{reuseError}</span></Notice>}
           {checkingRetained && <Loading label="Checking for retained data…" />}
           {supportsReuse && !retained.loading && retained.error && <Notice retry={retained.retry}>Could not load retained data. {retained.error}</Notice>}
           {reuseBlocked && !reuse && !retained.loading && !availableSources.length
             && <button type="button" className="button" onClick={() => chooseData('')}>Start with empty data</button>}
-          {availableSources.length > 0 && <div className="field">
+          {(availableSources.length > 0 || (previous?.unconfirmed && requestedSource)) && <div className="field">
             <label htmlFor="inherit-data">Reuse data</label>
             <select id="inherit-data" name="inheritDataFrom" value={requestedSource} disabled={Boolean(reuse)} onChange={(event) => chooseData(event.target.value)}
               aria-invalid={reuseError ? true : undefined}
               aria-describedby={reuseError ? 'inherit-data-error' : sourceSelected ? 'inherit-data-ownership' : undefined}>
               {reuseBlocked && <option value={requestedSource} disabled>{requestedSource} · Unavailable</option>}
+              {previous?.unconfirmed && requestedSource && !sourceSelected && <option value={requestedSource}>{requestedSource} · Awaiting confirmation</option>}
               {!reuse && <option value="">Start with empty data</option>}
               {availableSources.map((source) => <option key={source.instanceId} value={source.instanceId}>
                 {source.instanceId} · {source.packageVersion}

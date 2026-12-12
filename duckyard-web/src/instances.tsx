@@ -7,6 +7,7 @@ import { ConfigInput, DetailLink, Form, FormActions, Header, Help, Loading, Moda
 import { decodeConfigResponse, encodeConfigRequest, isSecret } from './config'
 import type { Config, ConfigField, ConfigValue } from './config'
 import { InstancePorts } from './instance-ports'
+import { historyHref, operationHref } from './operation-history'
 import { ContainerTerminal } from './terminal'
 
 const sections = [
@@ -17,7 +18,7 @@ const sections = [
 ] as const
 type Section = (typeof sections)[number][0]
 type ConfigDraft = { config: Config; revision: number; reenterSecrets?: boolean }
-type EditorDraft = ConfigDraft & { recoveryId?: string }
+type EditorDraft = ConfigDraft & { recoveryId?: string; input?: { revision: number; values: Config } }
 export type ConfigurationRecovery = { operationId: string; draft: ConfigDraft; failed?: true }
 export type TrackConfigurationSubmission = (instanceId: string) => (recovery: ConfigurationRecovery) => void
 export type UpdateConfigurationRecovery = (
@@ -27,10 +28,6 @@ const operationPolling = { pollWhile: (operation: Operation) => pending(operatio
 
 function terminalStatus(status?: string) {
   return status === 'succeeded' || status === 'failed' ? status : undefined
-}
-
-function operationHref(operationId: string, instanceId: string) {
-  return `#/operations/${key(operationId)}?${new URLSearchParams({ instance: instanceId })}`
 }
 
 // A trigger that becomes disabled or unmounted drops keyboard focus to the page,
@@ -231,6 +228,12 @@ export function InstancePage({ id, hosts, hostStatusUnavailable, recovery, track
           <Panel heading="Deployment">
             <dl className="key-values">
               <div><dt>Compose project</dt><dd className="mono">{instance.composeProject}</dd></div>
+              {instance.source && <div><dt>Package source</dt><dd>
+                <span>{instance.source.name}</span>
+                {instance.source.repositoryUrl && <small>{instance.source.repositoryUrl}</small>}
+                {instance.source.ref && <small>{instance.source.ref}</small>}
+              </dd></div>}
+              {instance.source?.commit && <div><dt>Git commit</dt><dd><code>{instance.source.commit}</code></dd></div>}
               <div><dt>Release</dt><dd className="mono">{instance.currentReleaseId || missing}</dd></div>
               <div><dt>Generation</dt><dd>{instance.deploymentGeneration}</dd></div>
               <InstancePorts ports={instance.ports ?? []} hostName={host?.name ?? instance.hostId} />
@@ -363,6 +366,9 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
   const applyButton = useRef<HTMLButtonElement>(null)
   const refocus = useRef<'apply' | 'heading'>(undefined)
   const base = instance.config ?? {}
+  // Preserve typed text such as "01" only for the revision being edited.
+  // A refresh must carry forward semantic changes, not formatting differences.
+  const inputs = draft?.input?.revision === instance.revision ? draft.input.values : draft?.config
   const patch = configPatch(draft?.config ?? {}, base, fields)
   const changed = Object.keys(patch).length > 0
   const revision = draft?.revision ?? instance.revision
@@ -373,18 +379,18 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
   function update(name: string, value?: ConfigValue) {
     setError(undefined)
     setDraft((prior) => {
-      const config = { ...prior?.config }
-      if (value === undefined || value === base[name]) delete config[name]
-      else config[name] = value
+      const values = { ...(prior?.input?.revision === instance.revision ? prior.input.values : prior?.config) }
+      if (value === undefined || value === base[name]) delete values[name]
+      else values[name] = value
       const previousRevision = prior && Object.keys(configPatch(prior.config, base, fields)).length
         ? prior.revision : instance.revision
-      return { ...prior, config, revision: previousRevision }
+      return { ...prior, config: configPatch(values, base, fields), revision: previousRevision, input: { revision: instance.revision, values } }
     })
   }
 
   function keepEditsOnCurrentRevision() {
     setError(undefined)
-    setDraft((prior) => ({ ...prior, config: patch, revision: instance.revision }))
+    setDraft((prior) => ({ ...prior, config: patch, revision: instance.revision, input: undefined }))
     window.requestAnimationFrame(() => applyButton.current?.focus())
   }
 
@@ -443,7 +449,7 @@ function ConfigEditor({ instance, disabled, working, setWorking, heading, draft,
             && <PortsInUse hostId={instance.hostId} except={instance.id} />}
           {fields.map((field) => {
             const secret = isSecret(field)
-            return <ConfigInput key={field.key} field={field} current={base[field.key]} value={draft?.config[field.key] ?? (secret ? undefined : base[field.key] ?? field.default)}
+            return <ConfigInput key={field.key} field={field} current={base[field.key]} value={inputs?.[field.key] ?? (secret ? undefined : base[field.key] ?? field.default)}
               onChange={(value) => update(field.key, value)}
               editing configured={instance.configuredSecrets?.includes(field.key)} showCurrent={stale && Object.hasOwn(patch, field.key)} />
           })}
@@ -536,11 +542,12 @@ function OperationPanel({ id, operation, status, host, instanceId, headingRef }:
     {events.data !== undefined && (visible.length ? <ol className="events">
       {visible.map((event, index) => <li key={`${event.at}-${index}`}><CircleDot size={15} /><time dateTime={event.at}>{dateTime(event.at)}</time><strong>{title(event.phase)}</strong>{event.message && <span>{event.message}</span>}</li>)}
     </ol> : status !== 'queued' && <p className="inline-empty">No operation events reported.</p>)}
+    {instanceId && <div className="instance-footer"><DetailLink href={historyHref(instanceId)}>Operation history</DetailLink></div>}
   </Panel>
 }
 
-export function OperationPage({ id, hosts, hostStatusUnavailable, returnInstanceId }: {
-  id: string; hosts: Host[]; hostStatusUnavailable: boolean; returnInstanceId?: string
+export function OperationPage({ id, hosts, hostStatusUnavailable, returnInstanceId, fromHistory }: {
+  id: string; hosts: Host[]; hostStatusUnavailable: boolean; returnInstanceId?: string; fromHistory: boolean
 }) {
   const query = useQuery<Operation>(`/operations/${key(id)}`, 1600, undefined, operationPolling)
   const operation = query.data
@@ -548,13 +555,15 @@ export function OperationPage({ id, hosts, hostStatusUnavailable, returnInstance
   const instanceId = operation?.instanceId ?? returnInstanceId
   return <>
     <Header heading={operation ? `${title(operation.type)} operation` : 'Operation'}
-      back={instanceId ? [`#/instances/${key(instanceId)}`, instanceId] : ['#/apps', 'Applications']} sub={<code>{id}</code>} />
+      back={fromHistory ? [historyHref(returnInstanceId), 'Operation history']
+        : instanceId ? [`#/instances/${key(instanceId)}`, instanceId] : ['#/apps', 'Applications']} sub={<code>{id}</code>} />
     {query.error && <Notice retry={query.retry}>{query.error}</Notice>}
     {!operation && !query.error && <Loading label="Loading operation…" />}
     {operation && <>
       <Panel heading="Execution">
         <dl className="key-values operation-details">
           <div><dt>Target host</dt><dd><a className="text-link" href={`#/hosts/${key(operation.hostId)}`}>{host?.name ?? operation.hostId}</a></dd></div>
+          {fromHistory && <div><dt>Application</dt><dd><a className="text-link" href={`#/instances/${key(operation.instanceId)}`}>{operation.instanceId}</a></dd></div>}
           <div><dt>Deployment generation</dt><dd>{operation.deploymentGeneration}</dd></div>
           <div><dt>Queued</dt><dd>{dateTime(operation.createdAt)}</dd></div>
           <div><dt>Started</dt><dd>{dateTime(operation.startedAt)}</dd></div>

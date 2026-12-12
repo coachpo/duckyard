@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Config, ConfigField } from './config'
 
 export interface PackageSource {
@@ -18,6 +18,7 @@ export interface Marketplace extends PackageSource {
 
 export interface AppPackage {
   source: PackageSource
+  requiresManagedStartup: boolean
   apiVersion: string
   kind: 'App'
   metadata: {
@@ -49,6 +50,7 @@ export interface Host {
   runtimeStatus: string
   managementStatus: string
   runtimeDetail?: string
+  managedStartupSupported?: boolean
   dataInheritanceSupported?: boolean
   lastSeen?: string
   agentVersion?: string
@@ -60,6 +62,7 @@ export interface Host {
 
 export interface Instance {
   id: string
+  source?: PackageSource
   packageId: string
   packageVersion: string
   hostId: string
@@ -217,10 +220,20 @@ interface QueryOptions<T> {
 export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder, { pollWhile }: QueryOptions<T> = {}) {
   const [request, setRequest] = useState(0)
   const [state, setState] = useState<QueryState<T>>({ path })
-  const retry = useCallback(() => setRequest((value) => value + 1), [])
+  const active = useRef<AbortController>(undefined)
+  const retry = useCallback(() => {
+    active.current?.abort()
+    setRequest((value) => value + 1)
+  }, [])
+  // Keep the confirmed write visible if re-reading the collection fails.
+  const refreshAfterWrite = useCallback((update: (data?: T) => T) => {
+    retry()
+    setState((prior) => ({ path, data: update(prior.path === path ? prior.data : undefined) }))
+  }, [path, retry])
   useEffect(() => {
     if (!path) return
     const controller = new AbortController()
+    active.current = controller
     let timer: number | undefined
 
     async function refresh() {
@@ -257,6 +270,7 @@ export function useQuery<T>(path: string, interval = 0, decode?: ResponseDecoder
     ...(result.path === path ? result : { path }),
     loading: !!path && (result.path !== path || settledRequest !== request),
     retry,
+    refreshAfterWrite,
   }
 }
 

@@ -240,6 +240,12 @@ td.row-action { text-align: right; width: 28px; padding-left: 0; }
 .operation-summary > svg { color: var(--muted); }
 .operation-failure { margin-bottom: 12px; }
 .operation-failure pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (width > 40em) {
+  .operation-history thead { position: sticky; top: 0; background: var(--surface); }
+  .operation-history th, .operation-history time { white-space: nowrap; }
+  .operation-history tbody th { width: 16%; min-width: 7rem; }
+  .operation-history td[data-label="Status"] { width: 23%; }
+}
 .events { display: grid; list-style: none; margin: 0; padding: 0; }
 .events li {
   display: grid; grid-template-columns: 16px 135px minmax(80px, 145px) minmax(0, 1fr); align-items: baseline;
