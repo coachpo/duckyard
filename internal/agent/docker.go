@@ -183,6 +183,9 @@ func composePath(deploymentDir string, generation int64) string {
 }
 
 func (d docker) compose(ctx context.Context, dir, project string, generation int64, args ...string) ([]byte, error) {
+	if err := checkPrivateDirectory(dir); err != nil {
+		return nil, err
+	}
 	path := composePath(dir, generation)
 	argv := append([]string{"compose", "--ansi", "never", "--project-directory", dir,
 		"--env-file", os.DevNull, "--project-name", project, "--file", path}, args...)
@@ -485,37 +488,31 @@ func probeHealth(ctx context.Context, probe *apppackage.Probe) bool {
 }
 
 func containerState(plan apppackage.Plan, containers []container) (state, health string) {
-	if plan.HasStartupDependencies() {
-		return managedContainerState(plan, containers)
-	}
-	managed := 0
-	live := 0
-	degraded := false
-	checking := false
-	unhealthy := false
-	healthy := false
-	running := make(map[string]bool, len(containers))
+	active, complete, checking, healthy := false, true, false, false
+	seen := make(map[string]bool, len(containers))
 	for _, c := range containers {
 		if !isManagedContainer(plan, c) {
 			continue
 		}
-		managed++
+		seen[c.Service] = true
 		switch c.State {
-		case "running":
-			live++
-			running[c.Service] = true
-		case "restarting", "dead", "paused":
-			degraded = true
+		case "running", "restarting", "dead", "paused":
+			active = true
 		}
-		health := containerHealth(c, plan.Compose.Services[c.Service].Healthcheck)
+		service := plan.Compose.Services[c.Service]
+		if service.Init {
+			complete = complete && c.State == "exited" && c.ExitCode == 0
+			continue
+		}
+		health := containerHealth(c, service.Healthcheck)
+		complete = complete && c.State == "running" && health != "unhealthy"
 		checking = checking || health == "starting"
-		unhealthy = unhealthy || health == "unhealthy"
 		healthy = healthy || health == "healthy"
 	}
-	if live == 0 && !degraded {
+	if !active {
 		return "stopped", "unknown"
 	}
-	if live != managed || len(running) != len(plan.Compose.Services) || unhealthy {
+	if !complete || len(seen) != len(plan.Compose.Services) {
 		return "degraded", "unhealthy"
 	}
 	if checking {

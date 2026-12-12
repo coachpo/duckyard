@@ -109,10 +109,10 @@ func TestSecretsAndStorageAreOnlyMaterializedOnDeployment(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if _, err := Materialize(plan, nil, dir); err == nil {
+	if _, err := Materialize(plan, nil, dir, true); err == nil {
 		t.Fatal("accepted an unresolved secret")
 	}
-	rendered, err := Materialize(plan, map[string]string{"API_TOKEN": secret}, dir)
+	rendered, err := Materialize(plan, map[string]string{"API_TOKEN": secret}, dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestMaterializeRejectsStorageSymlink(t *testing.T) {
 			if err := os.Symlink(outside, link); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Materialize(plan, secrets, dir); err == nil {
+			if _, err := Materialize(plan, secrets, dir, true); err == nil {
 				t.Fatal("accepted symlink in bind path")
 			}
 		})
@@ -416,6 +416,61 @@ func TestProbeTargetVariablesMustAllowOneMatchingPort(t *testing.T) {
 	}
 }
 
+func TestProbeSelectionRequiresAUsablePublishedPort(t *testing.T) {
+	app := strings.Replace(baseApp, "  health:", `    - key: WEB_PORT
+      label: Web port
+      type: integer
+      required: true
+  health:
+    service: web
+    port: 80`, 1)
+	for _, tc := range []struct {
+		name, ports string
+		input, want int
+	}{
+		{"probe would collide", "'0080:81', '${WEB_PORT}:${WEB_PORT}'", 0, 0},
+		{"another binding would collide", "'80:81/udp', '${WEB_PORT}:82/udp', '9090:${WEB_PORT}'", 0, 0},
+		{"different protocols", "'80:81/udp', '${WEB_PORT}:${WEB_PORT}'", 80, 80},
+		{"independent target", "'80:81', '${WEB_PORT}:${WEB_PORT}', '9090:${HOST_PORT}'", 8082, 9090},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compose := strings.Replace(baseCompose, "'${HOST_PORT}:80'", tc.ports, 1)
+			p, err := Parse([]byte(app), []byte(compose))
+			if tc.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "published TCP port") || !strings.Contains(err.Error(), "host port 80") {
+					t.Fatalf("missing forced port conflict diagnosis: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := p.Prepare(map[string]any{"API_TOKEN": "test", "WEB_PORT": tc.input, "HOST_PORT": 80})
+			if err != nil || plan.Health == nil || plan.Health.Port != tc.want {
+				t.Fatalf("probe = %+v, %v; want port %d", plan.Health, err, tc.want)
+			}
+		})
+	}
+	t.Run("a stored catalog snapshot is still readable", func(t *testing.T) {
+		compose := strings.Replace(baseCompose, "'${HOST_PORT}:80'", "'8080:81', '${WEB_PORT}:${WEB_PORT}'", 1)
+		p, err := Parse([]byte(app), []byte(compose))
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest, snapshot := p.Source()
+		snapshot = bytes.Replace(snapshot, []byte("8080:81"), []byte("0080:81"), 1)
+		stored, err := ParseSnapshot(manifest, snapshot)
+		if err != nil {
+			t.Fatalf("could not read existing package: %v", err)
+		}
+		for _, port := range []int{80, 81} {
+			if _, err := stored.Prepare(map[string]any{"API_TOKEN": "test", "WEB_PORT": port}); err == nil {
+				t.Fatalf("stored snapshot allowed invalid deployment on %d", port)
+			}
+		}
+	})
+}
+
 func TestEmptyCommandSurvivesPackageAndTaskRoundTrips(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -448,7 +503,7 @@ func TestEmptyCommandSurvivesPackageAndTaskRoundTrips(t *testing.T) {
 			if err := json.Unmarshal(raw, &received); err != nil {
 				t.Fatal(err)
 			}
-			rendered, err := Materialize(received, secrets, t.TempDir())
+			rendered, err := Materialize(received, secrets, t.TempDir(), true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -525,7 +580,7 @@ func TestYAMLOutputsPreserveStringValues(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		definition, err := Materialize(plan, map[string]string{"API_TOKEN": text}, t.TempDir())
+		definition, err := Materialize(plan, map[string]string{"API_TOKEN": text}, t.TempDir(), true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -665,7 +720,7 @@ func TestDeploymentSizeAfterConfigurationExpansion(t *testing.T) {
 				t.Fatalf("expanded Compose size error = %v", err)
 			}
 			dir := t.TempDir()
-			if _, err := Materialize(plan, secrets, dir); !errors.Is(err, ErrDeploymentTooLarge) {
+			if _, err := Materialize(plan, secrets, dir, true); !errors.Is(err, ErrDeploymentTooLarge) {
 				t.Fatalf("materialized Compose size error = %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "data")); !errors.Is(err, os.ErrNotExist) {

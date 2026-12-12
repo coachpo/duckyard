@@ -132,7 +132,7 @@ func TestManagedStartupSnapshotAndMaterialization(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	definition, err := Materialize(decoded, map[string]string{"API_TOKEN": "dummy-test-secret"}, dir)
+	definition, err := Materialize(decoded, map[string]string{"API_TOKEN": "dummy-test-secret"}, dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +178,41 @@ func TestManagedStartupSnapshotAndMaterialization(t *testing.T) {
 	}
 }
 
+func TestCatalogRequirementsMatchRenderedTasks(t *testing.T) {
+	for _, tc := range []struct {
+		name, extra string
+		required    bool
+	}{
+		{"empty command", "    command: []\n", false},
+		{"empty entrypoint", "    entrypoint: []\n", true},
+		{"disabled healthcheck", "    healthcheck: {disable: true}\n", true},
+		{"startup order", "    depends_on: [db]\n  db: {image: example/db:1.0.0}\n", false},
+		{"wait for readiness", "    depends_on: {db: {condition: service_healthy}}\n  db: {image: example/db:1.0.0}\n", true},
+		{"initialization", "  seed: {image: example/seed:1.0.0, x-duckyard-init: true}\n", true},
+		{"release config", "    configs: [{source: file, target: /config}]\nconfigs: {file: {content: sample}}\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Parse([]byte(baseApp), []byte(baseCompose+tc.extra))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, compose := p.Source()
+			stored, err := SnapshotRequiresManagedStartup(compose)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := p.Prepare(map[string]any{"API_TOKEN": "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.RequiresManagedStartup() != tc.required || stored != tc.required || plan.RequiresManagedStartup() != tc.required {
+				t.Fatalf("managed startup: builtin=%t snapshot=%t task=%t, want %t",
+					p.RequiresManagedStartup(), stored, plan.RequiresManagedStartup(), tc.required)
+			}
+		})
+	}
+}
+
 func TestManagedConfigCannotBeReplacedWithHostSymlink(t *testing.T) {
 	p, err := Parse([]byte(baseApp), []byte(managedCompose))
 	if err != nil {
@@ -189,7 +224,7 @@ func TestManagedConfigCannotBeReplacedWithHostSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if _, err := Materialize(plan, secrets, dir); err != nil {
+	if _, err := Materialize(plan, secrets, dir, true); err != nil {
 		t.Fatal(err)
 	}
 	config := plan.Compose.Configs["seed-script"]
@@ -203,7 +238,7 @@ func TestManagedConfigCannotBeReplacedWithHostSymlink(t *testing.T) {
 	if err := plan.ValidateStorageDirectories(dir); err == nil {
 		t.Fatal("cached deployment accepted a symlink as a config mount source")
 	}
-	if _, err := Materialize(plan, secrets, dir); err == nil {
+	if _, err := Materialize(plan, secrets, dir, true); err == nil {
 		t.Fatal("new materialization accepted a symlink as a config mount source")
 	}
 }

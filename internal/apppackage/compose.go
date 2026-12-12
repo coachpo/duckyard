@@ -456,12 +456,26 @@ func (p *Package) validatePortLayout(checkDefaults bool) error {
 		return fmt.Errorf("health requires a matching published TCP port")
 	}
 	if definiteProbes == 0 {
-		// Bindings sharing a target variable can only match together. At
-		// least one variable must be able to select a port on its own.
-		for _, count := range variableTargets {
-			if count == 1 {
-				return nil
+		// Matching a target variable also fixes every host port using it.
+		// Existing snapshots remain readable; Prepare checks actual values.
+		target := strconv.Itoa(probePort)
+		conflicts := func(variable, protocol string) bool {
+			return published[bindingKey{variable, protocol}] && published[bindingKey{target, protocol}]
+		}
+		blocked := false
+		for variable, count := range variableTargets {
+			if count != 1 {
+				// Bindings sharing a target variable can only match together.
+				continue
 			}
+			if checkDefaults && (conflicts(variable, "tcp") || conflicts(variable, "udp")) {
+				blocked = true
+				continue
+			}
+			return nil
+		}
+		if blocked {
+			return fmt.Errorf("health requires a published TCP port targeting %d, but selecting it would publish host port %d twice for the same protocol", probePort, probePort)
 		}
 	}
 	return fmt.Errorf("health requires a single published TCP port matching the selected service and target")

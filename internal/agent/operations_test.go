@@ -29,6 +29,7 @@ type testDocker struct {
 	removed     []string
 	failDown    bool
 	onFailedUp  func()
+	onUp        func()
 	onDown      func()
 }
 
@@ -54,6 +55,9 @@ func (d *testDocker) compose(_ context.Context, _, project string, generation in
 			state = "created"
 		}
 		d.instances = []container{{ID: strings.Repeat("a", 64), Name: project + "-web-1", Service: "web", State: state}}
+		if d.onUp != nil {
+			d.onUp()
+		}
 	case "logs":
 		return []byte(d.logs), nil
 	case "stop":
@@ -362,6 +366,85 @@ func TestFailedConfigRestoresPreviousRecipeAndUninstallKeepsData(t *testing.T) {
 	}
 }
 
+func TestInterruptedCandidateCleanupAfterAccessReturns(t *testing.T) {
+	a, docker, task := testAgent(t)
+	if !runTask(t, a, task).Success {
+		t.Fatal("install failed")
+	}
+	task.OperationID, task.Type, task.Deployment.Generation = "op_config", "apply_config", 2
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	docker.onUp = cancel
+	if _, err := a.execute(ctx, task); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted up: %v", err)
+	}
+	docker.onUp = nil
+	dir := filepath.Join(a.projects, task.Deployment.ID)
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if result := runTask(t, a, task); result.ErrorCode != "ROLLBACK_FAILED" {
+		t.Fatalf("replayed config: %s", result.ErrorCode)
+	}
+	if _, err := os.Stat(composePath(dir, 2)); err != nil {
+		t.Fatalf("touched candidate before access was restored: %v", err)
+	}
+	j, err := openJournal(a.store.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store = j
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	task.OperationID, task.Type, task.Deployment.Generation = "op_start", "start", 3
+	if !runTask(t, a, task).Success {
+		t.Fatal("start failed")
+	}
+	if _, err := os.Stat(composePath(dir, 1)); err != nil {
+		t.Fatalf("lost active recipe: %v", err)
+	}
+	requireMissingPath(t, composePath(dir, 2))
+}
+
+func TestUnsafeDirectoryDuringRecovery(t *testing.T) {
+	for _, phase := range []string{"applying", "checking_health", "rolling_back"} {
+		t.Run(phase, func(t *testing.T) {
+			a, docker, task := testAgent(t)
+			if !runTask(t, a, task).Success {
+				t.Fatal("install failed")
+			}
+			task.OperationID, task.Type, task.Deployment.Generation = "op_config", "apply_config", 2
+			record := a.store.load(task.Deployment.ID)
+			record.Deployment = task.Deployment
+			record.Operation = receipt{ID: task.OperationID, Phase: phase}
+			if phase == "rolling_back" {
+				record.Operation.FailureDetail = &model.OperationFailure{Service: "web", Phase: "applying", Reason: "port_conflict"}
+			}
+			if err := a.store.store(record); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(a.projects, task.Deployment.ID)
+			if err := os.Chmod(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			docker.commands = nil
+			result := runTask(t, a, task)
+			if result.ErrorCode != "ROLLBACK_FAILED" || result.Report != nil || len(docker.commands) > 0 ||
+				phase == "rolling_back" && (result.Failure == nil || result.Failure.Reason != "port_conflict") {
+				t.Fatalf("unsafe replay: code=%s report=%t commands=%v", result.ErrorCode, result.Report != nil, docker.commands)
+			}
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			task.OperationID, task.Type, task.Deployment.Generation = "op_start", "start", 3
+			if !runTask(t, a, task).Success {
+				t.Fatal("failed to resume after restoring access")
+			}
+		})
+	}
+}
+
 func TestInvalidDeploymentDirectoryFinishesWithStorageError(t *testing.T) {
 	a, docker, task := testAgent(t)
 	dir := filepath.Join(a.projects, task.Deployment.ID)
@@ -521,6 +604,25 @@ func TestFailedConfigurationWithoutPriorRecipeRecovers(t *testing.T) {
 
 			start := install
 			start.OperationID, start.Type, start.Deployment.Generation = "op_start", "start", 3
+			if test.interrupt {
+				aside := filepath.Join(a.projects, "offline")
+				if err := os.Rename(storage, aside); err != nil {
+					t.Fatal(err)
+				}
+				journal, err := openJournal(a.store.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.store = journal
+				if result := runTask(t, a, start); result.ErrorCode != "AGENT_STORAGE_ERROR" || !slices.Equal(docker.commands, commands) {
+					t.Fatalf("Start replaced data after a failed first configuration: %s %v", result.ErrorCode, docker.commands)
+				}
+				requireMissingPath(t, storage)
+				if err := os.Rename(aside, storage); err != nil {
+					t.Fatal(err)
+				}
+				start.OperationID, start.Deployment.Generation = "op_retry", 4
+			}
 			if result := runTask(t, a, start); !result.Success {
 				t.Fatalf("start of current release after failed config: %#v", result)
 			}
@@ -528,6 +630,60 @@ func TestFailedConfigurationWithoutPriorRecipeRecovers(t *testing.T) {
 			if err != nil || !strings.Contains(string(definition), "current-config") || strings.Contains(string(definition), "candidate-config") {
 				t.Fatalf("start did not materialize the current release: %s, %v", definition, err)
 			}
+		})
+	}
+}
+
+func TestInterruptedChangeDoesNotReplaceMissingStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		config      bool
+		priorRecipe bool
+		wantCode    string
+	}{
+		{name: "install", wantCode: "AGENT_STORAGE_ERROR"},
+		{name: "configuration after failed install", config: true, wantCode: "AGENT_STORAGE_ERROR"},
+		{name: "configuration with unavailable rollback", config: true, priorRecipe: true, wantCode: "ROLLBACK_FAILED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, docker, task := testAgent(t)
+			dir := filepath.Join(a.projects, task.Deployment.ID)
+			if tc.config {
+				if tc.priorRecipe {
+					if !runTask(t, a, task).Success {
+						t.Fatal("prior install failed")
+					}
+				} else {
+					task.InheritDeploymentIDs = []string{"dep_old"}
+					if result := runTask(t, a, task); result.ErrorCode != "INHERITED_DATA_MISSING" {
+						t.Fatalf("expected no recipe, got %s", result.ErrorCode)
+					}
+					writeStoredFile(t, dir, "data")
+				}
+				task.OperationID, task.Type, task.Deployment.Generation = "op_config", "apply_config", 2
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			docker.onUp = cancel
+			if _, err := a.execute(ctx, task); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected interruption after up, got %v", err)
+			}
+			docker.onUp, docker.commands = nil, nil
+			storage := filepath.Join(dir, "data", "data")
+			if err := os.Rename(storage, filepath.Join(a.projects, "offline")); err != nil {
+				t.Fatal(err)
+			}
+			journal, err := openJournal(a.store.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.store = journal
+			result := runTask(t, a, task)
+			if result.ErrorCode != tc.wantCode || slices.Contains(docker.commands, "up") ||
+				(!tc.priorRecipe && len(docker.instances) != 0) {
+				t.Fatalf("replayed change: code=%q commands=%v remaining=%d", result.ErrorCode, docker.commands, len(docker.instances))
+			}
+			requireMissingPath(t, storage)
 		})
 	}
 }
@@ -552,6 +708,78 @@ func TestFailedPlainInstallReportsFailureBeforeCleanup(t *testing.T) {
 	}
 	if !slices.Equal(docker.commands, []string{"pull", "up", "logs", "down"}) || len(docker.instances) != 0 {
 		t.Fatalf("diagnostic was not captured before cleanup: commands %v, containers %v", docker.commands, docker.instances)
+	}
+}
+
+type runtimeWithContainerErrors struct {
+	*testDocker
+	details map[string]string
+}
+
+func (d runtimeWithContainerErrors) containerError(_ context.Context, _, id string) string {
+	return d.details[id]
+}
+
+func TestPlainComposeFailureKeepsOnlyAttributableContainerErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		config      bool
+		inspectable bool
+		ambiguous   bool
+	}{
+		{name: "install cleanup", inspectable: true},
+		{name: "config rollback", config: true, inspectable: true},
+		{name: "unrelated containers only"},
+		{name: "two possible services", inspectable: true, ambiguous: true},
+		{name: "only an old error on a different port publisher", ambiguous: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, docker, task := testAgent(t)
+			addStartupPublishedPorts(task.Plan, map[string]int{"web": 18081})
+			if tc.config {
+				if result := runTask(t, a, task); !result.Success {
+					t.Fatal("install failed")
+				}
+				task.OperationID, task.Type, task.Deployment.Generation = "op_config", "apply_config", 2
+			}
+			webID, otherID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+			if tc.ambiguous {
+				addStartupPublishedPorts(task.Plan, map[string]int{"worker": 18082})
+			} else if !tc.config {
+				task.Plan.Compose.Services["worker"] = apppackage.Service{Image: "example/worker:1.0.0", Restart: "unless-stopped"}
+			}
+			docker.failChange = task.Deployment.Generation
+			docker.onFailedUp = func() {
+				docker.instances = []container{
+					{ID: otherID, Service: "web", OneOff: "True", State: "created"},
+					{ID: strings.Repeat("c", 64), Service: "orphan", State: "created"},
+					{ID: strings.Repeat("d", 64), Service: "worker", State: "exited"},
+				}
+				if tc.inspectable {
+					docker.instances = append(docker.instances, container{ID: webID, Service: "web", State: "created"})
+				}
+			}
+			task.Plan.SecretRefs = map[string]string{"TOKEN": "ref"}
+			task.Secrets = map[string]string{"TOKEN": "fixture-only"}
+			a.runtime = runtimeWithContainerErrors{docker, map[string]string{
+				webID: "could not bind fixture-only", otherID: "unrelated", strings.Repeat("c", 64): "old worker",
+				strings.Repeat("d", 64): "old exec error",
+			}}
+			result := runTask(t, a, task)
+			if result.Success || result.ErrorCode != "PORT_CONFLICT" || result.Report == nil ||
+				tc.config && result.Report.State != "running" || !tc.config && len(docker.instances) != 0 {
+				t.Fatalf("wrong cleanup or rollback: code=%s commands=%v", result.ErrorCode, docker.commands)
+			}
+			failure := result.Failure
+			if !tc.inspectable || tc.ambiguous {
+				if failure != nil {
+					t.Fatal("attributed an unrelated container failure to the application")
+				}
+			} else if failure == nil || failure.Service != "web" || failure.Phase != "applying" ||
+				failure.Reason != "port_conflict" || failure.Diagnostic != "could not bind [redacted]" {
+				t.Fatal("missing or unredacted runtime error before cleanup")
+			}
+		})
 	}
 }
 

@@ -55,6 +55,18 @@ func TestValidateCommand(t *testing.T) {
 		t.Errorf("invalid marketplace as text: %d %q", code, out)
 	}
 
+	// A second, differently cased key must not hide an invalid package list.
+	write("marketplace.yaml", []byte("name: Test\nPackages: [packages/missing]\npackages: []\n"))
+	code, out, _ = run(dir, "--json")
+	if err := json.Unmarshal([]byte(out), &result); code != 1 || err != nil || result.Valid ||
+		len(result.Problems) != 1 || result.Problems[0].Path != "marketplace.yaml" || !strings.Contains(result.Problems[0].Message, "Packages") {
+		t.Errorf("ambiguous index keys: %d %s %v", code, out, err)
+	}
+	write("marketplace.yaml", []byte("name: Test\npackages: []\n"))
+	if code, out, _ := run(dir); code != 0 || out != "Validation passed\n" {
+		t.Errorf("explicit empty index: %d %q", code, out)
+	}
+
 	for _, args := range [][]string{{filepath.Join(dir, "missing")}, {filepath.Join(dir, "packages/whoami/app.yaml")}, {}, {dir, dir}} {
 		if code, out, errOut := run(args...); code != 2 || out != "" || errOut == "" {
 			t.Errorf("%q: expected an unchecked result on stderr, got %d %q %q", args, code, out, errOut)

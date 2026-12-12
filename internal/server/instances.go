@@ -374,7 +374,18 @@ func (s *Server) getInstance(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	reply(w, 200, i)
+	// Release IDs are immutable. The current Catalog may point to a different
+	// commit or no longer contain this source at all.
+	source, err := scanJSON[*packageSource](s.store.db.QueryRowContext(r.Context(),
+		`SELECT COALESCE(json_extract(CAST(body AS TEXT),'$.source'),'null') FROM releases WHERE id=? AND instance_id=?`,
+		i.CurrentReleaseID, i.ID))
+	if err != nil {
+		return err
+	}
+	reply(w, 200, struct {
+		model.Instance
+		Source *packageSource `json:"source,omitempty"`
+	}{i, source})
 	return nil
 }
 

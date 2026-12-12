@@ -71,11 +71,39 @@ func residentServices(plan apppackage.Plan) []string {
 func managedContainers(plan apppackage.Plan, containers []container) map[string]container {
 	byService := make(map[string]container, len(containers))
 	for _, c := range containers {
-		if isManagedContainer(plan, c) {
+		if !isManagedContainer(plan, c) {
+			continue
+		}
+		// Reports and dependency gates have one slot per service. Select the
+		// least ready replica, not whichever row Compose returned last.
+		service := plan.Compose.Services[c.Service]
+		current, found := byService[c.Service]
+		if !found || cmp.Or(cmp.Compare(readiness(service, c), readiness(service, current)), cmp.Compare(c.ID, current.ID)) < 0 {
 			byService[c.Service] = c
 		}
 	}
 	return byService
+}
+
+func readiness(service apppackage.Service, c container) int {
+	switch {
+	case service.Init && c.State == "exited" && c.ExitCode == 0:
+		return 6
+	case c.State == "exited" || c.State == "dead" || c.State == "restarting" && c.ExitCode != 0:
+		return 0
+	case c.State != "running":
+		return 1
+	}
+	switch containerHealth(c, service.Healthcheck) {
+	case "unhealthy":
+		return 2
+	case "starting":
+		return 3
+	case "healthy":
+		return 5
+	default:
+		return 4
+	}
 }
 
 func isManagedContainer(plan apppackage.Plan, c container) bool {
@@ -127,35 +155,6 @@ func serviceReports(plan apppackage.Plan, containers []container) []model.Servic
 	return reports
 }
 
-func managedContainerState(plan apppackage.Plan, containers []container) (string, string) {
-	active, complete, checking, healthy := false, true, false, false
-	for _, service := range serviceReports(plan, containers) {
-		switch service.State {
-		case "running", "restarting", "paused", "dead":
-			active = true
-		}
-		if service.Init {
-			complete = complete && service.State == "completed"
-			continue
-		}
-		complete = complete && service.State == "running" && service.Health != "unhealthy"
-		checking = checking || service.Health == "starting"
-		healthy = healthy || service.Health == "healthy"
-	}
-	switch {
-	case !active:
-		return "stopped", "unknown"
-	case !complete:
-		return "degraded", "unhealthy"
-	case checking:
-		return "running", "starting"
-	case healthy:
-		return "running", "healthy"
-	default:
-		return "running", "unknown"
-	}
-}
-
 // snapshotPartialStartup records the residents that were running before a
 // change if the deployment would not have passed verification then, so a
 // rollback restores and verifies that state rather than a health it never had.
@@ -169,6 +168,11 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 	}
 	byService := managedContainers(previous.Plan, containers)
 	partial := &partialStartup{Running: make(map[string]bool)}
+	for _, c := range containers {
+		if c.State == "running" && isManagedContainer(previous.Plan, c) && !previous.Plan.Compose.Services[c.Service].Init {
+			partial.Running[c.Service] = true
+		}
+	}
 	complete := true
 	for name, service := range previous.Plan.Compose.Services {
 		c := byService[name]
@@ -176,7 +180,6 @@ func (a *agent) snapshotPartialStartup(ctx context.Context, dir string, record d
 		case service.Init:
 			complete = complete && c.State == "exited" && c.ExitCode == 0
 		case c.State == "running":
-			partial.Running[name] = true
 			health := containerHealth(c, service.Healthcheck)
 			complete = complete && health != "starting" && health != "unhealthy"
 			for dependency, readiness := range service.DependsOn {
@@ -308,23 +311,39 @@ func (a *agent) restorePartialStartup(ctx context.Context, dir, project string, 
 	return restoreErr
 }
 
-func (p partialStartup) restored(plan apppackage.Plan, services []model.ServiceReport) bool {
+func (p partialStartup) restored(plan apppackage.Plan, containers []container) bool {
 	// A managed restore keeps formerly inactive residents unstarted. A plain
 	// restore starts the whole project as before, so they may run or fail again.
 	gated := plan.HasStartupDependencies()
-	for _, service := range services {
-		if service.Init {
+	missing := maps.Clone(p.Running)
+	for _, c := range containers {
+		if !isManagedContainer(plan, c) || plan.Compose.Services[c.Service].Init {
 			continue
 		}
-		if p.Running[service.Service] {
-			if service.State != "running" {
-				return false
+		if p.Running[c.Service] {
+			if c.State == "running" {
+				delete(missing, c.Service)
 			}
-		} else if gated && service.State != "pending" && service.State != "created" && service.State != "stopped" {
+		} else if gated && c.State != "created" && c.State != "exited" {
 			return false
 		}
 	}
-	return true
+	return len(missing) == 0
+}
+
+// Inspect the attempted jobs before port transfers or dependency commands
+// can obscure their outcome. A superseded container may still be listed.
+func (a *agent) recoveredInitFailure(ctx context.Context, dir string, record deploymentRecord, candidate *recipe) (*startupFailure, error) {
+	rows, err := a.runtime.containers(ctx, dir, record.Deployment.ComposeProject, candidate.Generation)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range rows {
+		if isManagedContainer(candidate.Plan, c) && record.Operation.initFailed(c.Service, c) {
+			return exitFailure(c.Service, "applying", c), nil
+		}
+	}
+	return nil, nil
 }
 
 func (a *agent) reconcileStartup(ctx context.Context, dir string, record *deploymentRecord, candidate *recipe, mode startupMode) (*startupFailure, error) {
@@ -357,11 +376,6 @@ func (a *agent) reconcileStartup(ctx context.Context, dir string, record *deploy
 		if service.Init && mode != startupReconcile {
 			continue
 		}
-		for _, dependency := range slices.Sorted(maps.Keys(service.DependsOn)) {
-			if failure := a.awaitService(ctx, dir, project, candidate, dependency, service.DependsOn[dependency].Condition); failure != nil {
-				return failure, nil
-			}
-		}
 		args := []string{"up", "--detach", "--no-deps", "--no-build", "--pull", "missing"}
 		if service.Init {
 			start, recreate, failure, err := a.prepareInit(ctx, dir, record, candidate, name)
@@ -374,19 +388,31 @@ func (a *agent) reconcileStartup(ctx context.Context, dir string, record *deploy
 			if recreate {
 				args = append(args, "--force-recreate")
 			}
-		} else if mode == startupRestart {
-			args = []string{"restart", "--no-deps"}
+		} else {
+			if failure := a.awaitDependencies(ctx, dir, project, candidate, service.DependsOn, nil); failure != nil {
+				return failure, nil
+			}
+			if mode == startupRestart {
+				args = []string{"restart", "--no-deps"}
+			}
 		}
 		if err := command(append(args, name)...); err != nil {
 			return serviceCommandFailure(err, name, "applying", "COMPOSE_FAILED"), nil
 		}
 		if service.Init {
-			if failure := a.awaitService(ctx, dir, project, candidate, name, apppackage.ServiceCompletedSuccessfully); failure != nil {
+			if failure := a.awaitService(ctx, dir, project, candidate, name, apppackage.ServiceCompletedSuccessfully, nil); failure != nil {
 				return failure, nil
 			}
 		}
 	}
 	return nil, nil
+}
+
+// A retry replaces a previous failed container. Only the replacement's
+// exit status belongs to this attempt.
+func (r receipt) initFailed(name string, c container) bool {
+	previous, attempted := r.InitAttempts[name]
+	return attempted && previous != c.ID && (c.State == "dead" || c.State == "exited" && c.ExitCode != 0)
 }
 
 func (a *agent) prepareInit(ctx context.Context, dir string, record *deploymentRecord, candidate *recipe, name string) (start, recreate bool, failure *startupFailure, err error) {
@@ -395,21 +421,30 @@ func (a *agent) prepareInit(ctx context.Context, dir string, record *deploymentR
 	if err != nil {
 		return false, false, serviceFailure(name, "applying", "unobserved", "HEALTH_CHECK_FAILED"), nil
 	}
-	current := managedContainers(candidate.Plan, containers)[name]
+	observed := managedContainers(candidate.Plan, containers)
+	current := observed[name]
 	if current.State == "exited" && current.ExitCode == 0 {
 		return false, false, nil, nil
 	}
-	if current.State == "running" {
-		return false, false, a.awaitService(ctx, dir, project, candidate, name, apppackage.ServiceCompletedSuccessfully), nil
+	// A single service-level recreation would also replace the running or
+	// completed attempt. Do not retry while conflicting job rows coexist.
+	for _, row := range containers {
+		if row.Service == name && row.ID != current.ID && isManagedContainer(candidate.Plan, row) {
+			return false, false, serviceFailure(name, "applying", "init_incomplete", "HEALTH_CHECK_FAILED"), nil
+		}
 	}
-	previous, attempted := record.Operation.InitAttempts[name]
 	failed := current.State == "exited" || current.State == "dead"
-	if attempted && failed && previous != current.ID {
-		// A replacement container records the outcome even if the Agent
-		// was interrupted before it could journal the result.
+	if record.Operation.initFailed(name, current) {
 		return false, false, exitFailure(name, "applying", current), nil
 	}
-	if !attempted {
+	// Dependencies gate a new attempt, not observation of an existing one.
+	// A later outage must not replace a completed job's recorded outcome.
+	if current.State != "running" {
+		if failure := a.awaitDependencies(ctx, dir, project, candidate, candidate.Plan.Compose.Services[name].DependsOn, observed); failure != nil {
+			return false, false, failure, nil
+		}
+	}
+	if _, attempted := record.Operation.InitAttempts[name]; !attempted {
 		attempts := maps.Clone(record.Operation.InitAttempts)
 		if attempts == nil {
 			attempts = make(map[string]string)
@@ -426,6 +461,10 @@ func (a *agent) prepareInit(ctx context.Context, dir string, record *deploymentR
 			return false, false, nil, err
 		}
 	}
+	if current.State == "running" {
+		// Taking over a running job is also an attempt for this operation.
+		return false, false, a.awaitService(ctx, dir, project, candidate, name, apppackage.ServiceCompletedSuccessfully, nil), nil
+	}
 	return true, failed, nil, nil
 }
 
@@ -439,43 +478,73 @@ func exitFailure(name, phase string, c container) *startupFailure {
 	return failure
 }
 
-func (a *agent) awaitService(ctx context.Context, dir, project string, candidate *recipe, name, condition string) *startupFailure {
-	check := candidate.Plan.Compose.Services[name].Healthcheck
+func (a *agent) awaitDependencies(ctx context.Context, dir, project string, candidate *recipe, dependencies apppackage.Dependencies, observed map[string]container) *startupFailure {
+	names := slices.Sorted(maps.Keys(dependencies))
+	if len(names) == 0 {
+		return nil
+	}
+	pending := names[0]
 	for ctx.Err() == nil {
-		containers, err := a.runtime.containers(ctx, dir, project, candidate.Generation)
-		if err != nil {
-			return serviceFailure(name, "applying", "unobserved", "HEALTH_CHECK_FAILED")
+		if observed == nil {
+			containers, err := a.runtime.containers(ctx, dir, project, candidate.Generation)
+			if err != nil {
+				return serviceFailure(pending, "applying", "unobserved", "HEALTH_CHECK_FAILED")
+			}
+			observed = managedContainers(candidate.Plan, containers)
 		}
-		c := managedContainers(candidate.Plan, containers)[name]
-		switch c.State {
-		case "running":
-			health := containerHealth(c, check)
-			if condition == apppackage.ServiceStarted || (condition == apppackage.ServiceHealthy && health == "healthy") {
-				return nil
+		// All direct dependencies must be ready in the same observation.
+		pending = ""
+		for _, name := range names {
+			ready, failure := dependencyReady(name, dependencies[name].Condition, observed[name], candidate.Plan.Compose.Services[name].Healthcheck)
+			if failure != nil {
+				return failure
 			}
-			if condition == apppackage.ServiceHealthy {
-				switch health {
-				case "":
-					return serviceFailure(name, "applying", "healthcheck_missing", "HEALTH_CHECK_FAILED")
-				case "unhealthy":
-					return serviceFailure(name, "applying", "unhealthy", "HEALTH_CHECK_FAILED")
-				}
-			}
-		case "exited", "dead":
-			if condition == apppackage.ServiceCompletedSuccessfully && c.State == "exited" && c.ExitCode == 0 {
-				return nil
-			}
-			return exitFailure(name, "applying", c)
-		case "restarting":
-			if c.ExitCode != 0 {
-				return exitFailure(name, "applying", c)
+			if !ready && pending == "" {
+				pending = name
 			}
 		}
+		if pending == "" {
+			return nil
+		}
+		observed = nil
 		if !wait(ctx, time.Second) {
 			break
 		}
 	}
-	return serviceFailure(name, "applying", "timeout", "HEALTH_CHECK_FAILED")
+	return serviceFailure(pending, "applying", "timeout", "HEALTH_CHECK_FAILED")
+}
+
+func (a *agent) awaitService(ctx context.Context, dir, project string, candidate *recipe, name, condition string, observed map[string]container) *startupFailure {
+	return a.awaitDependencies(ctx, dir, project, candidate, apppackage.Dependencies{name: {Condition: condition}}, observed)
+}
+
+func dependencyReady(name, condition string, c container, check *apppackage.Healthcheck) (bool, *startupFailure) {
+	switch c.State {
+	case "running":
+		if condition == apppackage.ServiceStarted {
+			return true, nil
+		}
+		if condition == apppackage.ServiceHealthy {
+			switch containerHealth(c, check) {
+			case "healthy":
+				return true, nil
+			case "":
+				return false, serviceFailure(name, "applying", "healthcheck_missing", "HEALTH_CHECK_FAILED")
+			case "unhealthy":
+				return false, serviceFailure(name, "applying", "unhealthy", "HEALTH_CHECK_FAILED")
+			}
+		}
+	case "exited", "dead":
+		if condition == apppackage.ServiceCompletedSuccessfully && c.State == "exited" && c.ExitCode == 0 {
+			return true, nil
+		}
+		return false, exitFailure(name, "applying", c)
+	case "restarting":
+		if c.ExitCode != 0 {
+			return false, exitFailure(name, "applying", c)
+		}
+	}
+	return false, nil
 }
 
 func failedService(report *model.InstanceReport, candidate *recipe) *startupFailure {
@@ -509,6 +578,94 @@ func failedService(report *model.InstanceReport, candidate *recipe) *startupFail
 	return nil
 }
 
+// Match on the original text: replacing one fragment first can expose
+// the unmatched suffix of an overlapping fragment from a multiline secret.
+func diagnosticText(text string, secrets []string) string {
+	var ends []int
+	for _, secret := range secrets {
+		for _, part := range strings.FieldsFunc(secret, func(r rune) bool { return r == '\r' || r == '\n' }) {
+			for offset := 0; offset < len(text); {
+				at := strings.Index(text[offset:], part)
+				if at < 0 {
+					break
+				}
+				at += offset
+				if ends == nil {
+					ends = make([]int, len(text))
+				}
+				ends[at] = max(ends[at], at+len(part))
+				offset = at + 1
+			}
+		}
+	}
+	if ends == nil {
+		return text
+	}
+	var b strings.Builder
+	end := 0
+	for i, next := range ends {
+		if next > end {
+			if i >= end {
+				b.WriteString(text[end:i])
+				b.WriteString("[redacted]")
+			}
+			end = next
+		}
+	}
+	b.WriteString(text[end:])
+	return b.String()
+}
+
+func (a *agent) containerDiagnostic(ctx context.Context, dir, id string, secrets []string) string {
+	if !model.ValidTerminalContainer(id) {
+		return ""
+	}
+	detail := diagnosticText(a.runtime.containerError(ctx, dir, id), secrets)
+	return limitUTF8(strings.TrimSpace(detail), 4096)
+}
+
+// A project-wide command doesn't identify a service. Only attribute its
+// failure when a single managed service has a container error before cleanup.
+func (a *agent) composeFailure(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, code string) *model.OperationFailure {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	containers, err := a.runtime.containers(ctx, dir, record.Deployment.ComposeProject, candidate.Generation)
+	if err != nil {
+		return nil
+	}
+	var failure *model.OperationFailure
+	portPublishers := 0
+	for _, service := range candidate.Plan.Compose.Services {
+		if len(service.Ports) > 0 {
+			portPublishers++
+		}
+	}
+	for _, c := range containers {
+		if c.State == "running" || !isManagedContainer(candidate.Plan, c) {
+			continue
+		}
+		if code == "PORT_CONFLICT" && len(candidate.Plan.Compose.Services[c.Service].Ports) == 0 {
+			continue
+		}
+		detail := a.containerDiagnostic(ctx, dir, c.ID, record.Redact)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if detail == "" {
+			continue
+		}
+		if failure != nil && failure.Service != c.Service {
+			return nil
+		}
+		failure = &model.OperationFailure{Service: c.Service, Phase: "applying", Reason: strings.ToLower(code), Diagnostic: detail}
+	}
+	if code == "PORT_CONFLICT" && portPublishers > 1 && failure != nil &&
+		classifyDockerError(dockerError{diagnostic: strings.ToLower(failure.Diagnostic)}, "") != code {
+		return nil
+	}
+	return failure
+}
+
 func (a *agent) captureFailureDiagnostic(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, failure *model.OperationFailure) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -518,22 +675,31 @@ func (a *agent) captureFailureDiagnostic(ctx context.Context, dir string, record
 		return
 	}
 	c := managedContainers(candidate.Plan, containers)[failure.Service]
-	if model.ValidTerminalContainer(c.ID) {
-		detail := secretRedactor(record.Redact).Replace(a.runtime.containerError(ctx, dir, c.ID))
-		if detail = strings.TrimSpace(detail); detail != "" {
-			failure.Diagnostic = limitUTF8(detail, 4096)
-			return
-		}
+	if detail := a.containerDiagnostic(ctx, dir, c.ID, record.Redact); detail != "" {
+		failure.Diagnostic = detail
+		return
 	}
 	// Docker timestamps keep the tail in the order the service wrote it.
 	output, err := a.runtime.compose(ctx, dir, project, candidate.Generation, "logs", "--no-color", "--timestamps", "--tail", "6", failure.Service)
 	if err != nil {
 		return
 	}
+	// Match the unredacted Compose prefix before masking and truncating
+	// the message. A secret may also happen to match part of a service name.
+	names := map[string]bool{failure.Service: true}
+	for _, row := range containers {
+		if row.Service == failure.Service && isManagedContainer(candidate.Plan, row) {
+			names[row.Name] = true
+			if _, suffix, ok := strings.Cut(row.Name, "-"+row.Service+"-"); ok {
+				names[row.Service+"-"+suffix] = true
+			}
+		}
+	}
 	var lines []string
-	for _, line := range parseLogs(output, containers, record.Redact) {
-		if line.Service == failure.Service {
-			lines = append(lines, line.Line)
+	for _, line := range strings.Split(strings.ToValidUTF8(string(output), "�"), "\n") {
+		name, message, ok := strings.Cut(line, " |")
+		if ok && names[strings.TrimSpace(name)] {
+			lines = append(lines, diagnosticText(strings.TrimPrefix(message, " "), record.Redact))
 		}
 	}
 	failure.Diagnostic = limitUTF8(strings.Join(lines, "\n"), 4096)

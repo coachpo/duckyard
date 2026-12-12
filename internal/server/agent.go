@@ -271,7 +271,7 @@ var taskErrors = map[string]string{
 	"INVALID_TASK":             "The task did not match the Agent deployment.",
 	"INVALID_PACKAGE":          "The Agent rejected the deployment material.",
 	"DEPLOYMENT_TOO_LARGE":     "The rendered deployment exceeds the Agent's supported size.",
-	"AGENT_STORAGE_ERROR":      "The Agent could not save its deployment state.",
+	"AGENT_STORAGE_ERROR":      "The Agent could not access deployment storage. Check the state and data directories on the target Host.",
 	"INHERITED_DATA_MISSING":   "The Agent could not find retained data. Check the Agent logs on the target Host.",
 	"INHERITED_DATA_UNMOVABLE": "The Agent could not move retained data. Check the Agent logs on the target Host.",
 	"DOCKER_UNAVAILABLE":       "The Agent could not reach its local Docker runtime.",

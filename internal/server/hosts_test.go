@@ -87,6 +87,43 @@ func TestHostMaintenanceBlocksInstallsUntilReactivated(t *testing.T) {
 	f.request(f.client, true, http.MethodPost, "/instances", input, key, http.StatusAccepted)
 }
 
+func TestSystemStatusSeparatesConnectivityFromDockerReadiness(t *testing.T) {
+	f := newFixture(t)
+	response, err := f.client.Get(f.http.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("health check with no enrolled Hosts: HTTP %d", response.StatusCode)
+	}
+	f.request(f.client, false, "GET", "/system/status", nil, "", 401)
+	id, cert := f.enroll("Fixture")
+	check := func(online, cores int) {
+		t.Helper()
+		status := extract[struct{ HostCount, OnlineHostCount int }](t, f.request(f.client, true, "GET", "/system/status", nil, "", 200))
+		resources := extract[model.Resources](t, f.request(f.client, true, "GET", "/system/resources", nil, "", 200))
+		if status.HostCount != 1 || status.OnlineHostCount != online || resources.CPUCores != cores {
+			t.Fatalf("system status=%+v cores=%d, want %d online with %d cores", status, resources.CPUCores, online, cores)
+		}
+	}
+	check(0, 0)
+	heartbeat := model.Heartbeat{RuntimeStatus: "not_ready", Resources: model.Resources{CPUCores: 4}}
+	f.request(f.tlsClient(cert), false, "POST", "/agent/heartbeat", heartbeat, "", 204)
+	check(1, 4)
+	host := extract[model.Host](t, f.request(f.client, true, "GET", "/hosts/"+id, nil, "", 200))
+	past := time.Now().Add(-time.Hour)
+	host.LastSeen = &past
+	if _, err := f.server.store.db.Exec("UPDATE hosts SET body=? WHERE id=?", encode(host), id); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0)
+	last := extract[model.Resources](t, f.request(f.client, true, "GET", "/hosts/"+id+"/stats", nil, "", 200))
+	if last.CPUCores != 4 {
+		t.Fatal("an offline Host lost its last resource sample")
+	}
+}
+
 func TestEnrollmentRejectsExpiredAndUnknownTokens(t *testing.T) {
 	f := newFixture(t)
 	newToken := func(name string) string {

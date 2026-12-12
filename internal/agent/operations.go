@@ -146,7 +146,7 @@ func (a *agent) execute(ctx context.Context, task model.Task) (model.TaskResult,
 	if inspectRecipe == nil && change.code == "ROLLBACK_FAILED" {
 		inspectRecipe = change.candidate
 	}
-	if result.Report == nil && inspectRecipe != nil {
+	if result.Report == nil && inspectRecipe != nil && checkPrivateDirectory(dir) == nil {
 		inspectCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		result.Report, _ = a.inspect(inspectCtx, dir, record, inspectRecipe)
 		cancel()
@@ -178,6 +178,9 @@ func (a *agent) removeObsoleteCompose(record deploymentRecord) {
 		return
 	}
 	dir := filepath.Join(a.projects, record.Deployment.ID)
+	if checkPrivateDirectory(dir) != nil {
+		return
+	}
 	var remaining []int64
 	for _, generation := range record.ObsoleteCompose {
 		if err := os.Remove(composePath(dir, generation)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -204,12 +207,58 @@ func failedResult(result model.TaskResult, code string) model.TaskResult {
 	return result
 }
 
+func materializeRecipe(task model.Task, record *deploymentRecord, dir string) string {
+	create := record.Runtime == nil && !record.StorageInitialized && record.Operation.Phase == "preparing"
+	definition, err := apppackage.Materialize(task.Plan, task.Secrets, dir, create)
+	switch {
+	case errors.Is(err, apppackage.ErrDeploymentTooLarge):
+		return "DEPLOYMENT_TOO_LARGE"
+	case errors.Is(err, apppackage.ErrDeploymentStorage):
+		// Release config preparation may fail after every data mount was
+		// prepared. Never initialize those mounts a second time.
+		if create && len(task.Plan.Storage) != 0 && task.Plan.ValidateDataDirectories(dir) == nil {
+			record.StorageInitialized = true
+		}
+		return "AGENT_STORAGE_ERROR"
+	case err != nil:
+		return "INVALID_PACKAGE"
+	}
+	if len(task.Plan.Storage) != 0 {
+		record.StorageInitialized = true
+	}
+	if err := writePrivate(composePath(dir, task.Deployment.Generation), definition); err != nil {
+		return "AGENT_STORAGE_ERROR"
+	}
+	return ""
+}
+
 func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRecord, dir string) (changeResult, error) {
 	work, cancel := context.WithTimeout(ctx, 12*time.Minute)
 	defer cancel()
 	phase := record.Operation.Phase
+	// Remember the candidate generation even when directory access is lost.
+	// Its inactive definition must be retired once access is restored.
+	candidate := record.Runtime
+	materialize := task.Type == "install" || task.Type == "apply_config" || candidate == nil
+	if materialize {
+		candidate = &recipe{Generation: task.Deployment.Generation, Plan: task.Plan}
+	}
+	change := changeResult{candidate: candidate}
 	if err := privateDirectory(dir); err != nil {
-		return changeResult{code: "AGENT_STORAGE_ERROR"}, nil
+		// A resumed change may already have modified the project. Its
+		// untrusted directory cannot be used to recover or inspect it.
+		if phase == "rolling_back" || ((phase == "applying" || phase == "checking_health") &&
+			(task.Type == "apply_config" || task.Type == "install" && !task.Plan.HasStartupDependencies())) {
+			change.code, change.failure = "ROLLBACK_FAILED", record.Operation.FailureDetail
+		} else {
+			change.code = "AGENT_STORAGE_ERROR"
+		}
+		return change, nil
+	}
+	if phase == "rolling_back" {
+		change.failure = record.Operation.FailureDetail
+		change.report, change.code = a.rollback(ctx, *record, task, dir, candidate)
+		return change, nil
 	}
 	// Stopping a materialized deployment touches no storage, so it stays possible
 	// when the inherited data directory is missing or unreadable.
@@ -217,44 +266,28 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 	if len(task.InheritDeploymentIDs) > 0 && !stopping {
 		if code, err := a.inheritData(dir, task.InheritDeploymentIDs); err != nil {
 			log.Printf("could not inherit data for deployment %s: %v", task.Deployment.ID, err)
-			return changeResult{code: code}, nil
+			change.code = code
 		}
 	}
-	change := changeResult{candidate: record.Runtime}
-	if task.Type == "install" || task.Type == "apply_config" || change.candidate == nil {
-		change.candidate = &recipe{Generation: task.Deployment.Generation, Plan: task.Plan}
-		if phase != "rolling_back" {
-			definition, err := apppackage.Materialize(task.Plan, task.Secrets, dir)
-			if errors.Is(err, apppackage.ErrDeploymentTooLarge) {
-				change.code = "DEPLOYMENT_TOO_LARGE"
-				return change, nil
-			}
-			if errors.Is(err, apppackage.ErrDeploymentStorage) {
-				change.code = "AGENT_STORAGE_ERROR"
-				return change, nil
-			}
-			if err != nil {
-				change.code = "INVALID_PACKAGE"
-				return change, nil
-			}
-			if err := writePrivate(composePath(dir, change.candidate.Generation), definition); err != nil {
-				change.code = "AGENT_STORAGE_ERROR"
-				return change, nil
-			}
-		}
+	if materialize && change.code == "" {
+		change.code = materializeRecipe(task, record, dir)
 	}
-	candidate := change.candidate
-	if task.Type != "apply_config" && record.Runtime == nil {
+	if change.code != "" {
+		// On replay the candidate may already be running. Re-enter the
+		// normal cleanup/rollback path instead of reporting a preflight error.
+		if phase == "applying" || phase == "checking_health" {
+			return a.handleChangeFailure(ctx, task, record, dir, change)
+		}
+		return change, nil
+	}
+	if record.Runtime == nil {
 		// A failed install may have created containers. Keep its recipe for inspection and removal.
-		record.Runtime = candidate
+		if task.Type != "apply_config" {
+			record.Runtime = candidate
+		}
 		if err := a.store.store(*record); err != nil {
 			return change, err
 		}
-	}
-	if phase == "rolling_back" {
-		change.failure = record.Operation.FailureDetail
-		change.report, change.code = a.rollback(ctx, *record, task, dir, candidate)
-		return change, nil
 	}
 
 	d := task.Deployment
@@ -324,6 +357,16 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 					err = command(args...)
 				}
 			} else if managedStartup {
+				if len(record.Operation.InitAttempts) > 0 {
+					failure, err = a.recoveredInitFailure(work, dir, *record, candidate)
+					if err != nil {
+						change.code = classifyDockerError(err, "HEALTH_CHECK_FAILED")
+						return a.handleChangeFailure(ctx, task, record, dir, change)
+					}
+					if failure != nil {
+						break
+					}
+				}
 				if task.Type != "install" {
 					if err = a.releaseConflictingPorts(work, dir, d.ComposeProject, candidate); err != nil {
 						break
@@ -359,6 +402,9 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		}
 		if err != nil {
 			change.code = classifyDockerError(err, "COMPOSE_FAILED")
+			if !managedStartup && task.DesiredState == "running" && change.code != "DOCKER_UNAVAILABLE" {
+				change.failure = a.composeFailure(ctx, dir, *record, candidate, change.code)
+			}
 			return a.handleChangeFailure(ctx, task, record, dir, change)
 		}
 		if failure != nil {
@@ -370,12 +416,10 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 			return change, err
 		}
 	}
-	var verified bool
-	change.report, verified = a.verify(ctx, dir, *record, candidate, task.DesiredState, nil, task.Type == "install")
-	if verified {
+	change = a.verify(ctx, dir, *record, candidate, task.DesiredState, nil, task.Type == "install")
+	if change.code == "" {
 		return change, nil
 	}
-	change.code = "HEALTH_CHECK_FAILED"
 	if task.Type == "uninstall" {
 		// Containers outside the package services and one-off cleanup can still hold the project.
 		inspectCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -386,11 +430,8 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		}
 	}
 	// Record the cause before a failed install's cleanup or a rollback replaces the containers.
-	if task.DesiredState == "running" {
-		if failure := failedService(change.report, candidate); failure != nil {
-			change.failure = &failure.detail
-			a.captureFailureDiagnostic(ctx, dir, *record, candidate, change.failure)
-		}
+	if change.failure != nil {
+		a.captureFailureDiagnostic(ctx, dir, *record, candidate, change.failure)
 	}
 	return a.handleChangeFailure(ctx, task, record, dir, change)
 }
@@ -477,39 +518,45 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	if err != nil {
 		return nil, "ROLLBACK_FAILED"
 	}
-	report, verified := a.verify(ctx, dir, record, restore, desired, record.Operation.PartialStartup, false)
-	if !verified {
-		return report, "ROLLBACK_FAILED"
+	restored := a.verify(ctx, dir, record, restore, desired, record.Operation.PartialStartup, false)
+	if restored.code != "" {
+		return restored.report, "ROLLBACK_FAILED"
 	}
-	return report, record.Operation.Failure
+	return restored.report, record.Operation.Failure
 }
 
 // verificationWindow bounds how long a deployment may take to reach its desired
 // state after Compose applies a change.
 var verificationWindow = 50 * time.Second
 
-func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string, partial *partialStartup, requireStability bool) (*model.InstanceReport, bool) {
+func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string, partial *partialStartup, requireStability bool) changeResult {
 	startup, cancel := context.WithTimeout(ctx, verificationWindow)
 	defer cancel()
-	var observed *model.InstanceReport
+	result := changeResult{candidate: candidate}
 	var previousStarts map[string]string
+	var stabilityFailure *model.OperationFailure
 	for startup.Err() == nil {
 		report, containers := a.inspect(startup, dir, record, candidate)
 		var starts map[string]string
 		if report != nil {
-			observed = report
+			result.report = report
 			switch {
 			case partial != nil && !partial.ProbeFailed:
-				if partial.restored(candidate.Plan, report.Services) {
-					return report, true
+				if partial.restored(candidate.Plan, containers) {
+					return result
 				}
 			case desired == "running":
 				if report.State != "running" || report.Health == "starting" {
+					if requireStability && candidate.Plan.Health == nil {
+						if f := failedService(report, candidate); f != nil && f.detail.ExitCode != nil {
+							stabilityFailure = &f.detail
+						}
+					}
 					break
 				}
 				if candidate.Plan.Health == nil || partial != nil {
 					if !requireStability || report.Health != "unknown" {
-						return report, true
+						return result
 					}
 					// Two running samples can belong to different runs of a crash-looping container.
 					var ids []string
@@ -520,25 +567,35 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 					}
 					starts = a.runtime.runningContainerStarts(startup, dir, ids)
 					if len(starts) != 0 && maps.Equal(previousStarts, starts) {
-						return report, true
+						return result
+					}
+					if len(previousStarts) != 0 && len(starts) != 0 {
+						for _, c := range containers {
+							if started, ok := starts[c.ID]; ok && started != previousStarts[c.ID] {
+								if stabilityFailure == nil || stabilityFailure.Service != c.Service || stabilityFailure.ExitCode == nil {
+									stabilityFailure = &model.OperationFailure{Service: c.Service, Phase: "checking_health", Reason: "timeout"}
+								}
+								break
+							}
+						}
 					}
 					break
 				}
 				// A probe started in the startup window gets its full configured timeout.
 				if probeHealth(ctx, candidate.Plan.Health) {
 					report.Health = "healthy"
-					return report, true
+					return result
 				}
 				if ctx.Err() == nil {
 					report.Health = "unhealthy"
 				}
 			case desired == "stopped":
 				if report.State == "stopped" {
-					return report, true
+					return result
 				}
 			case desired == "uninstalled":
 				if report.State == "stopped" && len(containers) == 0 {
-					return report, true
+					return result
 				}
 			}
 		}
@@ -547,7 +604,15 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 			break
 		}
 	}
-	return observed, false
+	result.code = "HEALTH_CHECK_FAILED"
+	if desired == "running" {
+		if failure := failedService(result.report, candidate); failure != nil {
+			result.failure = &failure.detail
+		} else {
+			result.failure = stabilityFailure
+		}
+	}
+	return result
 }
 
 func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord, candidate *recipe) (*model.InstanceReport, []container) {

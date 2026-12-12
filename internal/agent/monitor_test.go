@@ -368,6 +368,55 @@ func TestSnapshotHealthIgnoresUnmanagedContainers(t *testing.T) {
 	}
 }
 
+func TestManagedReplicasCannotMaskAStoppedContainer(t *testing.T) {
+	record := monitoredDeployment("dep-replicas")
+	record.Runtime.Plan.Compose.Services["setup"] = apppackage.Service{Init: true}
+	running := container{Service: "web", State: "running", Health: "healthy"}
+	exited := container{Service: "web", State: "exited", ExitCode: 23}
+	for _, rows := range [][]container{{running, exited}, {exited, running}} {
+		rows = append(rows, container{Service: "setup", State: "exited"},
+			container{Service: "web", State: "exited", OneOff: "True", ExitCode: 33})
+		a := &agent{runtime: samplingRuntime{rows: rows}}
+		report := new(monitor).snapshot(t.Context(), t.Context(), a, record)
+		web := serviceReportFor(t, report, "web")
+		if report.State != "degraded" || report.Health != "unhealthy" || web.ExitCode == nil || *web.ExitCode != 23 {
+			t.Errorf("first replica %s: state=%s/%s web=%+v", rows[0].State, report.State, report.Health, web)
+		}
+		for _, condition := range []string{apppackage.ServiceStarted, apppackage.ServiceHealthy} {
+			failure := a.awaitService(t.Context(), "", "", record.Runtime, "web", condition, nil)
+			if failure == nil || failure.detail.Reason != "exit_nonzero" || failure.detail.ExitCode == nil || *failure.detail.ExitCode != 23 {
+				t.Errorf("first replica %s: dependency %s = %+v", rows[0].State, condition, failure)
+			}
+		}
+		for _, desired := range []string{"running", "stopped"} {
+			ctx, cancel := context.WithCancel(t.Context())
+			a.runtime = samplingRuntime{rows: rows, onContainers: func() error { cancel(); return nil }}
+			result := a.verify(ctx, t.TempDir(), record, record.Runtime, desired, nil, false)
+			cancel()
+			if result.code == "" {
+				t.Errorf("first replica %s: verified %s despite mixed replicas", rows[0].State, desired)
+			}
+		}
+		a.runtime = samplingRuntime{rows: rows}
+		partial, err := a.snapshotPartialStartup(t.Context(), "", record)
+		if err != nil || partial == nil || !partial.Running["web"] {
+			t.Fatalf("missing running replica in rollback baseline: %+v, %v", partial, err)
+		}
+		for _, wasRunning := range []bool{true, false} {
+			if !wasRunning {
+				delete(partial.Running, "web")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			a.runtime = samplingRuntime{rows: rows, onContainers: func() error { cancel(); return nil }}
+			result := a.verify(ctx, t.TempDir(), record, record.Runtime, "running", partial, false)
+			cancel()
+			if (result.code == "") != wasRunning {
+				t.Errorf("mixed replicas after rollback: previously running=%t code=%q", wasRunning, result.code)
+			}
+		}
+	}
+}
+
 func TestUninstallVerificationRequiresAllProjectContainersToBeGone(t *testing.T) {
 	record := monitoredDeployment("dep-a")
 	for _, test := range []struct {
@@ -386,8 +435,9 @@ func TestUninstallVerificationRequiresAllProjectContainersToBeGone(t *testing.T)
 					cancel()
 					return nil
 				}}}
-				report, verified := a.verify(ctx, t.TempDir(), record, record.Runtime, desired, nil, false)
+				result := a.verify(ctx, t.TempDir(), record, record.Runtime, desired, nil, false)
 				cancel()
+				report, verified := result.report, result.code == ""
 				wantVerified := desired == "stopped" || len(test.rows) == 0
 				if verified != wantVerified || report == nil || report.State != "stopped" {
 					t.Errorf("verify %s = %+v, %t; want stopped report, %t", desired, report, verified, wantVerified)
@@ -524,6 +574,15 @@ esac
 	}
 	defer lock.Close()
 	d := docker{socket: filepath.Join(dir, "unused.sock"), config: dir, lock: lock}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.containers(t.Context(), dir, "dy-test", 1); err == nil {
+		t.Fatal("read an untrusted deployment directory")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	got, err := d.containers(t.Context(), dir, "dy-test", 1)
 	if err != nil {
 		t.Fatal(err)

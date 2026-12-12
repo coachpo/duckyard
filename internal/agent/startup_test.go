@@ -208,6 +208,159 @@ func serviceReportFor(t *testing.T, report *model.InstanceReport, service string
 	return model.ServiceReport{}
 }
 
+type observedStartup struct {
+	*startupDocker
+	observe func([]container)
+}
+
+func (d observedStartup) containers(ctx context.Context, dir, project string, generation int64) ([]container, error) {
+	rows, err := d.startupDocker.containers(ctx, dir, project, generation)
+	d.observe(rows)
+	return rows, err
+}
+
+func TestInitRequiresSimultaneouslyReadyDependencies(t *testing.T) {
+	a, docker, task := testStartup(t)
+	docker.readyChecks = 1
+	task.Plan.Compose.Services["cache"] = task.Plan.Compose.Services["db"]
+	task.Plan.Compose.Services["setup"].DependsOn["cache"] = apppackage.Dependency{Condition: apppackage.ServiceHealthy}
+	samples := 0
+	a.runtime = observedStartup{docker, func(rows []container) {
+		samples++
+		for i := range rows {
+			switch rows[i].Service {
+			case "cache":
+				rows[i].Health = "healthy"
+				if samples > 1 {
+					rows[i].Health = "unhealthy"
+				}
+			case "db":
+				if samples == 1 {
+					rows[i].Health = "starting"
+				}
+			}
+		}
+	}}
+	shortVerification(t)
+	result := runTask(t, a, task)
+	if result.Failure == nil || result.Failure.Service != "cache" || result.Failure.Phase != "applying" || docker.running["setup"].ID != "" {
+		t.Fatalf("started without a jointly ready observation: %v", docker.calls)
+	}
+}
+
+func TestResumingAnExistingInitDoesNotRepeatItsFailure(t *testing.T) {
+	a, docker, task := testStartup(t)
+	docker.readyChecks = 1
+	docker.running["migrate"] = container{ID: "existing", Service: "migrate", State: "running"}
+	task.Type, task.OperationID = "start", "op_resume"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observations := 0
+	a.runtime = observedStartup{docker, func(rows []container) {
+		if docker.running["setup"].State == "exited" {
+			observations++
+			if observations == 3 {
+				cancel()
+			}
+		}
+	}}
+	if _, err := a.execute(ctx, task); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected interruption while awaiting initialization")
+	}
+	docker.running["migrate"] = container{ID: "existing", Service: "migrate", State: "exited", ExitCode: 23}
+	a.runtime = docker
+	j, err := openJournal(a.store.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store = j
+	result := runTask(t, a, task)
+	if result.Failure == nil || result.Failure.Service != "migrate" || result.Failure.ExitCode == nil ||
+		*result.Failure.ExitCode != 23 || docker.running["migrate"].ID != "existing" {
+		t.Fatalf("replayed existing job: %v", docker.calls)
+	}
+	task.OperationID, task.Deployment.Generation = "op_retry", 2
+	if !runTask(t, a, task).Success || docker.running["migrate"].ID == "existing" {
+		t.Fatal("explicit retry did not run the failed job")
+	}
+}
+
+func TestInitReplacementIsNotStartedAgain(t *testing.T) {
+	a, docker, task := testStartup(t)
+	writeStoredFile(t, filepath.Join(a.projects, task.Deployment.ID), "data")
+	docker.readyChecks = 1
+	docker.running["old"] = container{ID: "old", Service: "migrate", State: "exited", ExitCode: 23}
+	docker.running["migrate"] = container{ID: "replacement", Service: "migrate", State: "exited"}
+	record := deploymentRecord{Deployment: task.Deployment, Operation: receipt{ID: task.OperationID, Phase: "applying", InitAttempts: map[string]string{"migrate": "old"}}}
+	if err := a.store.store(record); err != nil {
+		t.Fatal(err)
+	}
+	shortVerification(t)
+	runTask(t, a, task)
+	if docker.running["migrate"].ID != "replacement" {
+		t.Fatalf("completed replacement was rerun: %v", docker.calls)
+	}
+}
+
+func TestRecoveryObservationFailureDoesNotBlameAJob(t *testing.T) {
+	a, _, task := testStartup(t)
+	writeStoredFile(t, filepath.Join(a.projects, task.Deployment.ID), "data")
+	record := deploymentRecord{Deployment: task.Deployment, Operation: receipt{
+		ID: task.OperationID, Phase: "applying", InitAttempts: map[string]string{"migrate": "", "setup": ""},
+	}}
+	if err := a.store.store(record); err != nil {
+		t.Fatal(err)
+	}
+	a.runtime = samplingRuntime{onContainers: func() error { return errors.New("project unavailable") }}
+	result := runTask(t, a, task)
+	if result.ErrorCode != "HEALTH_CHECK_FAILED" || result.Failure != nil {
+		t.Fatalf("project-wide read failure: code=%q attributed=%t", result.ErrorCode, result.Failure != nil)
+	}
+}
+
+func TestResumedInitFailurePrecedesPortReconciliation(t *testing.T) {
+	a, docker, task := testStartup(t)
+	task.Type = "start"
+	addStartupPublishedPorts(task.Plan, map[string]int{"web": 18081})
+	docker.running["migrate"] = container{ID: "new", Service: "migrate", State: "exited", ExitCode: 23}
+	docker.running["db"] = container{ID: "db", Service: "db", State: "running", Publishers: []publishedPort{{Number: 18081, Protocol: "tcp"}}}
+	docker.beforeCommand = func(_ int64, args []string) error {
+		if args[0] == "stop" {
+			return dockerError{}
+		}
+		return nil
+	}
+	record := deploymentRecord{Deployment: task.Deployment, Runtime: &recipe{Plan: task.Plan, Generation: 1},
+		Operation: receipt{ID: task.OperationID, Phase: "applying", InitAttempts: map[string]string{"migrate": ""}}}
+	if err := a.store.store(record); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(a.projects, task.Deployment.ID)
+	writeStoredFile(t, dir, "data")
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := runTask(t, a, task).Failure
+	if f == nil || f.Service != "migrate" || f.ExitCode == nil || *f.ExitCode != 23 || slices.Contains(docker.calls, "stop db") {
+		t.Fatalf("port reconciliation hid the failed attempt: %v", docker.calls)
+	}
+}
+
+func TestFailureDiagnosticsMaskOverlappingFragmentsAndPreserveService(t *testing.T) {
+	a, docker, task := testAgent(t)
+	record := deploymentRecord{Deployment: task.Deployment, Redact: []string{"we\nprefix=X\nXYZ-payload"}}
+	docker.instances = []container{{ID: strings.Repeat("a", 64), Name: "project-web-1", Service: "web", State: "exited"}}
+	docker.logs = "web-1 | failed prefix=XYZ-payload\n"
+	for _, runtimeErr := range []string{"", "failed prefix=XYZ-payload"} {
+		a.runtime = runtimeWithContainerErrors{docker, map[string]string{docker.instances[0].ID: runtimeErr}}
+		f := model.OperationFailure{Service: "web"}
+		a.captureFailureDiagnostic(t.Context(), "", record, &recipe{Plan: task.Plan}, &f)
+		if f.Diagnostic != "failed [redacted]" {
+			t.Errorf("missing or partly exposed diagnostic: container error=%t", runtimeErr != "")
+		}
+	}
+}
+
 func TestManagedStartupWaitsForDatabaseAndPreservesCompletedJobs(t *testing.T) {
 	a, docker, install := testStartup(t)
 	result := runTask(t, a, install)
@@ -805,6 +958,9 @@ func TestFailedServiceNamesTheFailingPrerequisiteFirst(t *testing.T) {
 
 func TestFailureDiagnosticKeepsTheOrderTheServiceWrote(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
 	id := strings.Repeat("c", 64)
 	// Without Docker timestamps, the tail would be ordered by the application's own
@@ -897,8 +1053,19 @@ func TestManagedStartupReportingPreservesResidentExitCode(t *testing.T) {
 }
 
 func TestManagedStartupRecoversExitedJobWithoutRepeatingIt(t *testing.T) {
-	for _, exitCode := range []int{0, 23} {
-		t.Run(fmt.Sprint(exitCode), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		exitCode    int
+		unhealthyDB bool
+		rejectDB    bool
+	}{
+		{name: "completed"},
+		{name: "failed", exitCode: 23},
+		{name: "failed before dependency outage", exitCode: 23, unhealthyDB: true},
+		{name: "failed before dependency command failure", exitCode: 23, rejectDB: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exitCode := tc.exitCode
 			a, docker, install := testStartup(t)
 			docker.jobFailure = exitCode
 			ctx, cancel := context.WithCancel(t.Context())
@@ -918,12 +1085,41 @@ func TestManagedStartupRecoversExitedJobWithoutRepeatingIt(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.store = journal
+			if tc.rejectDB {
+				docker.failUp = func(name string, _ int64) error {
+					if name == "db" {
+						return dockerError{}
+					}
+					return nil
+				}
+			}
+			if tc.unhealthyDB {
+				// A prerequisite that later becomes unhealthy must not hide the
+				// outcome of the job that ran before the interruption.
+				docker.afterUp = func(service string) {
+					if service == "db" {
+						db := docker.running["db"]
+						db.Health = "unhealthy"
+						docker.running["db"] = db
+					}
+				}
+			}
 			result := runTask(t, a, install)
 			if result.Success != (exitCode == 0) || docker.running["migrate"].ID != migrationID {
 				t.Fatalf("replayed install = %#v, calls %v", result, docker.calls)
 			}
-			if exitCode != 0 && (result.Failure == nil || result.Failure.Reason != "exit_nonzero" || docker.running["web"].State != "") {
-				t.Fatalf("replayed failure = %#v, calls %v", result, docker.calls)
+			if exitCode != 0 && (result.Failure == nil || result.Failure.Service != "migrate" ||
+				result.Failure.Reason != "exit_nonzero" || result.Failure.ExitCode == nil || *result.Failure.ExitCode != exitCode ||
+				docker.running["web"].State != "") {
+				t.Fatalf("wrong initialization failure after replay, calls %v", docker.calls)
+			}
+			if tc.unhealthyDB {
+				install.OperationID, install.Type, install.Deployment.Generation = "op_retry", "start", 2
+				retry := runTask(t, a, install)
+				if retry.Success || retry.Failure == nil || retry.Failure.Service != "db" || retry.Failure.Reason != "unhealthy" ||
+					docker.running["migrate"].ID != migrationID {
+					t.Fatalf("retry bypassed unhealthy dependency, calls %v", docker.calls)
+				}
 			}
 		})
 	}

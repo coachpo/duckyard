@@ -85,6 +85,30 @@ func ParseSnapshot(appJSON, composeJSON []byte) (*Package, error) {
 	return parse(appJSON, composeJSON, decodeSnapshot, false)
 }
 
+// RequiresManagedStartup reports the Agent capability needed by this package
+// without supplying instance configuration or secrets.
+func (p *Package) RequiresManagedStartup() bool {
+	if len(p.compose.Configs) != 0 {
+		return true
+	}
+	for _, service := range p.compose.Services {
+		if requiresManagedStartup(service.Init, service.DependsOn, service.Entrypoint, service.Healthcheck) {
+			return true
+		}
+	}
+	return false
+}
+
+// SnapshotRequiresManagedStartup reads the capability from a validated
+// Catalog snapshot without validating and rendering every package again.
+func SnapshotRequiresManagedStartup(composeJSON []byte) (bool, error) {
+	var p Package
+	if err := decodeJSONDocument(composeJSON, &p.compose); err != nil {
+		return false, err
+	}
+	return p.RequiresManagedStartup(), nil
+}
+
 func parse(app, compose []byte, decode func([]byte, any, func(any) error) error, checkPortDefaults bool) (*Package, error) {
 	p := &Package{
 		fields: make(map[string]ConfigField),

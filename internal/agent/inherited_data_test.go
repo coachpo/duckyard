@@ -429,6 +429,116 @@ func TestStoppingInheritingDeploymentDoesNotNeedItsData(t *testing.T) {
 	}
 }
 
+func TestConfigFileFailureDoesNotForgetInheritedStorage(t *testing.T) {
+	a, docker, task := inheritanceAgent(t)
+	task.InheritDeploymentIDs = []string{"dep_old"}
+	writeStoredFile(t, filepath.Join(a.projects, "dep_old"), "data")
+	dir := filepath.Join(a.projects, task.Deployment.ID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	task.Plan.Compose.Configs = map[string]apppackage.ReleaseConfig{"file": {Content: "sample"}}
+	web := task.Plan.Compose.Services["web"]
+	web.Configs = []apppackage.ConfigMount{{Source: "file", Target: "/config"}}
+	task.Plan.Compose.Services["web"] = web
+	configs := filepath.Join(dir, "configs")
+	if err := os.WriteFile(configs, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if result := runTask(t, a, task); result.ErrorCode != "AGENT_STORAGE_ERROR" {
+		t.Fatalf("expected release config error, got %q", result.ErrorCode)
+	}
+	storage := filepath.Join(dir, "data", "data")
+	aside := filepath.Join(dir, "aside")
+	requireStoredFile(t, filepath.Join(storage, "sentinel"), "data")
+	if err := os.Rename(configs, configs+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(storage, aside); err != nil {
+		t.Fatal(err)
+	}
+	j, err := openJournal(a.store.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store = j
+	task.OperationID, task.Type, task.Deployment.Generation = "op_start", "start", 2
+	if result := runTask(t, a, task); result.ErrorCode != "AGENT_STORAGE_ERROR" || len(docker.commands) != 0 {
+		t.Fatalf("missing inherited data: code=%q commands=%v", result.ErrorCode, docker.commands)
+	}
+	requireMissingPath(t, storage)
+	if err := os.Rename(aside, storage); err != nil {
+		t.Fatal(err)
+	}
+	task.OperationID, task.Deployment.Generation = "op_retry", 3
+	if !runTask(t, a, task).Success {
+		t.Fatal("restored storage did not allow retry")
+	}
+	requireStoredFile(t, filepath.Join(storage, "sentinel"), "data")
+}
+
+func TestConfigRequiresPreviouslyMaterializedData(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		inherit     bool
+		stop        bool
+		missingRoot bool
+	}{
+		{name: "running with inherited storage", inherit: true},
+		{name: "stopped with inherited storage", inherit: true, stop: true},
+		{name: "running with local storage", missingRoot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, docker, task := inheritanceAgent(t)
+			dir := filepath.Join(a.projects, task.Deployment.ID)
+			if tc.inherit {
+				writeStoredFile(t, filepath.Join(a.projects, "dep_source"), "data")
+				task.InheritDeploymentIDs = []string{"dep_source"}
+			}
+			if result := runTask(t, a, task); !result.Success {
+				t.Fatalf("install = %+v", result)
+			}
+			if !tc.inherit {
+				writeStoredFile(t, dir, "data")
+			}
+			if tc.stop {
+				task.OperationID, task.Type, task.DesiredState = "op_stop", "stop", "stopped"
+				task.Deployment.Generation++
+				if result := runTask(t, a, task); !result.Success {
+					t.Fatalf("stop = %+v", result)
+				}
+			}
+			storage := filepath.Join(dir, "data", "data")
+			unavailable := storage
+			if tc.missingRoot {
+				unavailable = filepath.Dir(storage)
+			}
+			aside := filepath.Join(a.projects, "unavailable")
+			if err := os.Rename(unavailable, aside); err != nil {
+				t.Fatal(err)
+			}
+			docker.commands = nil
+			task.OperationID, task.Type = "op_config", "apply_config"
+			task.Deployment.Generation++
+			result := runTask(t, a, task)
+			if result.ErrorCode != "AGENT_STORAGE_ERROR" || len(docker.commands) != 0 {
+				t.Fatalf("config with missing storage: success=%t code=%q commands=%v", result.Success, result.ErrorCode, docker.commands)
+			}
+			requireMissingPath(t, unavailable)
+			requireMissingPath(t, composePath(dir, task.Deployment.Generation))
+			if err := os.Rename(aside, unavailable); err != nil {
+				t.Fatal(err)
+			}
+			task.OperationID = "op_retry"
+			task.Deployment.Generation++
+			if result := runTask(t, a, task); !result.Success || result.Report.State != task.DesiredState {
+				t.Fatalf("retry after storage recovery = %+v", result)
+			}
+			requireStoredFile(t, filepath.Join(storage, "sentinel"), "data")
+		})
+	}
+}
+
 func TestHeartbeatReportsDataInheritanceOnlyWhereDataCanMove(t *testing.T) {
 	for _, tc := range []struct {
 		name, fileSystem, options string

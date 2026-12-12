@@ -112,6 +112,43 @@ func TestConfigPatchRejectsImmutableFieldWithoutOperation(t *testing.T) {
 	}
 }
 
+func TestOperationHistoryFiltersBeforeLimitAndIncludesRetiredInstances(t *testing.T) {
+	f := newInstanceFixture(t)
+	install := f.claim()
+	f.complete(install, true)
+	const path = "/instances/test-app"
+	problem := extract[apiError](t, f.request(f.client, true, "DELETE", path+"?purge=true", nil, "", 422))
+	if problem.Code != "INVALID_ACTION" || !slices.Equal(f.operationIDs(), []string{install.OperationID}) {
+		t.Fatal("a rejected purge changed the history")
+	}
+	f.request(f.client, true, "DELETE", path, nil, "", 202)
+	uninstall := f.claim()
+	f.complete(uninstall, true)
+	reuseID := installRequest{AppID: "whoami", InstanceID: install.Deployment.InstanceID, HostID: install.Deployment.HostID,
+		Config: map[string]any{"API_TOKEN": "fixture"}}
+	if got := extract[apiError](t, f.request(f.client, true, "POST", "/instances", reuseID, "", 409)); got.Code != "INSTANCE_EXISTS" {
+		t.Fatalf("reusing retired ID: %s", got.Code)
+	}
+
+	// Fill the global window with a different application's operations.
+	other := reuseID
+	other.InstanceID = "other"
+	f.request(f.client, true, "POST", "/instances", other, "", 202)
+	f.complete(f.claim(), true)
+	for range 99 {
+		f.request(f.client, true, "POST", "/instances/other/actions", map[string]string{"action": "restart"}, "", 202)
+		f.complete(f.claim(), true)
+	}
+	items := extract[[]model.Operation](t, f.request(f.client, true, "GET", "/operations", nil, "", 200))
+	if len(items) != 100 || items[0].Generation != 100 || items[99].Generation != 1 || items[99].InstanceID != other.InstanceID {
+		t.Fatal("global history did not return the latest 100 operations in descending order")
+	}
+	if got := f.operationIDs(); !slices.Equal(got, []string{uninstall.OperationID, install.OperationID}) {
+		t.Fatalf("retired instance lost its history outside the global window: %v", got)
+	}
+	f.request(f.client, true, "GET", "/operations/"+install.OperationID+"/events", nil, "", 200)
+}
+
 func TestRestartRequiresRunningDesiredState(t *testing.T) {
 	f := newInstanceFixture(t)
 	f.complete(f.claim(), true)

@@ -44,6 +44,9 @@ type deploymentRecord struct {
 	Redact          []string         `json:"redact,omitempty"`
 	Operation       receipt          `json:"operation"`
 	ObsoleteCompose []int64          `json:"obsoleteCompose,omitempty"`
+	// A configuration can be the first task to materialize storage and
+	// subsequently roll back without leaving a current recipe.
+	StorageInitialized bool `json:"storageInitialized,omitempty"`
 }
 
 type journal struct {
@@ -56,6 +59,10 @@ func privateDirectory(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
 	}
+	return checkPrivateDirectory(path)
+}
+
+func checkPrivateDirectory(path string) error {
 	stat, err := os.Lstat(path)
 	if err != nil {
 		return err

@@ -81,13 +81,17 @@ func (p Plan) HasStartupDependencies() bool {
 	return false
 }
 
+func requiresManagedStartup(init bool, dependencies Dependencies, entrypoint []string, check *Healthcheck) bool {
+	return init || dependencies.hasReadinessCondition() || entrypoint != nil || (check != nil && check.Disable)
+}
+
 // RequiresManagedStartup reports whether an Agent needs the extended package contract.
 func (p Plan) RequiresManagedStartup() bool {
-	if len(p.Compose.Configs) != 0 || p.HasStartupDependencies() {
+	if len(p.Compose.Configs) != 0 {
 		return true
 	}
 	for _, service := range p.Compose.Services {
-		if service.Entrypoint != nil || (service.Healthcheck != nil && service.Healthcheck.Disable) {
+		if requiresManagedStartup(service.Init, service.DependsOn, service.Entrypoint, service.Healthcheck) {
 			return true
 		}
 	}
@@ -390,7 +394,10 @@ type bindConfig struct {
 // ErrDeploymentStorage identifies a failure preparing host-local directories.
 var ErrDeploymentStorage = errors.New("could not prepare deployment storage")
 
-func Materialize(plan Plan, secretValues map[string]string, deploymentDir string) ([]byte, error) {
+// Materialize renders Compose and prepares its bind sources. Only the first
+// materialization may initialize missing data directories. Release configs
+// can always be reconstructed from their immutable contents.
+func Materialize(plan Plan, secretValues map[string]string, deploymentDir string, createStorage bool) ([]byte, error) {
 	if !filepath.IsAbs(deploymentDir) || filepath.Clean(deploymentDir) != deploymentDir || deploymentDir == "/" {
 		return nil, fmt.Errorf("deployment directory must be a clean absolute path")
 	}
@@ -398,7 +405,7 @@ func Materialize(plan Plan, secretValues map[string]string, deploymentDir string
 	if err != nil {
 		return nil, err
 	}
-	if err := prepareStorageDirectories(deploymentDir, plan.Storage, true); err != nil {
+	if err := prepareStorageDirectories(deploymentDir, plan.Storage, createStorage); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDeploymentStorage, err)
 	}
 	if err := prepareReleaseConfigs(deploymentDir, plan.Compose.Configs, true); err != nil {
@@ -486,9 +493,15 @@ func composeLiteral(value string) string {
 	return strings.ReplaceAll(value, "$", "$$")
 }
 
+// ValidateDataDirectories checks only the persistent bind sources. Unlike
+// Release configs these cannot be reconstructed from the package.
+func (p Plan) ValidateDataDirectories(deploymentDir string) error {
+	return prepareStorageDirectories(deploymentDir, p.Storage, false)
+}
+
 // ValidateStorageDirectories checks managed bind sources before reusing a deployment definition.
 func (p Plan) ValidateStorageDirectories(deploymentDir string) error {
-	if err := prepareStorageDirectories(deploymentDir, p.Storage, false); err != nil {
+	if err := p.ValidateDataDirectories(deploymentDir); err != nil {
 		return err
 	}
 	return prepareReleaseConfigs(deploymentDir, p.Compose.Configs, false)

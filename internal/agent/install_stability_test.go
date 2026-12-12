@@ -12,6 +12,7 @@ type installStabilityRuntime struct {
 	*testDocker
 	checks                int
 	exitOnCheck           int
+	restartingFirst       bool
 	restartsBetweenChecks bool
 	replaceWorker         bool
 }
@@ -20,6 +21,11 @@ func (d *installStabilityRuntime) containers(context.Context, string, string, in
 	if len(d.instances) > 0 && d.instances[0].State == "running" {
 		d.checks++
 		d.instances[0].OneOff = "False"
+		if d.restartingFirst && d.checks == 1 {
+			row := d.instances[0]
+			row.State, row.ExitCode = "restarting", 3
+			return []container{row}, nil
+		}
 		if d.checks == d.exitOnCheck {
 			d.instances[0].State = "exited"
 			d.instances[0].ExitCode = 3
@@ -29,7 +35,7 @@ func (d *installStabilityRuntime) containers(context.Context, string, string, in
 			if d.checks > 1 {
 				id = strings.Repeat("c", 64)
 			}
-			worker := container{ID: id, Service: "worker", State: "running", OneOff: "False"}
+			worker := container{ID: id, Name: "dy-test-app-worker-1", Service: "worker", State: "running", OneOff: "False"}
 			return append(slices.Clone(d.instances), worker), nil
 		}
 	}
@@ -50,6 +56,17 @@ func (d *installStabilityRuntime) runningContainerStarts(_ context.Context, _ st
 }
 
 func TestInstallVerifiesRunningPackagesWithoutHealthSignals(t *testing.T) {
+	t.Run("a final unconfirmed run preserves the preceding exit", func(t *testing.T) {
+		shortVerification(t)
+		a, docker, install := testAgent(t)
+		a.runtime = &installStabilityRuntime{testDocker: docker, restartingFirst: true}
+		docker.logs = "web-1 | previous exit\n"
+		f := runTask(t, a, install).Failure
+		if f == nil || f.Service != "web" || f.ExitCode == nil || *f.ExitCode != 3 || f.Diagnostic != "previous exit" {
+			t.Fatal("lost preceding exit evidence")
+		}
+	})
+
 	t.Run("a later sample confirms the app is running", func(t *testing.T) {
 		a, docker, install := testAgent(t)
 		runtime := &installStabilityRuntime{testDocker: docker}
@@ -82,6 +99,7 @@ func TestInstallVerifiesRunningPackagesWithoutHealthSignals(t *testing.T) {
 	t.Run("a restart between running samples breaks stability", func(t *testing.T) {
 		shortVerification(t)
 		a, docker, install := testAgent(t)
+		docker.logs = "web-1 | restarted during startup\n"
 		runtime := &installStabilityRuntime{testDocker: docker, restartsBetweenChecks: true}
 		a.runtime = runtime
 
@@ -89,8 +107,27 @@ func TestInstallVerifiesRunningPackagesWithoutHealthSignals(t *testing.T) {
 		if result.Success || result.ErrorCode != "HEALTH_CHECK_FAILED" || runtime.checks < 2 {
 			t.Fatalf("restarting installation = %#v, running checks = %d", result, runtime.checks)
 		}
+		if failure := result.Failure; failure == nil || failure.Service != "web" || failure.Phase != "checking_health" ||
+			failure.Reason != "timeout" || failure.ExitCode != nil || failure.Diagnostic != "restarted during startup" {
+			t.Fatalf("missing restart evidence: %+v", failure)
+		}
 		if !slices.Contains(docker.commands, "down") || len(docker.instances) != 0 {
 			t.Fatalf("failed installation was not cleaned up: commands %v, containers %v", docker.commands, docker.instances)
+		}
+	})
+
+	t.Run("only the replaced resident is reported when stability times out", func(t *testing.T) {
+		shortVerification(t)
+		a, docker, install := testAgent(t)
+		worker := install.Plan.Compose.Services["web"]
+		worker.Mounts = nil
+		install.Plan.Compose.Services["worker"] = worker
+		a.runtime = &installStabilityRuntime{testDocker: docker, replaceWorker: true}
+		docker.logs = "web-1 | web ready\nworker-1 | worker replaced\n"
+		result := runTask(t, a, install)
+		if result.Success || result.Failure == nil || result.Failure.Service != "worker" ||
+			result.Failure.Diagnostic != "worker replaced" || result.Failure.ExitCode != nil {
+			t.Fatalf("wrong replacement evidence: %+v", result.Failure)
 		}
 	})
 

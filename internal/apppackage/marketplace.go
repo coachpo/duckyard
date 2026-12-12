@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -330,7 +331,17 @@ func readMarketplace(read func(string) ([]byte, error)) (string, []*Package, err
 		return "", nil, err
 	}
 	var manifest marketplaceManifest
-	if err := decodeYAML(data, &manifest, nil); err != nil {
+	// The JSON struct decoder folds key case, so check the original keys
+	// before a second spelling can silently replace the packages list.
+	checkIndex := func(value any) error {
+		for _, key := range slices.Sorted(maps.Keys(value.(map[string]any))) {
+			if key != "name" && key != "packages" {
+				return fmt.Errorf("unknown field %q; use name and packages", key)
+			}
+		}
+		return nil
+	}
+	if err := decodeYAML(data, &manifest, checkIndex); err != nil {
 		return "", nil, Problems{{marketplaceIndex, err.Error()}}
 	}
 	name := strings.TrimSpace(manifest.Name)

@@ -145,16 +145,17 @@ func requireMarketplace(result sql.Result, err error) error {
 
 type catalogApp struct {
 	apppackage.Manifest
-	Source packageSource `json:"source"`
+	Source                 packageSource `json:"source"`
+	RequiresManagedStartup bool          `json:"requiresManagedStartup"`
 }
 
 func (s *Server) listApps(w http.ResponseWriter, r *http.Request) error {
 	apps := make([]catalogApp, 0, len(s.apps))
 	for _, p := range s.apps {
-		apps = append(apps, catalogApp{p.Manifest, builtinSource})
+		apps = append(apps, catalogApp{p.Manifest, builtinSource, p.RequiresManagedStartup()})
 	}
 	rows, err := s.store.db.QueryContext(r.Context(), `
-		SELECT m.body, p.app FROM marketplace_packages p JOIN marketplaces m ON m.id=p.source_id
+		SELECT m.body, p.app, p.compose FROM marketplace_packages p JOIN marketplaces m ON m.id=p.source_id
 		ORDER BY m.rowid, p.app_id, p.version`)
 	external, err := collectRows(rows, err, scanCatalogApp)
 	if err != nil {
@@ -166,14 +167,18 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request) error {
 
 func scanCatalogApp(row scanner) (catalogApp, error) {
 	var app catalogApp
-	var source, manifest []byte
-	if err := row.Scan(&source, &manifest); err != nil {
+	var source, manifest, compose []byte
+	if err := row.Scan(&source, &manifest, &compose); err != nil {
 		return app, err
 	}
 	if err := decode(source, &app.Source); err != nil {
 		return app, err
 	}
-	err := decode(manifest, &app.Manifest)
+	if err := decode(manifest, &app.Manifest); err != nil {
+		return app, err
+	}
+	var err error
+	app.RequiresManagedStartup, err = apppackage.SnapshotRequiresManagedStartup(compose)
 	return app, err
 }
 
@@ -242,6 +247,6 @@ func (s *Server) app(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	reply(w, 200, catalogApp{p.Manifest, source})
+	reply(w, 200, catalogApp{p.Manifest, source, p.RequiresManagedStartup()})
 	return nil
 }
