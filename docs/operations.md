@@ -201,6 +201,8 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 ## 监控和排障
 
+在 **Applications → Operation history** 查看最近操作。卸载后可从记录中的应用名重新打开实例。实例概览的 **Operation history** 只查该实例；点操作名称可查看当时的事件和诊断，包括重试前的失败记录。核对安装的 Git 包时，以实例 **Deployment** 下的来源和完整 commit 为准，当前 Catalog 可能已经变化。
+
 | 现象 | 检查 |
 | --- | --- |
 | Server 无法访问 | 用 `GET /healthz` 检查 Server 和 SQLite。检查 `systemctl status duckyard-server` 和 `journalctl -u duckyard-server`，容器部署检查 `docker compose ps` 和 `docker compose logs server`。 |
@@ -213,10 +215,11 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。提交时被拒绝的安装可缩小配置或包后重提。实例已受理时，可按当前修订号提交更小的可修改配置。若需换包版本，先卸载再用新 ID 安装。刚卸载的实例有可沿用的数据时，可将它选为来源。 |
 | `UNINSTALL_INCOMPLETE` | 卸载会清理包的服务和 `docker compose run` 留下的一次性容器，但项目下仍有容器，例如不再属于包的孤立容器。从故障实例详情取得 `composeProject` 作为 `project`，到目标 Host 用 `docker ps --all --filter "label=com.docker.compose.project=$project"` 找到它们，确认不再需要后删除，再向原实例发送 DELETE。 |
+| `AGENT_STORAGE_ERROR` | 在原 Host 检查 Agent 状态目录的权限、挂载和[实际数据位置](#状态与重启)。已准备好的声明式数据目录缺失时，配置更新不会重建空目录。恢复原目录访问后，按当前修订号重新提交配置；失败安装用原实例 Start 重试。 |
 | `INHERITED_DATA_MISSING` | 到目标 Host 查看 Agent 日志中的部署 ID，按[数据位置](#状态与重启)核对候选目录，恢复数据目录访问。对安装失败的实例执行 Start。 |
 | `INHERITED_DATA_UNMOVABLE` | 到目标 Host 查看 Agent 日志中的文件系统、挂载或移动错误。按[挂载要求](#状态与重启)检查源和目标是否在同一受支持的挂载上，并确认数据目录可见。对安装失败的实例执行 Start。 |
 
-- **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。验证失败时，清理前看到的服务和原因，以及可用的退出码和诊断（容器错误或日志末尾），保留在操作的 `failure` 中。修复端口冲突、Docker 故障或应用自身的问题后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
+- **普通安装失败。** 若 Compose 应用或随后的验证失败，Agent 会尝试清理项目。能从容器错误确定故障服务时，操作的 `failure` 保留清理前的脱敏诊断。若无健康信号，连续采样间容器重启或被替换导致验证超时，可能只有 `checking_health / timeout` 和日志，没有退出码。修复端口冲突、Docker 故障或应用自身的问题后，在原实例执行 Start。重发同一安装键只会查回原 Operation。
 - **托管启动失败。** 查看实例的 `services` 和操作的 `failure`，核对服务、阶段、原因、退出码或诊断。Agent 保留初始化状态和容器诊断。排除原因后在原实例执行 Start，继续未完成的任务。对照[依赖与初始化](app-package.md#依赖与初始化)区分 Start、Restart 和中断恢复。
 - **修改配置失败。** Agent 会尝试恢复先前部署。修改前部署已不健康时，恢复以当时的状态为准，操作保留候选配置的失败原因：服务未全部运行或 Docker 健康检查未通过时，只要求原先运行的服务重新运行；只有健康探测失败时，不再要求探测通过。普通包恢复时仍会重新启动全部服务，原本未运行的服务若无法启动（例如端口被其他进程占用），操作仍报告 `ROLLBACK_FAILED`。排除原因后，用 **Continue editing failed configuration** 恢复本次会话中的失败草稿，或按当前修订号通过 API 重提配置。如果草稿基于较旧的修订，先对照改过的非敏感字段旁的当前值，再选择 **Keep edits on revision …**；此操作不会提交，复核后再选择 **Apply configuration**。失败草稿不保存 Secret 值，需要时重新输入。遇到 `ROLLBACK_FAILED` 或 `RESTART_UNCERTAIN`，先按 Compose Project 核实实际容器状态。
 - **卸载失败。** 排除原因后，再次向原实例发送 DELETE。重新安装遵循[实例身份与写入规则](api.md#实例和生命周期)。

@@ -770,6 +770,8 @@ M05 使用 `POST /api/v1/marketplaces/$source_id/sync`。创建 `$fixture/hold-s
 
 M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 `syncError` 仍在，再登录执行修复同步。也可在 B 阶段短暂替换 `git-client-password` 发一次失败同步，核对鉴权错误同样保留 B，然后恢复测试密码。
 
+- **M01/M05 校验变体。** 在独立夹具中分别使用同时含 `Packages` 和 `packages` 的索引，以及仅当目标端口变量与已发布的同协议端口冲突时才能匹配探测的包。工作区 `validate --json` 应退出 1 并指明问题位置；同步相同内容时保留上一份可用快照。
+- **M02/M05/M06 列表重读变体。** 仅对写入成功后紧接的来源列表 GET 注入 503。确认新增来源仍可见、同步保留已确认的 commit、移除的来源不再可操作。解除注入并点 **Retry**，核对列表与 Server 一致。另记录故障注入，不能将模拟的 503 记成 Git 故障。
 - **M02–M04 Gitlink 变体。** 在本轮夹具的不同 ref 中，分别用 `git update-index --add --replace --cacheinfo "160000,$test_oid,$gitlink_path"` 把根索引、包文件或其祖先目录替换为指向测试 commit 的 Gitlink。提交已暂存的索引，不重新 `git add`。把测试 ref 更新到本轮 `$fixture/market.git`，若走 SSH 则同步更新 VM 中的 `ssh-market.git` 副本。用 `git ls-tree` 确认相应副本中的模式 `160000`。导入时，根索引和包文件应报告不是普通文件，祖先则应报告该路径不是目录；均为 `422 MARKETPLACE_IMPORT_FAILED`，无新来源。
 - **M03 缺失凭据变体。** 保持同一个 HTTPS 源和 CA，在独立测试 Server 配置中不设置 helper，再添加相同 ref。确认 TLS 成功、源在无 Authorization 时返回 `401`，Duckyard 返回 `422 MARKETPLACE_IMPORT_FAILED` 及 Git 鉴权诊断，不注册来源。错误凭据变体应在挑战后向源发送 Authorization、仍返回 `401`；取证只记录凭据有无及校验结果，不记录值。
 
@@ -792,11 +794,23 @@ A01 的长命令变体使用带 HTTP 健康检查的测试包，令多个已声�
 
 A02 的并发配置变体在 Web 保留一个草稿，另用 API 或另一标签页更新同一实例的配置并等待成功。确认旧表单显示已修改字段的当前值、保留草稿，且不能直接提交。选择 **Keep edits on revision …** 后不产生新 Operation；再次提交时使用新修订号，补丁不包含未编辑的字段。
 
+A02 另在原端口前加一个零、修改显示名，用另一页更换端口。复核后提交的补丁只能包含显示名，访问新端口仍能读到新显示名。
+
+A04 在来源同步和移除后，分别核对实例 **Deployment** 与实例详情 API 的来源、完整 commit 仍匹配安装时的 A；配置更新后再核对一次。
+
+A05/A06 在 **Applications → Operation history** 找到已卸载的实例，从应用名进入详情再打开 **Operation history**。核对仅含该实例、按受理时间倒序，重试成功之前的失败诊断与原 Operation 终态事件一致。记录请求过滤条件和对应 Operation ID。
+
+A07 的能力变体使用独立 Host。按 E04 用测试令牌和 P-256 CSR 先单独注册，保留私钥和注册结果，不启动 Agent。确认 `lastSeen` 为空，Catalog 列表和详情的 `requiresManagedStartup` 均为 true；安装表单提示缺少能力，直接提交 API 返回 `409 AGENT_UPGRADE_REQUIRED`，无实例和 Operation。保持表单打开，在令牌有效期内用同一把 PKCS#8 私钥（专用状态目录的 `agent-key.pem`，0600）和令牌启动 Agent。确认重放注册得到原 Host ID，收到支持托管启动的心跳后再完成安装。
+
+A07 的副本变体在专用项目中为无发布端口的常驻服务增加一个受管副本，停止其中一个。确认其余副本仍运行，实例为 `degraded/unhealthy`，详情显示未就绪副本的状态；恢复全部副本后再次检查。一次性容器不能作为副本证据。
+
 A05 的乱序变体在专用 VM 暂停 Agent，以本轮 Host 的 mTLS 身份领取新任务。打开 SSE，确认收到 `claimed` 且流仍打开。向 `/api/v1/agent/operations/{id}/events` 先发送 `applying`，再发送同代次且从未上报的 `pulling_images`、重复的 `applying`，最后发送 `checking_health`。四次均返回 `204`；中途 GET 保持 `applying`，最后前进至 `checking_health`；JSON 和 SSE 只出现一次 `applying`，不包含迟到的 `pulling_images`。恢复 Agent 接续该任务，确认同一条 SSE 收到终态后关闭。仅保存请求阶段、代次和响应，不保存 Host 私钥。
 
 A05 的已有回退变体先在旧 Server 上向已领取的操作发送 `applying`、`preparing`，确认当前为 `preparing`，但历史保留 `applying`。保留本轮私有状态目录及 CA，换用受验 Server。重发 `applying` 或首次上报 `pulling_images` 均应返回 `204`，操作及历史原样保留；首次上报 `checking_health` 才继续推进。恢复 Agent 完成同一个操作。
 
 A08 的并行认领变体在常规安装和定向重装各打开一份指向同一来源的表单，再由另一安装先认领。两份旧表单均应在 `409 INHERIT_SOURCE_CLAIMED` 后显示接替实例、刷新候选并保留输入。常规表单可以改选或清空选择，定向表单只接受原来源。
+
+A08 的目录缺失变体只用本轮专用测试实例。Stop 后把已有哨兵的声明式存储子目录临时改名并设置退出时还原，提交配置。期望 `AGENT_STORAGE_ERROR`，没有新空目录，修订号和原 Release 不变。还原目录后按原修订重提，配置成功且未启动；Start 后 HTTP 返回新配置和原哨兵。
 
 对正在执行的 Probe，可使用 `curl --no-buffer --max-time 60` 读取 `logs?follow=true&tail=5` 并另发 `/emit`，测试结束主动关闭。对 Operation 用 `-H 'Accept: text/event-stream'`。UI 的 **Logs** 和任务页实际轮询 JSON。[日志和任务 API](api.md#实例和生命周期) · [服务端遥测](../internal/server/telemetry.go) · [Web 实例页](../duckyard-web/src/instances.tsx)
 
@@ -898,6 +912,9 @@ print(json.dumps({
 - **F05 并发配置变体**。在打开失败草稿之前，用另一标签页成功应用新配置。确认 **Continue editing failed configuration** 仍恢复非敏感编辑，Secret 输入为空；使用 A02 的复核步骤时提交最新修订且保留另一页未被草稿修改的值。
 - **F05 无健康信号变体**。用无 HTTP 探测、无 Docker 健康检查的包，分别安装稳定运行的实例，以及在 `checking_health` 中从 Engine 首次进入运行态起不到一秒便以退出码 3 退出、随后持续崩溃重启的实例。第一条应 `succeeded` 并报告 `running/unknown`；第二条应 `failed/HEALTH_CHECK_FAILED`，诊断包含服务、`exit_nonzero`、退出码 3 和退出日志，且项目已清理。保存 Engine 的启动、退出与重启时间、注入时的操作阶段及终态。
 - **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<VM 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
+- **F06 启动错误归属**。对缺少可执行文件的夹具，若清理前只有一个受管服务报告容器启动错误，核对 Operation 和终态事件保留该服务、`applying` 及脱敏诊断。不以一次性或孤立容器的错误归因。
+- **F05 仅观察到重启**。若连续运行态采样之间容器 ID 或启动时间变化，直至超时仍未观察到退出码，核对 `checking_health / timeout` 及对应服务，不推断退出码。记录采样和 Engine 事件，不把只观察到退出的运行当成该变体。
+- **F08 失败结果恢复**。另用带门槛的迁移脚本，在 Agent 中断后释放门槛让迁移以 23 退出，再令其依赖不健康。恢复原 Agent，确认同一 Operation 保留迁移失败和退出码、执行次数不变。新 Start 须重新满足依赖后才重试。
 - **F06 残留容器变体**。在待卸载实例的项目中分别留一个已退出和一个仍运行的 `docker compose run` 容器，再发一次 DELETE，应 `succeeded`；复核两容器、项目网络和应用端口均已清理，声明数据仍在。另留一个非一次性的孤立容器时，DELETE 应 `failed/UNINSTALL_INCOMPLETE` 且不删除它；只删除本轮创建的孤立容器，再 DELETE 应成功。
 - **F06 自动删除冲突变体**。若无法稳定触发真实竞态，可在独占 VM 的 Agent 私有 `PATH` 中用临时 Docker 包装器，只对目标容器完整 ID 的首次 `container rm --force` 模拟 `removal of container <id> is already in progress`，其余调用交给真实 Docker。确认后续重试确实调用 Engine，且同一个 DELETE 成功，项目容器和网络均为空。将模拟冲突与自然出现的 Engine 错误分别取证。
 - **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
@@ -1103,3 +1120,7 @@ A07、F08 和终端实例均 `202→succeeded` 卸载；项目容器和网络为
 | F06 自动删除冲突注入 | 对真实 `docker compose run --rm` 的容器，在 Agent 的 CLI 边界注入一次 `removal … is already in progress`；同一完整 ID 第二次交给真实 Docker，退出 `0`。原 DELETE 成功，容器、网络与端口已清理，声明数据保留。未捕获自然出现的 Engine 冲突。见 `F06_CONFLICT/`。 |
 
 本轮专用 VM、Server 与私有状态已清理，只保留脱敏证据；原默认 Docker context 未改变。
+
+### 2026-12-12 离线复核范围
+
+基于 `94718257a8e6ce6922b6a2a2ec20443589218f8d` 的未提交工作区只做了[离线流程核对](offline-acceptance.md)。本方案的实机用例本轮均未执行，不更新通过提交和评估基点。

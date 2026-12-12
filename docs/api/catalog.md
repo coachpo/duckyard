@@ -2,7 +2,11 @@
 
 Catalog 汇合内置包和各 Git 来源的包。查询详情和安装均按来源、包 ID 与版本选择。省略来源时使用内置包；只有内置包且该 ID 下只有一个版本时，才可省略版本。见[来源与选择规则](../../internal/server/marketplaces.go)和[安装请求](../../internal/server/instances.go)。
 
+列表与详情中的 `requiresManagedStartup` 表示安装该包是否要求目标 Host 宣告[托管启动能力](managed-startup.md)。它来自包定义，选择 Host 前即可读取，无需先填写配置或 Secret。最终以 Server 受理请求时的能力检查为准。
+
 安装 Git 包时，可把所见包的 `source.commit` 作为 `expectedSourceCommit` 提交。快照变化会返回 `409 CATALOG_SNAPSHOT_CHANGED`，须重新读取并确认后再提交；省略时使用当前快照。给内置包传入非空 commit 会返回 `422 INVALID_EXPECTED_SOURCE_COMMIT`。同一幂等键重放已受理的原请求仍返回原 Operation。
+
+`GET /api/v1/instances/{id}` 的 `source` 来自实例当前 Release。内置包的来源 ID 是 `builtin`；Git 包包含安装时的仓库地址、所选 ref（如有）和实际 commit。来源同步、移除、修改实例配置及卸载都不改变这份来源。Release 缺少来源记录时省略该字段。
 
 ## Marketplace
 
