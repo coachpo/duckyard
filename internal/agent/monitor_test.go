@@ -150,6 +150,12 @@ func (r samplingRuntime) containers(context.Context, string, string, int64) ([]c
 
 func (samplingRuntime) containerError(context.Context, string, string) string { return "" }
 
+func (samplingRuntime) removeOneOffs(context.Context, string, string) error { return nil }
+
+func (samplingRuntime) runningContainerStarts(context.Context, string, []string) map[string]string {
+	return nil
+}
+
 func (samplingRuntime) configuredPorts(context.Context, string, string) ([]publishedPort, error) {
 	return nil, nil
 }
@@ -380,7 +386,7 @@ func TestUninstallVerificationRequiresAllProjectContainersToBeGone(t *testing.T)
 					cancel()
 					return nil
 				}}}
-				report, verified := a.verify(ctx, t.TempDir(), record, record.Runtime, desired, nil)
+				report, verified := a.verify(ctx, t.TempDir(), record, record.Runtime, desired, nil, false)
 				cancel()
 				wantVerified := desired == "stopped" || len(test.rows) == 0
 				if verified != wantVerified || report == nil || report.State != "stopped" {

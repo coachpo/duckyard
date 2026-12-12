@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -350,7 +351,11 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 				err = command("restart")
 			}
 		case "uninstall":
-			err = command("down")
+			// A running one-off can still hold the Compose network open.
+			err = a.runtime.removeOneOffs(work, dir, d.ComposeProject)
+			if err == nil {
+				err = command("down")
+			}
 		}
 		if err != nil {
 			change.code = classifyDockerError(err, "COMPOSE_FAILED")
@@ -366,14 +371,13 @@ func (a *agent) apply(ctx context.Context, task model.Task, record *deploymentRe
 		}
 	}
 	var verified bool
-	change.report, verified = a.verify(ctx, dir, *record, candidate, task.DesiredState, nil)
+	change.report, verified = a.verify(ctx, dir, *record, candidate, task.DesiredState, nil, task.Type == "install")
 	if verified {
 		return change, nil
 	}
 	change.code = "HEALTH_CHECK_FAILED"
 	if task.Type == "uninstall" {
-		// Compose removed the package services, but a container it does not
-		// manage, such as a one-off, still holds the project.
+		// Containers outside the package services and one-off cleanup can still hold the project.
 		inspectCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		containers, err := a.runtime.containers(inspectCtx, dir, d.ComposeProject, candidate.Generation)
 		cancel()
@@ -473,7 +477,7 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 	if err != nil {
 		return nil, "ROLLBACK_FAILED"
 	}
-	report, verified := a.verify(ctx, dir, record, restore, desired, record.Operation.PartialStartup)
+	report, verified := a.verify(ctx, dir, record, restore, desired, record.Operation.PartialStartup, false)
 	if !verified {
 		return report, "ROLLBACK_FAILED"
 	}
@@ -484,12 +488,14 @@ func (a *agent) rollback(ctx context.Context, record deploymentRecord, task mode
 // state after Compose applies a change.
 var verificationWindow = 50 * time.Second
 
-func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string, partial *partialStartup) (*model.InstanceReport, bool) {
+func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord, candidate *recipe, desired string, partial *partialStartup, requireStability bool) (*model.InstanceReport, bool) {
 	startup, cancel := context.WithTimeout(ctx, verificationWindow)
 	defer cancel()
 	var observed *model.InstanceReport
+	var previousStarts map[string]string
 	for startup.Err() == nil {
-		report, present := a.inspect(startup, dir, record, candidate)
+		report, containers := a.inspect(startup, dir, record, candidate)
+		var starts map[string]string
 		if report != nil {
 			observed = report
 			switch {
@@ -498,29 +504,45 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 					return report, true
 				}
 			case desired == "running":
-				if report.State == "running" && report.Health != "starting" {
-					if candidate.Plan.Health == nil || partial != nil {
+				if report.State != "running" || report.Health == "starting" {
+					break
+				}
+				if candidate.Plan.Health == nil || partial != nil {
+					if !requireStability || report.Health != "unknown" {
 						return report, true
 					}
-					// A probe started in the startup window gets its full configured timeout.
-					if probeHealth(ctx, candidate.Plan.Health) {
-						report.Health = "healthy"
+					// Two running samples can belong to different runs of a crash-looping container.
+					var ids []string
+					for _, c := range containers {
+						if isManagedContainer(candidate.Plan, c) && !candidate.Plan.Compose.Services[c.Service].Init {
+							ids = append(ids, c.ID)
+						}
+					}
+					starts = a.runtime.runningContainerStarts(startup, dir, ids)
+					if len(starts) != 0 && maps.Equal(previousStarts, starts) {
 						return report, true
 					}
-					if ctx.Err() == nil {
-						report.Health = "unhealthy"
-					}
+					break
+				}
+				// A probe started in the startup window gets its full configured timeout.
+				if probeHealth(ctx, candidate.Plan.Health) {
+					report.Health = "healthy"
+					return report, true
+				}
+				if ctx.Err() == nil {
+					report.Health = "unhealthy"
 				}
 			case desired == "stopped":
 				if report.State == "stopped" {
 					return report, true
 				}
 			case desired == "uninstalled":
-				if report.State == "stopped" && !present {
+				if report.State == "stopped" && len(containers) == 0 {
 					return report, true
 				}
 			}
 		}
+		previousStarts = starts
 		if !wait(startup, time.Second) {
 			break
 		}
@@ -528,10 +550,10 @@ func (a *agent) verify(ctx context.Context, dir string, record deploymentRecord,
 	return observed, false
 }
 
-func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord, candidate *recipe) (*model.InstanceReport, bool) {
+func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord, candidate *recipe) (*model.InstanceReport, []container) {
 	containers, err := a.runtime.containers(ctx, dir, record.Deployment.ComposeProject, candidate.Generation)
 	if err != nil {
-		return nil, false
+		return nil, nil
 	}
 	state, health := containerState(candidate.Plan, containers)
 	if state == "running" && health != "starting" && candidate.Plan.Health != nil {
@@ -541,7 +563,7 @@ func (a *agent) inspect(ctx context.Context, dir string, record deploymentRecord
 		DeploymentID: record.Deployment.ID, Generation: record.Deployment.Generation, State: state, Health: health,
 		Services:        serviceReports(candidate.Plan, containers),
 		TerminalTargets: runningTerminalTargets(candidate.Plan, containers),
-	}, len(containers) != 0
+	}, containers
 }
 
 func (a *agent) ready(ctx context.Context) (bool, string) {

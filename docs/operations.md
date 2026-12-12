@@ -209,7 +209,7 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | 端口冲突（`PORT_CONFLICT`） | 提交时返回 `409` 表示端口被同一 Host 上 `detail` 所指的实例保留。可换一个端口，或先卸载该实例。停止实例后端口仍保留。Operation 以此失败表示 Docker 未能绑定端口，可在目标 Host 用 `ss -ltnup` 和 `docker ps` 核对实际占用。解决占用后，失败安装用原实例 Start 重试，失败的配置更新按当前修订号重新提交。Host 详情列出各实例当前 Release 的绑定。 |
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。提交时被拒绝的安装可缩小配置或包后重提。实例已受理时，可按当前修订号提交更小的可修改配置。若需换包版本，先卸载再用新 ID 安装。刚卸载的实例有可沿用的数据时，可将它选为来源。 |
-| `UNINSTALL_INCOMPLETE` | 包的服务已移除，但项目下仍有 Compose 不管理的容器，例如手工 `docker compose run` 留下的一次性容器。到目标 Host 用 `docker ps --all --filter label=com.docker.compose.project=<composeProject>` 找到它们，确认不再需要后删除，再向原实例发送 DELETE。 |
+| `UNINSTALL_INCOMPLETE` | 卸载会清理包的服务和 `docker compose run` 留下的一次性容器，但项目下仍有容器，例如不再属于包的孤立容器。到目标 Host 用 `docker ps --all --filter label=com.docker.compose.project=<composeProject>` 找到它们，确认不再需要后删除，再向原实例发送 DELETE。 |
 | `INHERITED_DATA_MISSING` | 到目标 Host 查看 Agent 日志中的部署 ID，按[数据位置](#状态与重启)核对候选目录，恢复数据目录访问。对安装失败的实例执行 Start。 |
 | `INHERITED_DATA_UNMOVABLE` | 到目标 Host 查看 Agent 日志中的文件系统、挂载或移动错误。按[挂载要求](#状态与重启)检查源和目标是否在同一受支持的挂载上，并确认数据目录可见。对安装失败的实例执行 Start。 |
 

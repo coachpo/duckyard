@@ -26,6 +26,7 @@ type testDocker struct {
 	crashChange int64
 	logs        string
 	afterDown   []container
+	removed     []string
 	failDown    bool
 	onFailedUp  func()
 	onDown      func()
@@ -71,6 +72,26 @@ func (d *testDocker) compose(_ context.Context, _, project string, generation in
 
 func (d *testDocker) containers(context.Context, string, string, int64) ([]container, error) {
 	return d.instances, nil
+}
+
+func (d *testDocker) removeOneOffs(context.Context, string, string) error {
+	for _, c := range d.instances {
+		if c.OneOff == "True" {
+			d.removed = append(d.removed, c.ID)
+		}
+	}
+	isRemoved := func(c container) bool { return slices.Contains(d.removed, c.ID) }
+	d.instances = slices.DeleteFunc(d.instances, isRemoved)
+	d.afterDown = slices.DeleteFunc(d.afterDown, isRemoved)
+	return nil
+}
+
+func (*testDocker) runningContainerStarts(_ context.Context, _ string, ids []string) map[string]string {
+	starts := make(map[string]string, len(ids))
+	for _, id := range ids {
+		starts[id] = "2026-01-01T00:00:00Z"
+	}
+	return starts
 }
 
 func (*testDocker) containerError(context.Context, string, string) string { return "" }
@@ -646,19 +667,107 @@ func TestFailedPlainConfigRollbackMatchesThePreviousHealth(t *testing.T) {
 	}
 }
 
-func TestUninstallReportsContainersLeftInTheProject(t *testing.T) {
+func TestDockerRemoveOneOffsWaitsOnlyForTheListedContainer(t *testing.T) {
+	id, otherID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	conflict := func(id string) string {
+		return "Error response from daemon: removal of container " + id + " is already in progress"
+	}
+	for _, test := range []struct {
+		name, listed, firstFailure string
+		wantError                  bool
+		wantAttempts               int
+	}{
+		{"same container removal is in progress", id, conflict(id), false, 2},
+		{"different container removal is in progress", id, conflict(otherID), true, 1},
+		{"another daemon error", id, "Error response from daemon: permission denied", true, 1},
+		{"truncated container ID", id[:12], "", true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			fakeDocker := `#!/bin/sh
+shift 4
+case "$*" in
+  'container ls --all --quiet --no-trunc --filter label=com.docker.compose.project=dy-test-app --filter label=com.docker.compose.oneoff=True')
+    printf '%s\n' '` + test.listed + `'
+    ;;
+  'container rm --force ` + id + `')
+    if [ ! -f rm-calls ]; then
+      printf '%s\n' '` + test.firstFailure + `' >&2
+      printf 'remove\n' >> rm-calls
+      exit 1
+    fi
+    printf 'remove\n' >> rm-calls
+    ;;
+  *) printf '%s\n' "$*" >> unexpected-calls; exit 1 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDocker), 0700); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := lockDirectory(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			d := docker{socket: filepath.Join(dir, "unused.sock"), config: dir, lock: lock}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := d.removeOneOffs(ctx, dir, "dy-test-app"); (err != nil) != test.wantError {
+				t.Errorf("removeOneOffs error = %v, want error %t", err, test.wantError)
+			}
+			calls, err := os.ReadFile(filepath.Join(dir, "rm-calls"))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(calls), "\n"); got != test.wantAttempts {
+				t.Errorf("removal attempts = %d, want %d", got, test.wantAttempts)
+			}
+			if calls, err := os.ReadFile(filepath.Join(dir, "unexpected-calls")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("unexpected Docker calls = %q, read error = %v", calls, err)
+			}
+		})
+	}
+}
+
+func TestUninstallRemovesOneOffContainers(t *testing.T) {
 	a, docker, install := testAgent(t)
 	if result := runTask(t, a, install); !result.Success {
 		t.Fatalf("install = %#v", result)
 	}
 	shortVerification(t)
-	// Compose down keeps an exited "docker compose run" container.
-	docker.afterDown = []container{{ID: strings.Repeat("d", 64), Name: "dy-test-app-web-run-1", Service: "web", State: "exited", OneOff: "True"}}
+	exited, running := strings.Repeat("d", 64), strings.Repeat("e", 64)
+	docker.afterDown = []container{
+		{ID: exited, Service: "web", State: "exited", OneOff: "True"},
+		{ID: running, Service: "old-worker", State: "running", OneOff: "True"},
+	}
+	docker.instances = append(docker.instances, docker.afterDown...)
+	uninstall := install
+	uninstall.OperationID, uninstall.Type, uninstall.DesiredState, uninstall.Deployment.Generation = "op_remove", "uninstall", "uninstalled", 2
+	if result := runTask(t, a, uninstall); !result.Success || result.Report.State != "uninstalled" {
+		t.Fatalf("uninstall with one-off containers = %#v", result)
+	}
+	if !slices.Equal(docker.removed, []string{exited, running}) {
+		t.Fatalf("directly removed containers = %v", docker.removed)
+	}
+}
+
+func TestUninstallReportsUnmanagedContainersLeftInTheProject(t *testing.T) {
+	a, docker, install := testAgent(t)
+	if result := runTask(t, a, install); !result.Success {
+		t.Fatalf("install = %#v", result)
+	}
+	shortVerification(t)
+	docker.afterDown = []container{{ID: strings.Repeat("d", 64), Service: "old-worker", State: "exited", OneOff: "False"}}
+	docker.instances = append(docker.instances, docker.afterDown...)
 	uninstall := install
 	uninstall.OperationID, uninstall.Type, uninstall.DesiredState, uninstall.Deployment.Generation = "op_remove", "uninstall", "uninstalled", 2
 	result := runTask(t, a, uninstall)
 	if result.Success || result.ErrorCode != "UNINSTALL_INCOMPLETE" || result.Error != errorDetails["UNINSTALL_INCOMPLETE"] {
 		t.Fatalf("uninstall with a leftover container = %#v", result)
+	}
+	if len(docker.removed) != 0 {
+		t.Fatalf("directly removed containers = %v, want none", docker.removed)
 	}
 
 	docker.afterDown = nil

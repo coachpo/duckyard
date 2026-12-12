@@ -254,13 +254,16 @@ func persistOperation(tx *sql.Tx, op model.Operation, message string) error {
 	return saveEvent(tx, op, op.Phase, message)
 }
 
-var phases = map[string]string{
-	"preparing":       "Preparing deployment files.",
-	"pulling_images":  "Pulling pinned images.",
-	"applying":        "Applying the Compose operation.",
-	"checking_health": "Checking application health.",
-	"rolling_back":    "Recovering the deployment after a failed change.",
-	"completed":       "Finished Agent execution.",
+var phases = map[string]struct {
+	order   int
+	message string
+}{
+	"preparing":       {1, "Preparing deployment files."},
+	"pulling_images":  {2, "Pulling pinned images."},
+	"applying":        {3, "Applying the Compose operation."},
+	"checking_health": {4, "Checking application health."},
+	"rolling_back":    {5, "Recovering the deployment after a failed change."},
+	"completed":       {6, "Finished Agent execution."},
 }
 
 var taskErrors = map[string]string{
@@ -290,7 +293,7 @@ func (s *Server) recordEvent(w http.ResponseWriter, r *http.Request, hostID stri
 	if err := readJSON(w, r, &body, 32768); err != nil {
 		return err
 	}
-	message, ok := phases[body.Phase]
+	phase, ok := phases[body.Phase]
 	if !ok {
 		return issue(422, "INVALID_OPERATION_PHASE", "The phase is not recognized.")
 	}
@@ -308,18 +311,28 @@ func (s *Server) recordEvent(w http.ResponseWriter, r *http.Request, hostID stri
 		if op.Status != "running" {
 			return issue(409, "OPERATION_NOT_CLAIMED", "Claim the operation before reporting progress.")
 		}
-		var count int
-		if err := tx.QueryRow("SELECT COUNT(*) FROM events WHERE operation_id=? AND phase=?", op.ID, body.Phase).Scan(&count); err != nil {
-			return err
-		}
-		if count != 0 {
+		// A claimed operation starts at order zero. Progress reports are best effort,
+		// so accept forward skips but do not append duplicate or older phases.
+		if phase.order <= phases[op.Phase].order {
 			return nil
 		}
-		op.Phase = body.Phase
-		if _, err := tx.Exec("UPDATE operations SET body=? WHERE id=?", encode(op), op.ID); err != nil {
+		// A persisted operation may already have been rewound, while its history still records the higher phase.
+		rows, err := tx.Query("SELECT phase FROM events WHERE operation_id=?", op.ID)
+		recorded, err := collectRows(rows, err, func(row scanner) (string, error) {
+			var previous string
+			err := row.Scan(&previous)
+			return previous, err
+		})
+		if err != nil {
 			return err
 		}
-		return saveEvent(tx, op, body.Phase, message)
+		for _, previous := range recorded {
+			if phase.order <= phases[previous].order {
+				return nil
+			}
+		}
+		op.Phase = body.Phase
+		return persistOperation(tx, op, phase.message)
 	})
 	if err != nil {
 		return err

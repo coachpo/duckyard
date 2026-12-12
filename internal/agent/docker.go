@@ -225,6 +225,8 @@ type composeRuntime interface {
 	ready(ctx context.Context) (bool, string)
 	compose(ctx context.Context, dir, project string, generation int64, args ...string) ([]byte, error)
 	containers(ctx context.Context, dir, project string, generation int64) ([]container, error)
+	removeOneOffs(ctx context.Context, dir, project string) error
+	runningContainerStarts(ctx context.Context, dir string, ids []string) map[string]string
 	configuredPorts(ctx context.Context, dir, id string) ([]publishedPort, error)
 	containerError(ctx context.Context, dir, id string) string
 	stats(ctx context.Context, containers []container) model.Resources
@@ -255,6 +257,63 @@ func (d docker) containers(ctx context.Context, dir, project string, generation 
 		}
 	}
 	return containers, nil
+}
+
+func (d docker) removeOneOffs(ctx context.Context, dir, project string) error {
+	// Avoid Compose ps here: an auto-removed one-off can disappear between its list and inspect calls.
+	output, err := d.output(ctx, dir, "container", "ls", "--all", "--quiet", "--no-trunc",
+		"--filter", "label=com.docker.compose.project="+project, "--filter", "label="+composeOneOffLabel+"=True")
+	if err != nil {
+		return err
+	}
+	for _, id := range strings.Fields(string(output)) {
+		if !model.ValidTerminalContainer(id) {
+			return errors.New("invalid Docker container ID")
+		}
+		for {
+			err := d.run(ctx, dir, nil, "container", "rm", "--force", id)
+			if err == nil {
+				break
+			}
+			var failure dockerError
+			if !errors.As(err, &failure) || !strings.HasSuffix(strings.TrimSpace(failure.diagnostic), "removal of container "+id+" is already in progress") {
+				return err
+			}
+			// An auto-removing container can still hold its network until Docker finishes removing it.
+			if !wait(ctx, time.Second) {
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
+}
+
+func (d docker) runningContainerStarts(ctx context.Context, dir string, ids []string) map[string]string {
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, id := range ids {
+		if !model.ValidTerminalContainer(id) {
+			return nil
+		}
+	}
+	const format = `{"ID":{{json .Id}},"Status":{{json .State.Status}},"StartedAt":{{json .State.StartedAt}}}`
+	output, err := d.output(ctx, dir, append([]string{"container", "inspect", "--format", format}, ids...)...)
+	if err != nil {
+		return nil
+	}
+	rows, err := decodeDockerRows[struct{ ID, Status, StartedAt string }](output)
+	if err != nil || len(rows) != len(ids) {
+		return nil
+	}
+	starts := make(map[string]string, len(rows))
+	for _, c := range rows {
+		if c.Status != "running" || c.StartedAt == "" {
+			return nil
+		}
+		starts[c.ID] = c.StartedAt
+	}
+	return starts
 }
 
 func (d docker) configuredPorts(ctx context.Context, dir, id string) ([]publishedPort, error) {

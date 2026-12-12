@@ -131,6 +131,8 @@ func (d *startupDocker) containerError(_ context.Context, _, id string) string {
 	return d.runtimeError
 }
 
+func (*startupDocker) removeOneOffs(context.Context, string, string) error { return nil }
+
 func (d *startupDocker) configuredPorts(_ context.Context, _, id string) ([]publishedPort, error) {
 	for name, c := range d.running {
 		if c.ID == id {

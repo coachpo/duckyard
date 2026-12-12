@@ -20,7 +20,7 @@ JSON 请求使用 `Content-Type: application/json`。业务失败以 `applicatio
 
 期望状态、最近观测、应用健康和最近一次操作结果各有含义。任务失败时，实例仍可能健康运行。失败的 Operation 及其终态事件可带 `failure`，指明出错的服务、阶段、原因和可用的退出码，并附经过脱敏的有限诊断。部署未在验证期限内就绪时，Agent 在清理失败的安装或回滚配置之前采集这些信息。判断观测是否新鲜，须结合所属 Host 的连接和运行时状态。实例日志是周期采集的近期快照，可用 SSE 跟随更新。Operation 的事件流会在任务进入终态后关闭。[日志和任务事件接口](../internal/server/telemetry.go)
 
-实例的观测状态与健康以包定义的服务为准，不计入 `docker compose run` 的一次性容器或不再属于包的孤立容器。卸载仍须确认项目下没有剩余容器，否则以 `UNINSTALL_INCOMPLETE` 失败。
+实例的观测状态与健康以包定义的服务为准，不计入 `docker compose run` 的一次性容器或不再属于包的孤立容器。卸载会删除实例项目下的一次性容器（包括仍在运行的容器），并保留声明式数据。如果项目下仍有剩余容器，操作以 `UNINSTALL_INCOMPLETE` 失败。
 
 ## Agent 协议
 
@@ -30,6 +30,6 @@ GET 长轮询首次领取任务时会改变任务状态，HEAD 不领取。Serve
 
 Server 仅根据本次 `GET /api/v1/agent/operations/next` 的 `dataInheritance=true` 判断调用是否支持领取继承任务。任务若要求托管启动，无论是否继承，Server 都检查 Host 最近一次心跳的 `managedStartupSupported`。缺少所需能力的领取请求会跳过未领取的任务，同一 Host 的后续兼容任务仍可领取。若任务已是 `running`，Server 暂缓向该请求派发该任务和该 Host 的后续任务，直到符合条件的请求接续原 Operation。
 
-事件和结果必须属于同一 Host 和部署代次。其他 Host 提交任务结果返回 `404`，过时代次返回 `409 STALE_GENERATION`。已结束的任务重复收到相符代次的结果会确认成功。
+事件和结果必须属于同一 Host 和部署代次。其他 Host 提交任务结果返回 `404`，过时代次返回 `409 STALE_GENERATION`。同一代次内可以跳过阶段；上报的阶段未超过历史中已记录的最远进度时返回 `204`，不改当前阶段，也不追加事件。已结束的任务重复收到相符代次的结果会确认成功。
 
 心跳可分批上报。其他 Host 或过时代次的实例报告不会写入。实例报告省略日志或发送 `logs: null` 会保留原快照，发送 `logs: []` 才清空。缺失的实例 CPU 或已用内存采样保留上次值。同一代次已有较新心跳时，迟到的任务结果仍会结束 Operation，实例观测保留心跳的数据。[任务与报告处理](../internal/server/agent.go)

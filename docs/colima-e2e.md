@@ -784,11 +784,15 @@ M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 
 | A07 托管启动与普通重启 | 目标 Host 宣告 `managedStartupSupported`。从 Catalog 安装[托管启动测试包](#托管启动测试包)。确认 `db` 的健康检查为 `starting` 且下游尚未启动。先创建 `allow-migration` 和 `finish-migration`，再创建 `db-ready`。安装成功后在原实例执行 Restart | `db` 就绪后初始化才开始，`setup` 和 `migrate` 均以 0 退出并显示 `completed`。VM 请求 `/` 返回 200 及预期 message 和本轮 sentinel。Restart 后常驻服务重新启动，两个初始化容器的 ID、启动时间及各自的一条记录保持一致，HTTP 恢复 | `A07/` 保存来源 commit、安装和重启 Operation、门槛前后的 Engine 与服务状态、初始化日志行数及 HTTP。按正常入口卸载 |
 | A08 沿用已卸载实例的数据 | Host 宣告 `dataInheritanceSupported`。从固定的 file 来源依次在同一 Host 安装 Probe 实例 X、A、B，使用三个新 ID 和不同的 `RUN_MARKER`。每次传入仅用于测试的 `API_SECRET`，将 `HOST_PORT` 设置为 VM 中的空闲端口。先正常安装并卸载 X，从卸载结果点 **Reinstall with retained data**，选择版本并确认沿用数据后安装 A。卸载 A 后查询 `GET /api/v1/hosts/{id}/retained-data?packageId=e2e-probe`，用另一个新 ID 直接提交 `inheritDataFrom` 为 X 的安装请求，再从 A 沿用数据安装 B | 卸载结果的链接带入原包与 Host。安装表单预选已验证可沿用的 X。A 和 B 安装成功且 `/` 返回 X 写入的 sentinel，各自的 `data/data/sentinel` 内容与 X 相同，直接来源部署下的 `data/` 已移走。A 卸载后，候选列表包括 A 且排除 X，显式选择 X 返回 `409 INHERIT_SOURCE_CLAIMED`，`detail` 指明 A | `A08/` 保存表单中的选择、安装和卸载的 Operation、候选列表、拒绝响应、三个 `deploymentId`、VM HTTP、sentinel 及目录检查。按正常入口卸载 B |
 
-A01/A03 的一次性容器变体在专用 Host 给运行中的测试项目添加一个已退出的 `docker compose run` 容器，以及一个不在包定义中的孤立容器。确认两者仍被 `docker compose ps --all` 列出，但不会改变应用的 `running/healthy`，也不会阻止 Stop 或 Start 的正常验证。保存项目容器清单、实例状态和重新启动后的 HTTP 结果，卸载前只移除本用例创建的额外容器。
+A01/A03 的一次性容器变体在专用 Host 给运行中的测试项目添加一个已退出的 `docker compose run` 容器，以及一个不在包定义中的孤立容器。确认两者仍被 `docker compose ps --all` 列出，但不会改变应用的 `running/healthy`，也不会阻止 Stop 或 Start 的正常验证。保存项目容器清单、实例状态和重新启动后的 HTTP 结果。卸载前只移除孤立容器，保留一次性容器交给卸载清理。
 
 A01 的长命令变体使用带 HTTP 健康检查的测试包，令多个已声明服务分别使用较长的普通命令参数，使 `docker compose ps --all --no-trunc --format json` 的输出超过 256 KiB。安装仍须到达 `succeeded` 并上报 `running/healthy`。核对项目服务、端口、发布服务的实际 HTTP 响应，并用实例终端目标接口核对运行服务的完整容器 ID。只记录原状态输出的字节数，不保存全量命令或标签。
 
 A02 的并发配置变体在 Web 保留一个草稿，另用 API 或另一标签页更新同一实例的配置并等待成功。确认旧表单显示已修改字段的当前值、保留草稿，且不能直接提交。选择 **Keep edits on revision …** 后不产生新 Operation；再次提交时使用新修订号，补丁不包含未编辑的字段。
+
+A05 的乱序变体在专用 VM 暂停 Agent，以本轮 Host 的 mTLS 身份领取新任务。打开 SSE，确认收到 `claimed` 且流仍打开。向 `/api/v1/agent/operations/{id}/events` 先发送 `applying`，再发送同代次且从未上报的 `pulling_images`、重复的 `applying`，最后发送 `checking_health`。四次均返回 `204`；中途 GET 保持 `applying`，最后前进至 `checking_health`；JSON 和 SSE 只出现一次 `applying`，不包含迟到的 `pulling_images`。恢复 Agent 接续该任务，确认同一条 SSE 收到终态后关闭。仅保存请求阶段、代次和响应，不保存 Host 私钥。
+
+A05 的已有回退变体先在旧 Server 上向已领取的操作发送 `applying`、`preparing`，确认当前为 `preparing`，但历史保留 `applying`。保留本轮私有状态目录及 CA，换用受验 Server。重发 `applying` 或首次上报 `pulling_images` 均应返回 `204`，操作及历史原样保留；首次上报 `checking_health` 才继续推进。恢复 Agent 完成同一个操作。
 
 A08 的并行认领变体在常规安装和定向重装各打开一份指向同一来源的表单，再由另一安装先认领。两份旧表单均应在 `409 INHERIT_SOURCE_CLAIMED` 后显示接替实例、刷新候选并保留输入。常规表单可以改选或清空选择，定向表单只接受原来源。
 
@@ -868,7 +872,7 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
 | F03 Docker 不可用 | 专用 VM 的 Docker 单元基线 active、Agent 在线。用 `vm sudo -n systemctl stop docker.service docker.socket`，等 Host 状态；提交新安装，再启动原来的 socket/Engine | heartbeat 继续更新，Host `online/not_ready`，`runtimeDetail=docker_unavailable`；稳定 NotReady 后新任务留在 `queued`。Engine 恢复后 Agent Ready、原任务成功并有真实 HTTP。停 Engine 时现有容器样本单独记录 | `F03/` 保存单元状态、runtimeDetail、队列、Container 与 HTTP。恢复两单元至初始状态，卸载临时实例 |
 | F04 端口占用与真实绑定冲突 | Whoami 持有 `$who_port`。在 Catalog 选 A 安装 Whoami，确认表单列出 `$who_port/tcp` 已被原实例占用；用另一实例 ID 和另一个 HOSTNAME 提交同一端口。停止原实例后重试。在 VM 新建本轮专用空目录 `$empty_dir`，运行 `python3 -m http.server "$free_port" --bind 127.0.0.1 --directory "$empty_dir"`，以第二实例 ID 安装到 `$free_port`。终态后结束该进程并对新实例点 **Start** | 两次提交都同步返回 `409 PORT_CONFLICT`，`detail` 指明原实例，不创建实例和 Operation，原实例停止期间端口仍保留。外部进程占用时 Operation `failed/PORT_CONFLICT`，清理后失败项目无容器，外部进程的响应不变。进程结束后新实例 Start 成功，GET 显示新的 HOSTNAME，旧失败 Operation 保留 | `F04/` 保存两次 409 响应、Engine 项目/端口、外部进程 PID 与两个 HTTP 标记。卸载第二实例，确认外部进程已退出，清理本轮空目录，再启动原实例 |
 | F05 HTTP 健康失败与配置回滚 | 固定 A 来源。在新端口以 `HEALTH_MODE=bad` 安装 Probe，验证 503。另在已运行 Probe 的配置页提交新标记、替换 Secret 和 `HEALTH_MODE=bad`。回滚后打开 **View operation** 查看失败原因，再返回同一实例点 **Continue editing failed configuration**，恢复 `HEALTH_MODE=ok` 后重新提交。最后给健康实例设置数据目录内 `fail-health` 标志，收到 503 后再提交一次 `HEALTH_MODE=bad` 的配置，终态后移除标志 | 初装 `failed/HEALTH_CHECK_FAILED`，`failure` 指明探测的服务、`http_probe_failed` 和日志摘要；Compose 清理后无容器、端口不通，保留声明数据。运行态 PATCH 失败后旧 revision/Release、实例响应和 `healthy` 恢复。继续编辑时保留新标记与失败的健康选项，Secret 输入为空。修正健康选项重试成功，修订号增加，HTTP 和原 sentinel 恢复。运行期标志导致 `observedState=running,health=unhealthy`，旧 Operation 仍 `succeeded`。标志存在时提交的配置以 `HEALTH_CHECK_FAILED` 失败而非 `ROLLBACK_FAILED`，原 revision 和运行中的容器恢复；清标志后健康恢复，此后无新 Operation | `F05/` 保存 503、终态、当前修订、容器/网络、回滚后 200 和 sentinel。清标志、卸载初装失败实例，保留主 Probe |
-| F06 Compose 失败、卸载重试 | 安装现成的 `e2e-fail-exec` 包，使用预置镜像和独立端口。另给一个可清理的已成功实例，暂将 journal `runtime.generation` 对应的 Compose 文件原子移动到同目录测试名，提交正常 DELETE。失败后还原文件，再发 DELETE | 缺少容器可执行文件触发 `failed/COMPOSE_FAILED`，清理项目容器与网络。故障卸载 `failed/COMPOSE_FAILED`，实例与历史仍可查，且原应用仍响应。还原后第二次使用新 Operation，`succeeded`，端口关闭、项目清理、历史保留。另一实例的项目下用 `docker compose run` 留下已退出的一次性容器时，DELETE 以 `failed/UNINSTALL_INCOMPLETE` 结束；删除该容器后再次 DELETE `succeeded` | `F06/` 保存诊断、两个卸载 ID 和前后 Engine/HTTP 状态。以退出 trap 还原准确的 recipe 路径，保存证据时略过配置文件内容。卸载失败安装实例 |
+| F06 Compose 失败、卸载重试 | 安装现成的 `e2e-fail-exec` 包，使用预置镜像和独立端口。另给一个可清理的已成功实例，暂将 journal `runtime.generation` 对应的 Compose 文件原子移动到同目录测试名，提交正常 DELETE。失败后还原文件，再发 DELETE | 缺少容器可执行文件触发 `failed/COMPOSE_FAILED`，清理项目容器与网络。故障卸载 `failed/COMPOSE_FAILED`，实例与历史仍可查，且原应用仍响应。还原后第二次使用新 Operation，`succeeded`，端口关闭、项目清理、历史保留 | `F06/` 保存诊断、两个卸载 ID 和前后 Engine/HTTP 状态。以退出 trap 还原准确的 recipe 路径，保存证据时略过配置文件内容。卸载失败安装实例 |
 | F07 已领取操作中断 | 主 Probe 的数据目录放 `slow-stop`，先清除旧 `stopping`。提交 Restart，在 VM 观察同一 `operationId` 的持久 `applying` 与新 `stopping` 标志，立即停本轮 Agent，再用原状态重启。另可在 `checking_health` 门槛做一次中断，用健康文件有界释放 | 命中 `applying` 时终态 `failed/RESTART_UNCERTAIN`，恢复不重新发 Compose restart；保留 Engine 的实际状态，检查后显式恢复。命中 `checking_health` 时重启 Agent 后接续验证，释放门槛后同一操作能成功，无重复 restart。未观察到指定阶段的运行缺少此场景的证据 | `F07/` 保存 journal 精简字段、同一 Operation ID、Engine 事件与 HTTP。删 `slow-stop`/`stopping`/`fail-health`，必要时按实际状态执行明确的新 Start/Restart，验证 200 |
 | F08 托管初始化失败与中断恢复 | 在新实例安装[托管启动测试包](#托管启动测试包)。`db` 运行后只创建 `db-ready`，等失败进入终态。在原实例创建 `allow-migration`，提交 Start，按下述门槛中断 Agent 后接续 | 安装 `failed`，`failure` 标明 `migrate`、`applying`、`exit_nonzero`、退出码 17，诊断包含 `fixture migration denied`。`setup` 为 `completed`，`migrate` 为 `failed`，`web` 未启动。恢复后同一 Start Operation 成功，`setup.log` 仍一行，`migrate.log` 共两行。成功的重试容器未因 Agent 中断重新启动，真实 HTTP 返回预期内容 | `F08/` 保存两条 Operation、失败诊断、门槛前后 Agent 和 Engine 状态、初始化计数及 HTTP。恢复测试 Agent 后按正常入口卸载，并在两项用例均完成后移除独立来源 |
 
@@ -890,7 +894,10 @@ print(json.dumps({
 
 - **F02 回执门槛**。停止 Probe，创建 `data/data/fail-health`，提交 Start。等 Engine 容器启动、HTTP 503 且指定 Operation 进入 `checking_health`，立即停止本轮 Server 并确认进程退出。移除标志以便在验证窗口内得到 200。等 `completed`、`hasResult=true` 且 `reported=false`，记录容器 ID/StartedAt，再停 Agent。依次启动原 Server 和原 Agent，验证补报前后 StartedAt 一致。断连阶段停止/启动操作要明确使用本轮 PID 和单元。
 - **F05 并发配置变体**。在打开失败草稿之前，用另一标签页成功应用新配置。确认 **Continue editing failed configuration** 仍恢复非敏感编辑，Secret 输入为空；使用 A02 的复核步骤时提交最新修订且保留另一页未被草稿修改的值。
+- **F05 无健康信号变体**。用无 HTTP 探测、无 Docker 健康检查的包，分别安装稳定运行的实例，以及在 `checking_health` 中从 Engine 首次进入运行态起不到一秒便以退出码 3 退出、随后持续崩溃重启的实例。第一条应 `succeeded` 并报告 `running/unknown`；第二条应 `failed/HEALTH_CHECK_FAILED`，诊断包含服务、`exit_nonzero`、退出码 3 和退出日志，且项目已清理。保存 Engine 的启动、退出与重启时间、注入时的操作阶段及终态。
 - **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<VM 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
+- **F06 残留容器变体**。在待卸载实例的项目中分别留一个已退出和一个仍运行的 `docker compose run` 容器，再发一次 DELETE，应 `succeeded`；复核两容器、项目网络和应用端口均已清理，声明数据仍在。另留一个非一次性的孤立容器时，DELETE 应 `failed/UNINSTALL_INCOMPLETE` 且不删除它；只删除本轮创建的孤立容器，再 DELETE 应成功。
+- **F06 自动删除冲突变体**。若无法稳定触发真实竞态，可在独占 VM 的 Agent 私有 `PATH` 中用临时 Docker 包装器，只对目标容器完整 ID 的首次 `container rm --force` 模拟 `removal of container <id> is already in progress`，其余调用交给真实 Docker。确认后续重试确实调用 Engine，且同一个 DELETE 成功，项目容器和网络均为空。将模拟冲突与自然出现的 Engine 错误分别取证。
 - **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
 - **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL "$agent_unit"` 中断本轮 Agent。确认原进程退出、迁移容器仍在运行，再用 `start_agent` 和原状态目录启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
 
@@ -1067,3 +1074,30 @@ A07、F08 和终端实例均 `202→succeeded` 卸载；项目容器和网络为
 | F06：剩余一次性容器 | 在 Whoami 实例的项目中用 `docker compose run --no-deps` 留下已退出的一次性容器，DELETE 52 秒后 `failed/UNINSTALL_INCOMPLETE`。删除该容器后再次 DELETE `succeeded`，项目无容器，端口关闭。 |
 
 未声明 HTTP 探测和 Docker 健康检查、启动即退出的普通包，安装在容器首次进入运行态时就 `succeeded`。本轮未在 Colima 或 systemd 拓扑上复核，也未复测托管启动和终端。测试实例、容器和 Server 状态已清理。
+
+### 2026-12-12 Colima 卸载、启动稳定性与事件顺序复核
+
+基于 `9d8c82e60d8ca5b3f41b1047665d97dd3a1fca08` 的未提交工作区。macOS Server 和 systemd 启动的 Linux Agent 使用专用 Colima 0.10.3 profile `dye16d5c`（VZ、Ubuntu 24.04.4 aarch64、Docker Engine 29.5.2、已校验的系统级 Compose 2.39.4），经 HTTPS 和 mTLS 通信。按改动复跑普通安装、项目卸载和事件流的 API/Engine 变体，未重跑浏览器交互或全表用例。A01、A05、A06 和 F06 的快照包含相同的卸载和事件实现；F05 用加入启动时间判定后的工作区重建 Agent。上表的最近通过提交和评估基点不变。证据见 `var/e2e/20261211235139-e16d5c/evidence/`。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| A01 普通安装 | 内置 Whoami 安装 `202→succeeded`，实例 `running/healthy`，VM 回环 HTTP `200`。见 `A01/`。 |
+| A05 乱序事件 | 暂停 Agent，以本轮 mTLS 身份领取 Restart，返回 `200`。先报 `checking_health`，再报从未收到的 `applying`、`preparing`，最后重复 `checking_health`。四次均返回 `204`，每次 GET 都保持 `checking_health`。Agent 恢复后同一任务成功；在终态后订阅，JSON 和 SSE 仅含 `queued → claimed → checking_health → succeeded`，SSE 正常结束。未验证进行中订阅跨越终态的关闭行为。见 `A05/`。 |
+| A06/F06 一次性容器清理与数据保留 | 同一项目含两个 `oneoff=True` 容器，一个已退出、一个仍运行。基线 DELETE 为 `failed/UNINSTALL_INCOMPLETE`；修复后首次 DELETE `202→succeeded`，项目容器和网络列表为空，VM 回环 `HTTP 000` / `curl exit 7`，原目录和 `sentinel-e16d5c` 保留。见 `A06_HEAD/`、`A06/`。 |
+| F06 卸载失败与重试 | 无可执行文件触发 `COMPOSE_FAILED` 且失败项目已清理。移走 recipe 后 DELETE 为 `failed/COMPOSE_FAILED`，原应用仍返回 `200`；还原后新的 DELETE 成功。另一个项目留有 `oneoff=False` 孤立容器时，首次 DELETE 为 `UNINSTALL_INCOMPLETE`，同一孤立容器仍在运行；只移除该夹具再 DELETE 成功，容器与网络列表均为空。见 `F06/`、`F06_ORPHAN/`。 |
+| F05 无健康信号 | 稳定夹具安装 `succeeded`，实例 `running/unknown`。使用相同 `unless-stopped` 崩溃夹具时，基线和只比较两次运行状态的实现均误判 `succeeded`。最终实现下，容器初次运行约 0.835 秒后以退出码 3 退出并重启，安装约 51 秒后 `failed/HEALTH_CHECK_FAILED`，诊断含 `web / checking_health / exit_nonzero`、退出码 3 和退出日志。失败项目的容器、网络均已清理。见 `F05/`、`F05_BASELINE/`、`F05_RUNNING_SAMPLES/`。 |
+
+本轮专用 Server、Colima profile 和私有状态已清理，仅保留脱敏证据；原默认 Docker context 未改变。
+
+### 2026-12-12 Colima 审查修复复核
+
+基于 `9d8c82e60d8ca5b3f41b1047665d97dd3a1fca08` 的审查后未提交工作区。以专用 Colima 0.10.3 profile `dyf67f8`（VZ、Ubuntu 24.04.4 aarch64、Docker Engine 29.5.2、已校验的系统级 Compose 2.39.4）和真实 HTTPS、Agent mTLS 复跑本轮影响的 API/Engine 变体，断言脚本退出 `0`。F05 只补充 Go 回归测试，未再做 Colima 复跑；未验证浏览器交互或全表用例。最近通过提交和评估基点不变。证据见 `var/e2e/20261211235754-1bbda7/evidence/`。
+
+| 用例变体 | 实测证据 |
+| --- | --- |
+| A05 新任务的乱序和 SSE | SSE 打开时任务仍为 `claimed`。依次上报 `applying`、未见的 `pulling_images`、重复的 `applying` 和 `checking_health`，均返回 `204`；GET 在合法推进前保持 `applying`。JSON 和同一条 SSE 均只记录一次 `applying`，且没有 `pulling_images`。Agent 恢复后，同一流收到 `succeeded` 并正常退出 `0`。见 `fresh-final/`。 |
+| A05 已有回退的任务 | 基线 Server 接到 `applying → preparing` 后，当前阶段回到 `preparing`，历史仍含 `applying`。复用同一 SQLite、CA 和 Host 身份切到受验版本后，上报未见的 `pulling_images`、重复的 `applying` 和 `preparing` 均返回 `204`；GET 和历史不变。上报新的 `checking_health` 后才前进，恢复真实 Agent 后同一安装成功。见 `legacy-head/`、`legacy-final/`。 |
+| A06/F06 常规卸载与重试 | 一次 DELETE `202→succeeded` 删除运行中和已退出的一次性容器。容器和网络列表为空，VM 回环为 `HTTP 000` / `curl exit 7`，声明数据保留。缺少可执行文件和缺少 recipe 各得到 `COMPOSE_FAILED`；recipe 恢复后新 DELETE 成功。非一次性的孤立容器在 `UNINSTALL_INCOMPLETE` 后仍运行，只移除该夹具再 DELETE 成功。见 `A06/`、`F06/`、`F06_ORPHAN/`。 |
+| F06 自动删除冲突注入 | 对真实 `docker compose run --rm` 的容器，在 Agent 的 CLI 边界注入一次 `removal … is already in progress`；同一完整 ID 第二次交给真实 Docker，退出 `0`。原 DELETE 成功，容器、网络与端口已清理，声明数据保留。未捕获自然出现的 Engine 冲突。见 `F06_CONFLICT/`。 |
+
+本轮专用 VM、Server 与私有状态已清理，只保留脱敏证据；原默认 Docker context 未改变。

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"net/http"
 	"testing"
 
@@ -87,11 +88,54 @@ func TestReplayedAndLateOperationEventsLeaveOperationUnchanged(t *testing.T) {
 
 	report("preparing")
 	report("applying")
-	if op := f.storedOperation(task.OperationID); op.Phase != "applying" {
+	op := extract[model.Operation](t, f.request(f.client, true, http.MethodGet, "/operations/"+task.OperationID, nil, "", http.StatusOK))
+	if op.Phase != "applying" {
 		t.Fatalf("phase = %q, want applying", op.Phase)
 	}
+	ignored("applying")
 	ignored("preparing")
+	ignored("pulling_images")
 	result := model.TaskResult{Generation: task.Deployment.Generation, Success: true}
 	f.request(agent, false, http.MethodPost, base+"/complete", result, "", http.StatusNoContent)
 	ignored("checking_health")
+}
+
+func TestOperationEventsRespectProgressRecordedBeforeARewind(t *testing.T) {
+	f := newFixture(t)
+	hostID, cert := f.enroll("Host")
+	agent := f.tlsClient(cert)
+	input := installRequest{AppID: "whoami", InstanceID: "test-app", HostID: hostID, Config: map[string]any{"API_TOKEN": "test-value"}}
+	f.request(f.client, true, http.MethodPost, "/instances", input, "", http.StatusAccepted)
+	task := extract[model.Task](t, f.request(agent, false, http.MethodGet, nextOperation, nil, "", http.StatusOK))
+	report := func(phase string) {
+		t.Helper()
+		event := model.OperationEvent{Generation: task.Deployment.Generation, Phase: phase}
+		f.request(agent, false, http.MethodPost, "/agent/operations/"+task.OperationID+"/events", event, "", http.StatusNoContent)
+	}
+
+	report("applying")
+	// An earlier server recorded the late preparing event and rewound the active operation.
+	op := f.storedOperation(task.OperationID)
+	op.Phase = "preparing"
+	if err := f.server.store.transaction(t.Context(), func(tx *sql.Tx) error {
+		return persistOperation(tx, op, "Preparing deployment files.")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, phase := range []string{"pulling_images", "applying"} {
+		before := f.operationRecord(task.OperationID)
+		report(phase)
+		if after := f.operationRecord(task.OperationID); after != before {
+			t.Errorf("%s event changed the operation:\n%s\nwant:\n%s", phase, after, before)
+		}
+	}
+	report("checking_health")
+	if op := f.storedOperation(task.OperationID); op.Phase != "checking_health" {
+		t.Fatalf("phase = %q, want checking_health", op.Phase)
+	}
+	events := extract[[]model.OperationEvent](t, f.request(f.client, true, http.MethodGet, "/operations/"+task.OperationID+"/events", nil, "", http.StatusOK))
+	if last := events[len(events)-1]; last.Phase != "checking_health" || last.Generation != task.Deployment.Generation {
+		t.Fatalf("event = %+v, want checking_health for generation %d", last, task.Deployment.Generation)
+	}
 }
