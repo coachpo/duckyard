@@ -18,7 +18,7 @@ type AppFilter = (typeof appStates)[number][0]
 const runtimeHints: Record<string, string> = {
   docker_unavailable: 'The agent cannot reach Docker Engine.',
   compose_unavailable: 'Docker Compose is unavailable on this host.',
-  compose_version_unsupported: 'This host requires Docker Compose v2.',
+  compose_version_unsupported: 'This host requires Docker Compose v2 or v5.',
 }
 
 function hostName(host: Host, hosts: Host[]) {
