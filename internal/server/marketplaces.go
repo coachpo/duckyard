@@ -23,8 +23,9 @@ var builtinSource = packageSource{ID: "builtin", Name: "Built-in"}
 
 type marketplace struct {
 	packageSource
-	SyncedAt  time.Time `json:"syncedAt"`
-	SyncError string    `json:"syncError,omitempty"`
+	SyncedAt     time.Time `json:"syncedAt"`
+	SyncError    string    `json:"syncError,omitempty"`
+	SyncRevision int64     `json:"syncRevision"`
 }
 
 func (s *Server) listMarketplaces(w http.ResponseWriter, r *http.Request) error {
@@ -83,6 +84,9 @@ func (s *Server) syncMarketplace(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	snapshot, syncErr := apppackage.FetchMarketplace(r.Context(), m.RepositoryURL, m.Ref, s.marketplaceGitConfig)
+	// Syncs are serialized per source. Unlike syncedAt, the revision also
+	// orders failures that leave the same successful snapshot in place.
+	m.SyncRevision++
 	if syncErr != nil {
 		m.SyncError = syncErr.Error()
 	} else {
@@ -105,7 +109,14 @@ func (s *Server) syncMarketplace(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if syncErr != nil {
-		return issue(422, "MARKETPLACE_SYNC_FAILED", m.SyncError)
+		problem := struct {
+			*apiError
+			Marketplace marketplace `json:"marketplace"`
+		}{issue(422, "MARKETPLACE_SYNC_FAILED", m.SyncError), m}
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(problem.Status)
+		_, _ = w.Write(encode(problem))
+		return nil
 	}
 	reply(w, 200, m)
 	return nil

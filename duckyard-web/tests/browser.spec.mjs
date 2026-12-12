@@ -1719,10 +1719,14 @@ browserTest('a failed copy replaces earlier enrollment token success feedback', 
   assert.equal(await copied.count(), 0)
 })
 
+function syncProblem(marketplace) {
+  return { status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: marketplace.syncError, marketplace } }
+}
+
 browserTest('Marketplaces add, sync and remove packages and install the selected source', async ({ page, open, handlers }) => {
   const primary = {
     id: 'mkt_primary', name: 'Duckyard Apps', repositoryUrl: 'file:///fixtures/primary', commit: 'a'.repeat(40),
-    syncedAt: '2026-11-25T10:00:00Z',
+    syncedAt: '2026-11-25T10:00:00Z', syncRevision: 0,
   }
   const secondary = { ...primary, id: 'mkt_secondary', repositoryUrl: 'git@git.example.invalid:fixtures/secondary.git', ref: 'release' }
   let sources = [primary]
@@ -1736,8 +1740,9 @@ browserTest('Marketplaces add, sync and remove packages and install the selected
   })
   handlers.set('POST /marketplaces/mkt_secondary/sync', (route) => {
     const syncError = 'package packages/bark: compose.yaml: invalid image'
-    sources = [primary, { ...secondary, syncError }]
-    return route.fulfill({ status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: syncError } })
+    const failed = { ...secondary, syncRevision: 1, syncError }
+    sources = [primary, failed]
+    return route.fulfill(syncProblem(failed))
   })
   handlers.set('DELETE /marketplaces/mkt_secondary', (route) => {
     sources = [primary]
@@ -2429,12 +2434,69 @@ browserTest('installing on a host that cannot move data mentions reuse only when
   assert.equal(await install.getByRole('button', { name: 'Install application' }).isEnabled(), true)
 })
 
+for (const newerList of [true, false]) browserTest(`Marketplace failures on one snapshot keep the latest diagnosis from the ${newerList ? 'list' : 'reply'}`, async ({ page, open, handlers }) => {
+  const source = {
+    id: 'm', name: 'Records', repositoryUrl: 'file:///fixtures/records',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncRevision: 0,
+  }
+  const other = { ...source, id: 'other', name: 'Other', repositoryUrl: 'file:///fixtures/other' }
+  const earlier = { ...source, syncRevision: 1, syncError: 'Invalid package.' }
+  const latest = { ...source, syncRevision: 2, syncError: 'Missing ref.' }
+  const release = deferred()
+  let reads = 0
+  handlers.set('GET /marketplaces', (route) => {
+    if (++reads === 1) return route.fulfill({ json: [source, other] })
+    if (reads === 2) return route.fulfill({ json: [newerList ? latest : earlier, { ...other, name: 'Refreshed', syncRevision: 2 }] })
+    return route.fulfill({ status: 503, json: { detail: 'Refresh unavailable.' } })
+  })
+  handlers.set('POST /marketplaces/m/sync', async (route) => {
+    await release.promise
+    return route.fulfill(syncProblem(newerList ? earlier : latest))
+  })
+  handlers.set('POST /marketplaces/other/sync', (route) => route.fulfill({ json: { ...other, syncRevision: 1 } }))
+
+  await open('catalog/marketplaces')
+  await page.getByRole('button', { name: /^Sync Records / }).click()
+  try {
+    await page.getByRole('button', { name: /^Syncing Records / }).waitFor()
+    await page.getByRole('button', { name: /^Sync Other / }).click()
+    await page.getByRole('heading', { name: 'Refreshed' }).waitFor()
+  } finally {
+    release.resolve()
+  }
+  await page.getByText('Refresh unavailable.').waitFor()
+  const row = page.getByRole('listitem').filter({ hasText: source.repositoryUrl })
+  assert.equal(await row.getByRole('alert').innerText(), latest.syncError)
+  assert.equal(await row.getByText(source.commit.slice(0, 12), { exact: true }).count(), 1)
+})
+
+browserTest('a failed Marketplace sync reports the retained snapshot even when the page missed a successful sync', async ({ page, open, handlers }) => {
+  const source = {
+    id: 'm', name: 'Records', repositoryUrl: 'file:///fixtures/records',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncRevision: 0,
+  }
+  const retained = {
+    ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z', syncRevision: 2, syncError: 'Missing ref.',
+  }
+  let reads = 0
+  handlers.set('GET /marketplaces', (route) => ++reads === 1
+    ? route.fulfill({ json: [source] })
+    : route.fulfill({ status: 503, json: { detail: 'Refresh unavailable.' } }))
+  handlers.set('POST /marketplaces/m/sync', (route) => route.fulfill(syncProblem(retained)))
+  await open('catalog/marketplaces')
+  await page.getByRole('button', { name: /^Sync Records / }).click()
+  await page.getByText('Refresh unavailable.').waitFor()
+  assert.equal(await page.getByRole('listitem').getByRole('alert').innerText(), retained.syncError)
+  assert.equal(await page.getByText(retained.commit.slice(0, 12), { exact: true }).count(), 1)
+  assert.equal(await page.getByText(source.commit.slice(0, 12), { exact: true }).count(), 0)
+})
+
 browserTest('Marketplaces keep confirmed changes when the following list refresh fails', async ({ page, open, handlers }) => {
   const source = {
     id: 'mkt_main', name: 'Main', repositoryUrl: 'file:///fixtures/main',
-    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncRevision: 0,
   }
-  const updated = { ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z' }
+  const updated = { ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z', syncRevision: 1 }
   let reads = 0
   let denyRemoval = true
   handlers.set('GET /marketplaces', (route) => {
@@ -2465,9 +2527,8 @@ browserTest('Marketplaces keep confirmed changes when the following list refresh
   await page.getByText('Read 3 failed.').waitFor()
   const newCommit = row.getByText(updated.commit.slice(0, 12), { exact: true })
   await newCommit.waitFor()
-  handlers.set('POST /marketplaces/mkt_main/sync', (route) => route.fulfill({
-    status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: 'Invalid package.' },
-  }))
+  handlers.set('POST /marketplaces/mkt_main/sync', (route) =>
+    route.fulfill(syncProblem({ ...updated, syncRevision: 2, syncError: 'Invalid package.' })))
   await sync.click()
   await page.getByText('Read 4 failed.').waitFor()
   await row.getByText('Invalid package.').waitFor()
@@ -2489,8 +2550,12 @@ browserTest('Marketplaces keep confirmed changes when the following list refresh
 })
 
 for (const success of [true, false]) browserTest(`a late error on the previous snapshot cannot hide a ${success ? 'successful' : 'failed'} Marketplace retry`, async ({ page, open, handlers }) => {
-  const original = { id: 'm', name: 'Example', repositoryUrl: 'file:///example', commit: 'a'.repeat(40), syncedAt: '2026-01-01T10:00:00Z' }
-  const updated = { ...original, commit: 'b'.repeat(40), syncedAt: '2026-01-01T11:00:00Z' }
+  const original = {
+    id: 'm', name: 'Example', repositoryUrl: 'file:///example',
+    commit: 'a'.repeat(40), syncedAt: '2026-01-01T10:00:00Z', syncRevision: 0,
+  }
+  const previous = { ...original, syncRevision: 1, syncError: 'Old error.' }
+  const updated = { ...original, commit: 'b'.repeat(40), syncedAt: '2026-01-01T11:00:00Z', syncRevision: 2 }
   const retry = deferred(), oldList = deferred(), requested = deferred()
   let reads = 0, writes = 0
   handlers.set('GET /marketplaces', async (route) => {
@@ -2498,12 +2563,12 @@ for (const success of [true, false]) browserTest(`a late error on the previous s
     if (reads > 2) return route.fulfill({ status: 503, json: { detail: 'Refresh unavailable.' } })
     requested.resolve()
     await oldList.promise
-    return route.fulfill({ json: [{ ...original, syncError: 'Old error.' }, { ...original, id: 'm2', name: 'Second source', commit: 'd'.repeat(40) }] })
+    return route.fulfill({ json: [previous, { ...original, id: 'm2', name: 'Second source', commit: 'd'.repeat(40) }] })
   })
   handlers.set('POST /marketplaces/m/sync', async (route) => {
-    if (++writes === 1) return route.fulfill({ status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: 'Old error.' } })
+    if (++writes === 1) return route.fulfill(syncProblem(previous))
     await retry.promise
-    if (!success) return route.fulfill({ status: 422, json: { code: 'MARKETPLACE_SYNC_FAILED', detail: 'New error.' } })
+    if (!success) return route.fulfill(syncProblem({ ...original, syncRevision: 2, syncError: 'New error.' }))
     return route.fulfill({ json: updated })
   })
   await open('catalog/marketplaces')
@@ -2529,24 +2594,27 @@ for (const success of [true, false]) browserTest(`a late error on the previous s
 for (const newerList of [true, false]) browserTest(`a delayed Marketplace sync keeps the newest snapshot from the ${newerList ? 'list' : 'reply'}`, async ({ page, open, handlers }) => {
   const source = {
     id: 'mkt_old', name: 'Records', repositoryUrl: 'file:///fixtures/records',
-    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncRevision: 0,
   }
   const other = { ...source, id: 'mkt_other', name: 'Other', repositoryUrl: 'file:///fixtures/other' }
-  const updated = { ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z' }
-  const latest = { ...source, commit: 'c'.repeat(40), syncedAt: newerList ? '2026-11-25T12:00:00Z' : '2026-11-25T11:00:00.000000001Z' }
+  const updated = { ...source, commit: 'b'.repeat(40), syncedAt: '2026-11-25T11:00:00Z', syncRevision: 1 }
+  const latest = {
+    ...source, commit: 'c'.repeat(40), syncRevision: 2,
+    syncedAt: newerList ? '2026-11-25T12:00:00Z' : '2026-11-25T11:00:00.000000001Z',
+  }
   const listed = newerList ? latest : updated
   const release = deferred()
   let reads = 0
   handlers.set('GET /marketplaces', (route) => {
     reads++
     if (reads > 2) return route.fulfill({ status: 503, json: { detail: 'Refresh failed.' } })
-    return route.fulfill({ json: [reads === 1 ? source : listed, other] })
+    return route.fulfill({ json: reads === 1 ? [source, other] : [listed, { ...other, syncRevision: 1 }] })
   })
   handlers.set('POST /marketplaces/mkt_old/sync', async (route) => {
     await release.promise
     return route.fulfill({ json: newerList ? updated : latest })
   })
-  handlers.set('POST /marketplaces/mkt_other/sync', (route) => route.fulfill({ json: other }))
+  handlers.set('POST /marketplaces/mkt_other/sync', (route) => route.fulfill({ json: { ...other, syncRevision: 1 } }))
   await open('catalog/marketplaces')
   await page.getByRole('button', { name: /^Sync Records / }).click()
   const current = page.getByText(latest.commit.slice(0, 12), { exact: true })
@@ -2566,12 +2634,12 @@ browserTest('Marketplaces preserve keyboard focus and report the current sync re
   const oldError = 'Previous sync error'
   const source = {
     id: 'mkt_main', name: 'Duckyard Apps', repositoryUrl: 'file:///fixtures/shared', ref: 'refs/heads/main',
-    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncError: oldError,
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncError: oldError, syncRevision: 1,
   }
   const other = { ...source, id: 'mkt_tag', ref: 'refs/tags/main', syncError: undefined }
   const finishSync = deferred()
   const releaseRefresh = deferred()
-  const updated = { ...source, syncedAt: '2026-11-25T10:01:00Z', commit: 'b'.repeat(40), syncError: undefined }
+  const updated = { ...source, syncedAt: '2026-11-25T10:01:00Z', commit: 'b'.repeat(40), syncError: undefined, syncRevision: 2 }
   let syncing = false
   handlers.set('GET /marketplaces', async (route) => {
     if (syncing) await releaseRefresh.promise
@@ -2616,21 +2684,22 @@ browserTest('Marketplaces preserve keyboard focus and report the current sync re
   assert.equal(fits, true, 'The page heading must fit without splitting its word at 320px')
 })
 
-browserTest('Marketplaces show a persisted sync error after a concurrent attempt finishes', async ({ page, open, handlers }) => {
+for (const repeated of [false, true]) browserTest(`Marketplaces show a ${repeated ? 'repeated' : 'persisted'} sync error after a concurrent attempt finishes`, async ({ page, open, handlers }) => {
   const main = {
     id: 'mkt_main', name: 'Main', repositoryUrl: 'file:///fixtures/main',
-    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z',
+    commit: 'a'.repeat(40), syncedAt: '2026-11-25T10:00:00Z', syncRevision: 0,
   }
-  const other = { ...main, id: 'mkt_other', name: 'Other', repositoryUrl: 'file:///fixtures/other' }
+  let other = { ...main, id: 'mkt_other', name: 'Other', repositoryUrl: 'file:///fixtures/other' }
   const conflict = 'This Marketplace is already syncing.'
   const failedSync = 'The repository does not have the requested ref.'
-  let storedMain = main
+  let storedMain = repeated ? { ...main, syncRevision: 1, syncError: failedSync } : main
   handlers.set('GET /marketplaces', (route) => route.fulfill({ json: [storedMain, other] }))
   handlers.set('POST /marketplaces/mkt_main/sync', (route) => route.fulfill({
     status: 409, json: { code: 'MARKETPLACE_SYNC_IN_PROGRESS', detail: conflict },
   }))
   handlers.set('POST /marketplaces/mkt_other/sync', (route) => {
-    storedMain = { ...main, syncError: failedSync }
+    storedMain = { ...main, syncRevision: storedMain.syncRevision + 1, syncError: failedSync }
+    other = { ...other, syncRevision: 1 }
     return route.fulfill({ json: other })
   })
   await open('catalog/marketplaces')

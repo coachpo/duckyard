@@ -12,6 +12,8 @@ Catalog 汇合内置包和各 Git 来源的包。查询详情和安装均按来�
 
 添加来源时可指定 ref，短分支名或标签名会保存为完整 ref。URL 不合法返回 `422 INVALID_REPOSITORY_URL`；拉取或校验失败返回 `422 MARKETPLACE_IMPORT_FAILED`，均不注册来源。
 
-同一来源正在同步时，再次同步返回 `409 MARKETPLACE_SYNC_IN_PROGRESS`。同步只在整份快照通过验证后替换原包。`422 MARKETPLACE_SYNC_FAILED` 的 `detail` 说明原因；来源列表可查最近的同步错误，`commit` 和 `syncedAt` 保持为上次成功值。
+来源列表和添加响应中的 `syncRevision` 是该来源的同步修订号，初始为 0。每次保存同步结果（成功或失败）时加 1。同一来源正在同步时，再次同步返回 `409 MARKETPLACE_SYNC_IN_PROGRESS`，不改变修订号。
+
+同步只在整份快照通过验证后替换原包。成功时返回更新后的来源并清除 `syncError`。失败时，`422 MARKETPLACE_SYNC_FAILED` 的 `detail` 说明原因，`marketplace` 返回本次保存的来源，包含 `syncRevision` 和 `syncError`；`commit` 和 `syncedAt` 保持为上次成功值。列表与同步响应乱序到达时，对同一来源 ID 保留修订号较大的结果，不能用上次成功时间判断两次失败的先后。
 
 移除来源只影响 Catalog 中可安装的包。已提交的安装和后续实例操作使用 Release 中保存的包。[包的发布与校验](../app-package.md#发布到-git-marketplace)

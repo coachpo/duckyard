@@ -14,6 +14,7 @@ export interface Marketplace extends PackageSource {
   commit: string
   syncedAt: string
   syncError?: string
+  syncRevision: number
 }
 
 export interface AppPackage {
@@ -165,7 +166,7 @@ export interface Enrollment {
 }
 
 export class APIError extends Error {
-  constructor(readonly status: number, readonly code: string | undefined, message: string) {
+  constructor(readonly status: number, readonly code: string | undefined, message: string, readonly marketplace?: Marketplace) {
     super(message)
     this.name = 'APIError'
   }
@@ -188,13 +189,15 @@ export async function api<T>(path: string, options: RequestInit = {}, decode?: R
   })
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => undefined)
-    const problem: { code?: string; detail?: string; title?: string } = body && typeof body === 'object' ? body : {}
+    const problem: { code?: string; detail?: string; title?: string; marketplace?: Marketplace } =
+      body && typeof body === 'object' ? body : {}
     if (response.status === 401 && path !== '/session'
       && requestSession === sessionRevision && !options.signal?.aborted) {
       window.dispatchEvent(new Event('duckyard:sign-in-required'))
     }
     // A proxy's own error page carries no problem details, and HTTP/2 has no status text.
-    throw new APIError(response.status, problem.code, problem.detail || problem.title || `The request failed with HTTP ${response.status}.`)
+    const message = problem.detail || problem.title || `The request failed with HTTP ${response.status}.`
+    throw new APIError(response.status, problem.code, message, problem.marketplace)
   }
   // A reply to a request sent with the previous session cannot invalidate a new sign-in.
   if (path === '/session' && options.method === 'POST') sessionRevision++

@@ -8,8 +8,8 @@ export function sourceLabel(source: PackageSource) {
   return [source.name, source.repositoryUrl, source.ref, source.commit?.slice(0, 12)].filter(Boolean).join(' · ')
 }
 
-function sameSnapshot(a: Marketplace, b: Marketplace) {
-  return a.id === b.id && a.syncedAt === b.syncedAt && a.commit === b.commit
+function sameSync(a: Marketplace, b: Marketplace) {
+  return a.id === b.id && a.syncRevision === b.syncRevision
 }
 
 export function MarketplacesPage() {
@@ -18,22 +18,17 @@ export function MarketplacesPage() {
   const [synced, announce] = useState<Marketplace>()
   const addButton = useRef<HTMLButtonElement>(null)
 
-  function onSync(before: Marketplace, updated?: Marketplace) {
+  function onSync(updated?: Marketplace) {
     if (!updated) return query.retry()
-    // Server timestamps are UTC RFC3339Nano. Drop the trailing Z so that
-    // fractional seconds sort correctly without losing sub-ms precision.
-    query.refreshAfterWrite((items = []) => items.map((item) => {
-      if (item.id !== before.id) return item
-      if (updated.syncError) return sameSnapshot(item, before) ? updated : item
-      return item.syncedAt.slice(0, -1) < updated.syncedAt.slice(0, -1) ? updated : item
-    }))
+    query.refreshAfterWrite((items = []) => items.map((item) =>
+      item.id === updated.id && item.syncRevision < updated.syncRevision ? updated : item))
     if (!updated.syncError) announce(updated)
   }
 
   return <>
     <Header heading="Marketplaces" back={['#/catalog', 'Catalog']}
       action={<button ref={addButton} type="button" className="button primary marketplace-add" onClick={() => setAdding(true)}><Plus size={17} /> Add Marketplace</button>} />
-    <p className="sr-only" role="status">{synced && query.data?.some((item) => sameSnapshot(item, synced) && !item.syncError) &&
+    <p className="sr-only" role="status">{synced && query.data?.some((item) => sameSync(item, synced) && !item.syncError) &&
       `Marketplace synced. ${sourceLabel(synced)}.`}</p>
     {query.error && <Notice retry={query.retry}>{query.error}</Notice>}
     {!query.data && !query.error && <Loading label="Loading marketplaces…" />}
@@ -96,7 +91,7 @@ function AddMarketplace({ onClose, onAdd }: { onClose: () => void; onAdd: (sourc
 
 function MarketplaceRow({ source, onSyncStart, onSync, onRemove }: {
   source: Marketplace; onSyncStart: () => void
-  onSync: (before: Marketplace, updated?: Marketplace) => void; onRemove: () => void
+  onSync: (updated?: Marketplace) => void; onRemove: () => void
 }) {
   const path = `/marketplaces/${key(source.id)}`
   const [removing, setRemoving] = useState(false)
@@ -110,14 +105,14 @@ function MarketplaceRow({ source, onSyncStart, onSync, onRemove }: {
     try {
       const updated = await write<Marketplace>(`${path}/sync`, 'POST')
       setSyncFailure(undefined)
-      onSync(source, updated)
+      onSync(updated)
     } catch (failure) {
-      if (failure instanceof APIError && failure.code === 'MARKETPLACE_SYNC_FAILED') {
+      if (failure instanceof APIError && failure.code === 'MARKETPLACE_SYNC_FAILED' && failure.marketplace?.id === source.id) {
         setSyncFailure(undefined)
-        onSync(source, { ...source, syncError: failure.message })
+        onSync(failure.marketplace)
       } else {
         setSyncFailure({ basedOn: source, error: failure instanceof Error ? failure.message : 'The Marketplace could not be synced.' })
-        onSync(source)
+        onSync()
       }
     } finally {
       setWorking(false)
@@ -139,7 +134,7 @@ function MarketplaceRow({ source, onSyncStart, onSync, onRemove }: {
   }
 
   const syncing = working && !removing
-  const syncError = !working && (syncFailure && sameSnapshot(syncFailure.basedOn, source) &&
+  const syncError = !working && (syncFailure && sameSync(syncFailure.basedOn, source) &&
     syncFailure.basedOn.syncError === source.syncError ? syncFailure.error : source.syncError)
   const label = sourceLabel(source)
   return <li className="package-row marketplace-row">

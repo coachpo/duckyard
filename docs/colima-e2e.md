@@ -772,6 +772,7 @@ M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 
 
 - **M01/M05 校验变体。** 在独立夹具中分别使用同时含 `Packages` 和 `packages` 的索引，以及仅当目标端口变量与已发布的同协议端口冲突时才能匹配探测的包。工作区 `validate --json` 应退出 1 并指明问题位置；同步相同内容时保留上一份可用快照。
 - **M02/M05/M06 列表重读变体。** 仅对写入成功后紧接的来源列表 GET 注入 503。确认新增来源仍可见、同步保留已确认的 commit、移除的来源不再可操作。解除注入并点 **Retry**，核对列表与 Server 一致。另记录故障注入，不能将模拟的 503 记成 Git 故障。
+- **M05 同步回执乱序。** 在同一成功快照上依次制造两次原因不同的失败。仅延迟第一次 422 到达浏览器的时间，等另一页面完成第二次同步，在原页面同步另一来源以重读列表，再放行第一次 422，并对紧接的列表 GET 注入 503。另测先读到第一次失败再收到第二次 422 的顺序。两种情况下都应显示较大 `syncRevision` 对应的错误，保留上次成功的 commit。记录两份回执、列表和故障注入；解除注入后核对 **Retry** 结果。
 - **M02–M04 Gitlink 变体。** 在本轮夹具的不同 ref 中，分别用 `git update-index --add --replace --cacheinfo "160000,$test_oid,$gitlink_path"` 把根索引、包文件或其祖先目录替换为指向测试 commit 的 Gitlink。提交已暂存的索引，不重新 `git add`。把测试 ref 更新到本轮 `$fixture/market.git`，若走 SSH 则同步更新 VM 中的 `ssh-market.git` 副本。用 `git ls-tree` 确认相应副本中的模式 `160000`。导入时，根索引和包文件应报告不是普通文件，祖先则应报告该路径不是目录；均为 `422 MARKETPLACE_IMPORT_FAILED`，无新来源。
 - **M03 缺失凭据变体。** 保持同一个 HTTPS 源和 CA，在独立测试 Server 配置中不设置 helper，再添加相同 ref。确认 TLS 成功、源在无 Authorization 时返回 `401`，Duckyard 返回 `422 MARKETPLACE_IMPORT_FAILED` 及 Git 鉴权诊断，不注册来源。错误凭据变体应在挑战后向源发送 Authorization、仍返回 `401`；取证只记录凭据有无及校验结果，不记录值。
 

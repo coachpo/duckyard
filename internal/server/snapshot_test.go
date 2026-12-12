@@ -53,6 +53,65 @@ esac
 	return extract[marketplace](t, f.request(f.client, true, "POST", "/marketplaces", input, "", 201))
 }
 
+func TestSyncReceiptsOrderFailuresOnTheSameSnapshot(t *testing.T) {
+	f := newFixture(t)
+	source := addFixtureMarketplace(t, f)
+	path := "/marketplaces/" + source.ID + "/sync"
+	index := filepath.Join(f.config.CatalogDir, "marketplace.yaml")
+	list := func() marketplace {
+		t.Helper()
+		items := extract[[]marketplace](t, f.request(f.client, true, "GET", "/marketplaces", nil, "", 200))
+		if len(items) != 1 {
+			t.Fatalf("got %d marketplaces, want 1", len(items))
+		}
+		return items[0]
+	}
+	if source.SyncRevision != 0 || list() != source {
+		t.Fatal("new source and list disagree on the initial sync state")
+	}
+	fail := func(indexBody string, revision int64) marketplace {
+		t.Helper()
+		writeFixture(t, index, []byte(indexBody))
+		problem := extract[struct {
+			apiError
+			Marketplace marketplace `json:"marketplace"`
+		}](t, f.request(f.client, true, "POST", path, nil, "", 422))
+		if problem.Status != 422 || problem.Code != "MARKETPLACE_SYNC_FAILED" || problem.Detail == "" {
+			t.Fatalf("unexpected sync problem: %+v", problem)
+		}
+		want := source
+		want.SyncRevision, want.SyncError = revision, problem.Detail
+		if got := problem.Marketplace; got != want {
+			t.Fatalf("422 marketplace = %+v, want %+v", got, want)
+		}
+		if got := list(); got != want {
+			t.Fatalf("listed marketplace = %+v, want %+v", got, want)
+		}
+		return want
+	}
+	first := fail("name: Invalid\nPackages: [whoami]\n", 1)
+	f.stop()
+	f.start()
+	if got := list(); got != first {
+		t.Fatalf("lost the sync result on restart: %+v", got)
+	}
+	f.server.marketplaceSyncs.Store(source.ID, struct{}{})
+	busy := extract[apiError](t, f.request(f.client, true, "POST", path, nil, "", 409))
+	f.server.marketplaceSyncs.Delete(source.ID)
+	if busy.Code != "MARKETPLACE_SYNC_IN_PROGRESS" || list() != first {
+		t.Fatal("a rejected sync must not change the stored result")
+	}
+	second := fail("packages: [whoami]\n", 2)
+	if first.SyncError == second.SyncError {
+		t.Fatal("expected distinct sync diagnostics")
+	}
+	writeFixture(t, index, []byte("name: Recovered\npackages: [whoami]\n"))
+	recovered := extract[marketplace](t, f.request(f.client, true, "POST", path, nil, "", 200))
+	if recovered.SyncRevision != 3 || recovered.SyncError != "" || recovered.Name != "Recovered" || list() != recovered {
+		t.Fatalf("recovery did not supersede both failures: %+v", recovered)
+	}
+}
+
 func TestCatalogShowsAgentRequirementsBeforeInstall(t *testing.T) {
 	f := newInheritanceFixture(t)
 	source := addFixtureMarketplace(t, f)
