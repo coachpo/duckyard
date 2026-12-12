@@ -1,5 +1,8 @@
 # 部署与运维
 
+> **读取时机**：更改部署入口、身份文件或持久化目录布局之前
+> **适用路径**：`deploy/**`、`Dockerfile`、`cmd/duckyard-agent/main.go`、`cmd/duckyard-server/main.go`、`internal/server/pki.go`、`internal/agent/storage.go`
+
 先按[同机启动](../README.md#同机启动)构建 Server、Agent 和 Web，再为远程 Linux Host 注册 Agent。下文的 `homelab.home.arpa`、`local` 和 `remote` 均为示例。
 
 ## 注册远程 Host
@@ -20,15 +23,15 @@ DUCKYARD_ENROLLMENT_TOKEN_FILE=/path/to/enrollment-token \
 
 ## Marketplace 来源
 
-在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。在来源行选择 **Browse packages**，可只查看并搜索该来源的包；**All packages** 返回完整 Catalog。
+在 Server 上安装 `git`，确保 Server 进程能访问来源。Web 的 **Catalog → Marketplaces** 支持添加、同步和移除。
 
-来源接受 `https://`、`ssh://`、`user@host:path` 形式的 SSH 地址，以及 Server 可读取的绝对 `file:///` Git URL。SSH 地址可以直接粘贴托管平台给出的克隆地址。留空使用默认分支。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
+来源接受 `https://`、`ssh://`、`user@host:path`，以及 Server 可读取的绝对 `file:///` Git URL。可填写分支名、标签名或 SHA-1、SHA-256 的完整 commit ID，留空使用默认分支。首次添加时，短分支或标签名解析为完整 ref 并保存。分支和标签同名时，使用 `refs/heads/<name>` 或 `refs/tags/<name>`。直接指定 commit 时，远端须允许 Git fetch 该对象。
 
 Server 通过 `--marketplace-git-config` 或 `DUCKYARD_MARKETPLACE_GIT_CONFIG` 指定专用 Git 配置文件。Git 拉取使用独立的配置和工作目录，不读取 Server 用户自己的 Git 配置。HTTPS 来源的凭据写在专用配置中：用限定到仓库 URL 的 `credential` helper 提供只读凭据，用 `useHttpPath = true` 区分同一站点的仓库，并限制凭据文件的读取权限。URL 重写须使用与来源相同的传输协议。密码或令牌不能填进来源 URL。
 
-SSH 来源使用 Server 进程自身的 SSH 环境，包括服务用户 `~/.ssh` 中的配置、密钥和 `known_hosts`，以及 `SSH_AUTH_SOCK` 指向的 ssh-agent。Server 环境中的 `GIT_SSH_COMMAND`、`GIT_SSH`，或专用 Git 配置中的 `core.sshCommand`，可以指定 SSH 命令，环境变量优先。拉取不连接终端，SSH 无法询问口令或确认主机密钥，因此主机须已在 `known_hosts` 中，密钥须无口令或已加载到 agent。
+SSH 来源使用 Server 进程自身的 SSH 环境，包括服务用户 `~/.ssh` 中的配置、密钥和 `known_hosts`，以及 `SSH_AUTH_SOCK` 指向的 ssh-agent。Git 依次选用 Server 环境中的 `GIT_SSH_COMMAND`、专用 Git 配置中的 `core.sshCommand`、环境中的 `GIT_SSH`。拉取不连接终端，SSH 无法询问口令或确认主机密钥，因此主机须已在 `known_hosts` 中，密钥须无口令或已加载到 agent。
 
-`systemd` 安装时，在 Server 的 `server.env` 指定 Git 配置文件路径。配置和所引用的凭据须可由服务用户访问，并放在 `ProtectHome=true` 可访问的位置，例如 `/etc/duckyard/`。服务用户没有家目录，SSH 来源要在 `server.env` 中设置 `GIT_SSH_COMMAND="ssh -F /etc/duckyard/marketplace-ssh.config"`，或在专用 Git 配置中设置等价的 `core.sshCommand`。在该 SSH 配置中指定仓库的只读密钥、`IdentitiesOnly yes` 和可信的 `UserKnownHostsFile`。修改 Server 启动选项或环境后重启服务。此后添加、同步或移除 Marketplace 通过 Web 即时生效。
+`systemd` 安装时，在 Server 的 `server.env` 指定 Git 配置文件路径。配置和所引用的凭据须可由服务用户访问，并放在 `ProtectHome=true` 可访问的位置，例如 `/etc/duckyard/`。服务用户没有家目录，SSH 来源要在 `server.env` 中设置 `GIT_SSH_COMMAND="ssh -F /etc/duckyard/marketplace-ssh.config"`，或在专用 Git 配置中设置等价的 `core.sshCommand`。在该 SSH 配置中指定仓库的只读密钥、`IdentitiesOnly yes` 和可信的 `UserKnownHostsFile`。修改 Server 启动选项或环境后重启服务。
 
 ### 拉取失败
 
@@ -64,7 +67,7 @@ sudo -u duckyard-server setsid -w env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=
 
 ## Docker Compose
 
-Server 可以作为容器运行。镜像 `ghcr.io/coachpo/duckyard-server` 由 [GitHub Actions](../.github/workflows/server-image.yml) 构建和发布，架构和标签以该工作流为准，镜像内容见 [Dockerfile](../Dockerfile)。推送版本标签 `vX.Y.Z` 时发布 `X.Y.Z`、`X.Y` 和 `latest`，main 分支发布 `edge`。容器内的 Server 不访问 Docker。Agent 仍按 [systemd](#systemd) 安装在各 Linux Host 上，因为它调用本机 Compose，实例数据路径也要与 Docker Engine 看到的 Host 路径一致。
+镜像 `ghcr.io/coachpo/duckyard-server` 由 [GitHub Actions](../.github/workflows/server-image.yml) 构建和发布，镜像内容见 [Dockerfile](../Dockerfile)。推送版本标签 `vX.Y.Z` 时发布 `X.Y.Z`、`X.Y` 和 `latest`，main 分支发布 `edge`。容器内的 Server 不访问 Docker。Agent 仍按 [systemd](#systemd) 安装在各 Linux Host 上，因为它调用本机 Compose，实例数据路径也要与 Docker Engine 看到的 Host 路径一致。
 
 在 Server Host 上复制 [Compose 目录](../deploy/compose/)，在其中创建管理员密码文件。容器以 UID `10001` 运行，密码文件须能被该 UID 读取。
 
@@ -81,7 +84,7 @@ DUCKYARD_PUBLISH=0.0.0.0:8443
 DUCKYARD_TLS_NAMES=homelab.home.arpa
 ```
 
-需要固定版本时，把 `DUCKYARD_IMAGE` 改为版本或 `sha-<短哈希>` 标签。默认发布只在 Host 回环上，同机 Agent 可用 `https://localhost:8443` 连接；远程注册时把 `DUCKYARD_PUBLISH` 改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 等 Host 防火墙规则，需要限制来源时按 Docker 的防火墙文档另行配置。
+需要固定版本时，把 `DUCKYARD_IMAGE` 改为版本或 `sha-<短哈希>` 标签。默认发布只在 Host 回环上，同机 Agent 可用 `https://localhost:8443` 连接；远程注册时把 `DUCKYARD_PUBLISH` 改为 Agent 可达的地址，并把 Agent 使用的 DNS 名或 IP 写入 `DUCKYARD_TLS_NAMES`。修改后重新 `docker compose up -d` 即可，内置证书在每次启动时按当前名称签发。Docker 发布的端口绕过 ufw 规则，需要限制来源时按 [Docker 的防火墙文档](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)另行配置。
 
 ```sh
 docker compose up -d
@@ -89,7 +92,7 @@ docker compose ps
 docker compose cp server:/var/lib/duckyard-server/ca.crt ./ca.crt
 ```
 
-`docker compose ps` 显示 `healthy` 后，按[同机启动](../README.md#同机启动)或[注册远程 Host](#注册远程-host) 使用取出的 `ca.crt`。日志用 `docker compose logs server` 查看。
+`docker compose ps` 显示 `healthy` 后，按[同机启动](../README.md#同机启动)或[注册远程 Host](#注册远程-host) 使用取出的 `ca.crt`。
 
 控制端状态位于命名卷 `duckyard_state`，内容与 [Server 状态目录](#状态与重启)相同。不要用 `docker compose down -v` 删除它。改用 Host 目录挂载时，目录所有者须为 `10001`，权限为 `0700`。升级时修改 `DUCKYARD_IMAGE`，再运行 `docker compose pull` 和 `docker compose up -d`。
 
@@ -146,7 +149,7 @@ DUCKYARD_ENROLLMENT_TOKEN_FILE=/etc/duckyard/enrollment-token
 
 执行 `sudo systemctl enable --now duckyard-agent`。同机部署可用回环 HTTPS 地址。两个服务均可在 Docker 停止时运行。Agent 需要系统级 Compose 插件（如 `/usr/local/lib/docker/cli-plugins/docker-compose`），自定义 Docker socket 时使用本机绝对路径。
 
-前台参数、环境变量和默认值见 [Server 入口](../cmd/duckyard-server/main.go)和 [Agent 入口](../cmd/duckyard-agent/main.go)。服务安装路径和环境文件见 [Server 单元](../deploy/systemd/duckyard-server.service)和 [Agent 单元](../deploy/systemd/duckyard-agent.service)。
+前台参数、环境变量和默认值见 [Server 入口](../cmd/duckyard-server/main.go)和 [Agent 入口](../cmd/duckyard-agent/main.go)。
 
 ## API 示例准备
 
@@ -162,7 +165,7 @@ api() {
 
 ## 安装并验证 Whoami
 
-通过 Catalog 选择 Whoami 和目标 Host，或者使用下面的 API 调用。配置项和默认值见 [Whoami 清单](../catalog/whoami/app.yaml)。从测试网络访问时可设置 `BIND_ADDRESS` 为 `0.0.0.0`，再访问目标 Host 的网络地址。
+配置项和默认值见 [Whoami 清单](../catalog/whoami/app.yaml)。从测试网络访问时可设置 `BIND_ADDRESS` 为 `0.0.0.0`，再访问目标 Host 的网络地址。
 
 ```sh
 api "$base/api/v1/hosts" | jq '.[] | {id, name, connectionStatus, runtimeStatus, managementStatus}'
@@ -185,7 +188,7 @@ api "$instance/logs?tail=200" | jq
 api "$instance/stats" | jq
 ```
 
-在 Web 实例详情中修改配置或执行生命周期操作。用 API 修改配置时先读取当前修订。
+用 API 修改配置时先读取当前修订。
 
 ```sh
 revision=$(api "$instance" | jq -r .revision)
@@ -202,14 +205,14 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 | --- | --- |
 | Server 无法访问 | 用 `GET /healthz` 检查 Server 和 SQLite。检查 `systemctl status duckyard-server` 和 `journalctl -u duckyard-server`，容器部署检查 `docker compose ps` 和 `docker compose logs server`。 |
 | Host 为 `offline` | 比较 `lastSeen` 与离线阈值。通过 `systemctl status duckyard-agent` 和 `journalctl -u duckyard-agent` 检查进程、Server 地址、CA 和连接。 |
-| Host 为 `online` 但 Docker `not_ready` | 查看 Host 的 `runtimeDetail`。用 `docker compose version` 和 `docker info` 核对插件和 Engine，同时检查 Agent 服务用户是否可访问配置的 socket，插件是否安装在系统目录。 |
+| Host 为 `online` 但 Docker `not_ready` | 查看 Host 的 `runtimeDetail`。以 Agent 的服务用户、socket 和配置目录运行 `docker info` 与 `docker compose version`，核对 Engine 权限和系统级插件。若为 `compose_version_unsupported`，以 [Agent 版本检查](../internal/agent/docker.go)为准：接受 v2 或 v5。 |
 | 一直排队 | 检查指定 Host 的连接和 Docker 状态。已排队的任务等待原 Host 恢复。若安装请求被拒，另查 Host 是否处于维护状态。 |
 | 任务失败 | 查看 Operation 的错误码、`failure`、事件和应用日志。用实例的 Compose Project 筛选 `docker ps --all`，核对实际容器。 |
-| 镜像拉取失败（`IMAGE_PULL_FAILED`） | 在 Operation 中核对 `pulling_images` 阶段的诊断以及记录的服务名（如有）。到目标 Host 检查包的镜像引用、Agent 服务用户及其 Docker 配置和镜像仓库访问权限。Git 来源访问在 [Server 的 Marketplace 配置](#marketplace-来源)中单独验证。[Agent 使用的 Docker 配置](../internal/agent/agent.go) |
-| 端口冲突（`PORT_CONFLICT`） | 提交时返回 `409` 表示端口被同一 Host 上 `detail` 所指的实例保留。可换一个端口，或先卸载该实例。停止实例后端口仍保留。Operation 以此失败表示 Docker 未能绑定端口，可在目标 Host 用 `ss -ltnup` 和 `docker ps` 核对实际占用。解决占用后，失败安装用原实例 Start 重试，失败的配置更新按当前修订号重新提交。Host 详情列出各实例当前 Release 的绑定。 |
+| 镜像拉取失败（`IMAGE_PULL_FAILED`） | 若 Operation 有 `failure`，先核对 `pulling_images` 阶段的服务和原因。到目标 Host 检查包的镜像引用、Agent 服务用户及其 Docker 配置和镜像仓库访问权限。Git 来源访问在 [Server 的 Marketplace 配置](#marketplace-来源)中单独验证。[Agent 使用的 Docker 配置](../internal/agent/agent.go) |
+| 端口冲突（`PORT_CONFLICT`） | 提交时返回 `409` 表示端口被同一 Host 上 `detail` 所指的实例保留。可换一个端口，或先卸载该实例。停止实例后端口仍保留。Operation 以此失败表示 Docker 未能绑定端口，可在目标 Host 用 `ss -ltnup` 和 `docker ps` 核对实际占用。解决占用后，失败安装用原实例 Start 重试，失败的配置更新按当前修订号重新提交。 |
 | 遥测停止更新 | Host 断连或 Docker 不可用时，查看上次有效报告的日志、资源和健康数据。日志是有界的近期快照。 |
 | `DEPLOYMENT_TOO_LARGE` | 按 [App Package](app-package.md#受控-compose) 检查配置展开后的大小。提交时被拒绝的安装可缩小配置或包后重提。实例已受理时，可按当前修订号提交更小的可修改配置。若需换包版本，先卸载再用新 ID 安装。刚卸载的实例有可沿用的数据时，可将它选为来源。 |
-| `UNINSTALL_INCOMPLETE` | 卸载会清理包的服务和 `docker compose run` 留下的一次性容器，但项目下仍有容器，例如不再属于包的孤立容器。到目标 Host 用 `docker ps --all --filter label=com.docker.compose.project=<composeProject>` 找到它们，确认不再需要后删除，再向原实例发送 DELETE。 |
+| `UNINSTALL_INCOMPLETE` | 卸载会清理包的服务和 `docker compose run` 留下的一次性容器，但项目下仍有容器，例如不再属于包的孤立容器。从故障实例详情取得 `composeProject` 作为 `project`，到目标 Host 用 `docker ps --all --filter "label=com.docker.compose.project=$project"` 找到它们，确认不再需要后删除，再向原实例发送 DELETE。 |
 | `INHERITED_DATA_MISSING` | 到目标 Host 查看 Agent 日志中的部署 ID，按[数据位置](#状态与重启)核对候选目录，恢复数据目录访问。对安装失败的实例执行 Start。 |
 | `INHERITED_DATA_UNMOVABLE` | 到目标 Host 查看 Agent 日志中的文件系统、挂载或移动错误。按[挂载要求](#状态与重启)检查源和目标是否在同一受支持的挂载上，并确认数据目录可见。对安装失败的实例执行 Start。 |
 
@@ -220,15 +223,14 @@ api -X PATCH -H 'Content-Type: application/json' -d "$patch" "$instance/config"
 
 ## 实例终端排障
 
-在 **Applications** 打开实例详情，进入 **Terminal**，按服务名和容器名选择运行中的容器，再点击 **Connect**。**Shell** 默认为 **Auto**，也可指定 `sh`、`bash` 或 `ash`。会话以容器配置的用户运行交互式 shell，连接后显示实际路径。**Disconnect** 会结束会话。在终端内先按 Escape，再按 Tab，可将焦点移到 **Disconnect**。重新连接时会启动新 shell。
+会话以容器配置的用户运行交互式 shell，连接后显示实际路径。在终端内先按 Escape，再按 Tab，可将焦点移到 **Disconnect**。重新连接时会启动新 shell。
 
 | 现象 | 检查 |
 | --- | --- |
-| Host 离线或 Docker 不可用 | 查看实例所属 Host 的连接和运行时状态。 |
 | Agent 不支持终端 | 查看 Host 的 `terminalSupported`。该字段缺失或为 `false` 时，需要支持终端的 Agent。 |
 | 没有运行中的容器 | 查看实例状态、任务和服务容器。在 Degraded 实例上可选择仍在运行的容器。 |
 | 容器已停止或被替换 | 等待容器运行，刷新目标列表并重新选择。 |
-| Auto 找不到支持的 shell | 核对镜像是否包含[支持的候选路径](api/instance-terminal.md)，也可使用实例日志。 |
+| Auto 找不到支持的 shell | 核对镜像是否包含[支持的候选路径](../internal/model/terminal.go)，也可使用实例日志。 |
 | 手选的 shell 不可用 | 选择 **Auto** 或镜像中已有的其他 shell，重新连接。 |
 | 终端无法启动 | 确认该容器允许配置用户访问同容器进程的 `/proc` 文件描述符，且 Docker 支持 exec 流升级。 |
 

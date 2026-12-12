@@ -1,5 +1,8 @@
 # App Package v1
 
+> **读取时机**：修改应用包、清单校验或部署渲染之前
+> **适用路径**：`catalog/**`、`schemas/**`、`internal/apppackage/**`
+
 包作者提供 `app.yaml` 和 `compose.yaml`。清单字段、类型和必填项以 [App Schema](../schemas/app.schema.json) 为准，允许的 Compose 字段以 [Compose Schema](../schemas/compose.schema.json) 为准。[Whoami](../catalog/whoami/) 是可安装的最小示例。
 
 ## 目录和清单
@@ -8,7 +11,7 @@
 
 ## 发布到 Git Marketplace
 
-项目配套的应用包维护在独立仓库 [coachpo/duckyard-apps](https://github.com/coachpo/duckyard-apps)，其中的 `packages/bark/` 是完整示例。添加或手动同步 Marketplace 后，包即可供安装。
+项目配套的应用包维护在独立仓库 [coachpo/duckyard-apps](https://github.com/coachpo/duckyard-apps)，其中的 `packages/bark/` 是完整示例。
 
 在仓库根目录提交 `marketplace.yaml`，声明来源显示名称和可安装包目录。
 
@@ -28,15 +31,19 @@ duckyard-server validate .
 
 没有本地二进制时，可以用 [Server 镜像](operations.md#docker-compose)检查：`docker run --rm -v "$PWD:/repo:ro" ghcr.io/coachpo/duckyard-server:edge validate /repo`。
 
-命令按导入时的规则逐个检查索引列出的包，列出全部问题。参数可以是仓库目录或其中的 `marketplace.yaml`，`--json` 输出 `valid` 和 `problems`（每项含 `path`、`message`）。退出码 `0` 表示通过，`1` 表示有问题，`2` 表示无法检查，此时 stdout 无输出。命令读取工作区，未提交的改动也会被检查，而 Server 导入的是推送后的 commit。路径的大小写须与索引一致；在 macOS 上只改大小写的重命名要用 `git mv`，否则 Git 不会记录。
+命令按导入时的规则逐个检查索引列出的包。参数可以是仓库目录或其中的 `marketplace.yaml`，`--json` 输出 `valid` 和 `problems`（每项含 `path`、`message`）。退出码 `0` 表示通过，`1` 表示有问题，`2` 表示无法检查，此时 stdout 无输出。命令读取工作区，未提交的改动也会被检查，而 Server 导入的是推送后的 commit。路径的大小写须与索引一致；在不区分大小写的文件系统上，仅改大小写时用 `git mv`。
 
 ## 受控 Compose
 
-包只能引用已声明的配置与存储，不依赖 Host 上的项目 `.env`，也不能要求特权或任意宿主机挂载。只把 Secret 用作服务环境值。需要可重复拉取同一镜像内容时使用 digest。省略 `command` 沿用镜像默认命令，显式的 `command: []` 会清除默认命令。
+包只能引用已声明的配置与存储，不依赖 Host 上的项目 `.env`，也不能要求特权或任意宿主机挂载。只把 Secret 用作服务环境值。需要可重复拉取同一镜像内容时使用 digest。未覆盖 `entrypoint` 时，省略 `command` 沿用镜像默认命令；显式的 `command: []` 会清除默认命令。
 
-同一部署内的服务不能发布相同的宿主机端口与协议组合。HTTP 健康探测必须能唯一选中一个已发布的 TCP 端口，可由 ingress 补齐服务和目标端口。Agent 从 Host 的回环地址发起 GET，收到 2xx 才算成功。容器内的 Docker 健康检查可以另行声明，其非零时长至少为 1ms。Compose 应用变更后，常驻服务须在约 50 秒内全部运行、Docker 健康状态离开 `starting` 并通过 HTTP 探测，否则操作以 `HEALTH_CHECK_FAILED` 结束；镜像拉取、依赖等待和 Compose 操作共用 12 分钟。只声明 `test` 的健康检查沿用 Docker 默认的 30 秒间隔，应用在首次检查时尚未就绪就要等下一次检查，容易超出期限，应把 `interval` 设为数秒。安装时如果没有 HTTP 探测且 Docker 未提供健康信号，间隔约 1 秒的连续两次采样须看到同一批常驻容器在运行，且启动时间不变。短暂的持续运行不能替代健康检查。除 Secret 以外的必填字段都有默认值时，校验会用默认配置渲染一次部署（必填的 Secret 以占位值代替），默认值之间的端口冲突或探测歧义因此在发布前即可发现；通过校验后，具体实例配置仍可能导致端口冲突或探测目标不唯一。监听地址可引用字符串或枚举字段，枚举的每个选项都必须是 `127.0.0.1` 或 `0.0.0.0`。宿主机端口应做成配置字段，方便管理员避开同一 Host 上已占用的端口。[跨文件引用、端口和探测规则](../internal/apppackage/compose.go) · [验证期限](../internal/agent/operations.go) · [Host 端口保留](api/host-ports.md)
+同一部署内的服务不能发布相同的宿主机端口与协议组合。监听地址可引用字符串或枚举字段，枚举的每个选项都必须是 `127.0.0.1` 或 `0.0.0.0`。宿主机端口应做成配置字段，方便管理员避开同一 Host 上已占用的端口。[端口和探测规则](../internal/apppackage/compose.go) · [Host 端口保留](api/host-ports.md)
 
-存储声明与 Compose 挂载的源和容器内目标必须匹配。存储变量后缀取大写 ID，连字符换成下划线。ID 为 `data` 时也接受 `${HOMELAB_DATA_DIR}`。安装失败和卸载都会保留声明式数据。安装同包的新实例时可显式沿用同一 Host 上已卸载实例的数据。相同存储 ID 沿用原目录，新增 ID 创建空目录，旧包独有的目录随数据移入但不会挂载。`backup` 只标记备份意图。权限和数据目录见[状态与重启](operations.md#状态与重启)。
+HTTP 健康探测必须能唯一选中一个已发布的 TCP 端口，可由 ingress 补齐服务和目标端口。Agent 从 Host 的回环地址发起 GET，收到 2xx 才算成功。除 Secret 以外的必填字段都有默认值时，包校验能提前发现默认端口冲突和探测歧义；具体实例配置仍可能导致冲突或目标不唯一。
+
+镜像拉取、依赖等待和 Compose 操作共用 12 分钟。Compose 应用变更后，常驻服务须在约 50 秒内全部运行、通过已配置的 Docker 健康检查和 HTTP 探测，否则会触发 `HEALTH_CHECK_FAILED`。Docker 健康检查的非零时长至少为 1ms；为给启动重试留出时间，显式将 `interval` 设为数秒。安装时如果没有 HTTP 探测且 Docker 未提供健康信号，间隔约 1 秒的连续两次采样须看到同一批常驻容器在运行，且启动时间不变。[验证期限](../internal/agent/operations.go)
+
+存储声明与 Compose 挂载的源和容器内目标必须匹配。存储变量后缀取大写 ID，连字符换成下划线。ID 为 `data` 时也接受 `${HOMELAB_DATA_DIR}`。安装失败和卸载都会保留声明式数据。安装同包的新实例时可显式沿用同一 Host 上已卸载实例的数据。沿用时整份数据目录一起移动，按存储 ID 挂载。旧包独有的目录不会挂载，但以后重新声明相同 ID 时可能读到原数据。`backup` 只标记备份意图。权限和数据目录见[状态与重启](operations.md#状态与重启)。
 
 CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Host。配置和 Secret 展开、实际存储路径变长，都可能使部署超过大小限制。[清单校验与探测默认值](../internal/apppackage/manifest.go) · [部署大小限制](../internal/apppackage/limits.go) · [部署定义](../internal/apppackage/plan.go) · [超限处理](api/deployment-size.md)
 
@@ -46,13 +53,13 @@ CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Ho
 
 `service_healthy` 可使用 Compose 中声明的检查或镜像自带的 `HEALTHCHECK`。如果依赖运行后没有可用的健康检查，Operation 会报告 `HEALTH_CHECK_FAILED`，`failure.reason` 为 `healthcheck_missing`。发布前应按包实际引用的镜像核对检查是否可用。
 
-初始化服务使用固定镜像、命令和必要的配置。包负责生成初始配置、执行迁移，并让未完成任务可以安全重试。使用声明式目录保存结果，必要时让初始化服务为目录设置应用所需的所有权。任务运行成功后，Agent 保留容器的退出状态，用于诊断、恢复和判断后续启动是否需要初始化。
+包负责生成初始配置、执行迁移，并让未完成任务可以安全重试。使用声明式目录保存结果，必要时让初始化服务为目录设置应用所需的所有权。任务运行成功后，Agent 保留容器的退出状态，用于诊断、恢复和判断后续启动是否需要初始化。
 
 同一部署中的成功任务在 Start、普通 Restart 和后续配置更新中继续视为完成。对失败的安装执行 Start 会重新尝试未完成任务。普通 Restart 只重启常驻服务，仍检查它们声明的依赖。Agent 中断后会重新观察容器和已记录的尝试，接续仍在运行的任务，并保留本次尝试已经产生的退出结果。初始化输入应在包中声明为不可变。
 
 初始化容器的退出状态是完成依据。Host 清理已退出的容器后，Start 会把缺少完成记录的任务按未完成处理。此时 Restart 会返回初始化不完整。
 
-顶层 `configs` 用 `content` 声明随 Release 固定的文件。服务通过 `configs` 中的 `source` 和容器内绝对 `target` 获得只读文件。文件内容按字面值交付，可以包含脚本和多行配置。实例密钥由包声明为 Secret，按服务显式引用在 `environment` 中。应用可把生成的配置写入自己的托管存储目录。
+顶层 `configs` 用 `content` 声明随 Release 固定的文件。服务通过 `configs` 中的 `source` 和容器内绝对 `target` 获得只读文件。文件内容按字面值交付，可以包含脚本和多行配置。应用可把生成的配置写入自己的托管存储目录。
 
 ## 配置与敏感值
 
@@ -64,7 +71,7 @@ CPU 下限受 Linux 调度配额约束，实际可用的上限取决于目标 Ho
 
 ## 验证包
 
-在仓库根目录，先按 [API 示例准备](operations.md#api-示例准备) 定义 `api`。以下请求只校验包。内置目录由 Server 启动时加载。
+在仓库根目录，先按 [API 示例准备](operations.md#api-示例准备) 定义 `api`。以下请求只校验包。
 
 ```sh
 jq -n --rawfile app catalog/whoami/app.yaml --rawfile compose catalog/whoami/compose.yaml \

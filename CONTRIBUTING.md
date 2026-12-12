@@ -14,10 +14,7 @@
 - 注释解释当前的、不自明的理由、不变量、安全约束或外部系统的怪癖，不复述代码，也不记录变更历史。公共 API 文档描述契约。
 - 不围绕假想套餐或配额预先收紧设计。以官方支持的宽松选项作为工作假设，注明什么观察会触发复核，不把假设写成实测事实；若具体限制决定已接受需求能否实现，在目标环境核实。
 - **技术可行性评审。** 按已明确的需求，结合完整业务流程判断方案在技术上能否实现。发现方案与适用法律、合同条款或标准冲突时，简要注明依据和实际影响。只有该限制使所需功能在技术上无法实现时，才将其列为技术阻碍，并指出受阻的具体环节。已说明的冲突仅在事实变化或影响当前决策时重提。评审范围包含合规性或上线条件时，将适用限制纳入最终结论。
-
-### Duckyard v1 范围
-
-变更以 [v1 产品范围](README.md#项目现状)为边界。
+- 变更以 [v1 产品范围](README.md#项目现状)为边界。
 
 ## 运营背景
 
@@ -53,8 +50,7 @@
 | Agent 执行、恢复和遥测 | `go test -race ./internal/agent` |
 | Server API、Host 隔离和持久化 | `go test -race ./internal/server` |
 | Go 跨组件行为与静态检查 | `go test -race ./...`、`go vet ./...` |
-| Web | `npm --prefix duckyard-web ci` 安装锁定依赖，`npm --prefix duckyard-web test` 运行配置编解码和编辑回归测试，`npm --prefix duckyard-web run build` 执行类型检查并打包 |
-| 浏览器交互或布局 | 安装对应的 Playwright 浏览器后，运行 `npm --prefix duckyard-web run test:browser`。默认使用 Chromium，可通过 `DUCKYARD_BROWSER` 选择 `firefox` 或 `webkit`；[工作流](.github/workflows/server-image.yml)只在 Chromium 上运行。浏览器规格使用 API 和终端 WebSocket 替身，真实链路按[端到端测试方案](docs/colima-e2e.md)执行 |
+| Web 与浏览器交互 | [Web 验证](duckyard-web/CONTRIBUTING.md) |
 | Server 镜像、Compose 与 CI 工作流 | `docker build -t duckyard-server:dev .` 构建本机架构镜像，`docker compose -f deploy/compose/compose.yaml config` 检查 Compose 文件。容器部署按[端到端测试方案](docs/colima-e2e.md)的 D02 验证。[工作流](.github/workflows/server-image.yml)在 PR 上构建两种架构但不推送 |
 | Linux 运行时与部署端到端 | Go 测试只使用本地替身。实际 Compose 或 systemd 行为按[端到端测试方案](docs/colima-e2e.md)在配备 Compose v2 的获授权 Linux 测试 Host 上验证，执行前核对目标 Host、Docker socket 及 Server 和 Agent 的状态目录 |
 
