@@ -24,7 +24,7 @@ flowchart LR
 
 ## Catalog 和 Release
 
-Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Git commit 读取索引与包文件。完整验证成功后，原子替换该来源的包与 commit。拉取和校验期间，安装仍可读取当前快照。Server 重启时，已注册的来源和上一份可用快照从持久存储恢复。
+Catalog 汇合内置包与存储中的 Git Marketplace 包。Server 从单个 Git commit 读取索引与包文件。完整验证成功后，原子替换该来源的包与 commit。[同步结果](internal/server/marketplaces.go)与包快照有不同的生命周期：失败会推进来源修订号，但不替换可安装的包。拉取和校验期间，安装仍可读取当前快照。Server 重启时，已注册的来源和上一份可用快照从持久存储恢复。
 
 安装事务从选定的来源、包 ID 和版本解析包，将归一化包文件、来源和实际 commit 保存到 Release，再为指定 Host 写入任务。实例后续操作读取自己的 Release，配置更新沿用其包快照和来源。Agent 只接收部署任务及所需配置。
 
@@ -44,6 +44,7 @@ Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有
 - [HTTP API](docs/api.md)
 - [App Package](docs/app-package.md)
 - [部署与运维](docs/operations.md)
+- [离线流程核对与验收](docs/offline-e2e.md) 区分模拟边界与实机验证。
 - [端到端测试方案](docs/colima-e2e.md) 给出 Colima 实机用例、按改动选择用例的方法和当前验收记录。
 - [ADR 0001](docs/adr/0001-agent-pull-deployments.md) 记录手动放置和 Agent 主动连接的理由。
 - [ADR 0002](docs/adr/0002-instance-terminal-scope.md) 记录实例终端的范围和 shell 选择理由。
