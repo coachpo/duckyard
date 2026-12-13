@@ -7,19 +7,19 @@
 
 ## 验收范围
 
-从空 Server 状态和专用 Colima VM 开始。管理员通过真实 Web UI 或管理 API 选择来源、包版本和目标 Host。运行在 **Colima Linux VM 内的 Duckyard Agent** 使用同一 VM 内的 Docker Engine 和 Compose v2 执行任务。主路径用浏览器操作，API 用于保存证据、校验协议以及精确触发失败条件。
+从空 Server 状态开始。管理员通过真实 Web UI 或管理 API 选择来源、包版本和目标 Host。主体用例的 Host 是 OrbStack 自带的 Docker 引擎（当前 context `orbstack`）：**Duckyard Agent 以容器运行在该引擎上**，经挂载的 Docker socket 用同一引擎和 Compose v2 执行任务。需要停止 Engine 或第二个独立 Engine 的用例使用 dind Host，D01、D02 使用每轮新建的 OrbStack Linux machine。主路径用浏览器操作，API 用于保存证据、校验协议以及精确触发失败条件。
 
 安装、启动、重启和运行中配置更新通过时，分别保留三份证据。
 
 1. 实例归属正确，相关 Operation 到达 `succeeded`，UI 显示任务结果，实例最终上报期望的运行和健康状态。
-2. 目标 VM 内能按该实例的 `composeProject` 找到正确的容器、服务和端口绑定。重启比较容器的 `StartedAt` 或 Docker 事件，容器 ID 可以复用。
-3. 在目标 VM 内，对 `127.0.0.1:<published-port>` 发起实际 HTTP 请求，响应状态和内容符合用例。停止和卸载验证连接失败，并核对停止容器、项目资源、保留数据及可查询的历史。
+2. 目标 Host 的引擎中能按该实例的 `composeProject` 找到正确的容器、服务和端口绑定。重启比较容器的 `StartedAt` 或 Docker 事件，容器 ID 可以复用。
+3. 在目标 Host 的网络命名空间内，对 `127.0.0.1:<published-port>` 发起实际 HTTP 请求，响应状态和内容符合用例。停止和卸载验证连接失败，并核对停止容器、项目资源、保留数据及可查询的历史。
 
 `202 Accepted` 仅表示任务已受理。期望状态、上次上报、应用健康和 Operation 结果分别断言。[架构](../ARCHITECTURE.md) · [v1 范围](../README.md#项目现状) · [HTTP API](api.md)
 
 ## 覆盖矩阵
 
-完整验收包括主体 `E/M/A/F/T`、双 VM 的 `H01`、Linux 单元的 `D01`、Compose 部署的 `D02` 和需要精确控制时序的 `F07`。资源或依赖不足时按用例记录 `BLOCKED` 及缺失条件。
+完整验收包括主体 `E/M/A/F/T`、双引擎的 `H01`、Linux 单元的 `D01`、Compose 部署的 `D02` 和需要精确控制时序的 `F07`。资源或依赖不足时按用例记录 `BLOCKED` 及缺失条件。
 
 | 流程 | 真实用例 |
 | --- | --- |
@@ -40,19 +40,35 @@
 ```mermaid
 flowchart LR
     B["Mac 浏览器 / API"] -->|"HTTPS / WSS localhost:18443"| S["Mac Server + Web / 独立状态"]
-    S -->|"file / smart HTTPS / SSH"| G["本轮测试 Git 仓库"]
-    A["Colima VM Linux Agent"] -->|"HTTPS 注册、mTLS 心跳和任务 / host.lima.internal:18443"| S
-    A -->|"本机 Unix socket / Compose v2"| D["VM Docker Engine"]
-    D --> P["App 发布端口 / VM 127.0.0.1"]
-    Q["VM curl"] --> P
-    B -. "可选回环 SSH 转发" .-> P
+    S -->|"file / smart HTTPS / SSH"| G["本轮 Git 仓库与 sshd 容器"]
+    A["Agent 容器 / 主机网络"] -->|"HTTPS 注册、mTLS 心跳和任务 / host.orb.internal:18443"| S
+    A -->|"挂载的 Docker socket / Compose v2"| D["OrbStack 默认引擎"]
+    D --> P["App 发布端口 / 引擎 127.0.0.1"]
+    A -->|"curl"| P
+    B -. "OrbStack 端口转发" .-> P
 ```
 
-Server 仅监听 Mac 回环，浏览器通过 `https://localhost:18443` 建立同源 Cookie 和 WSS。VM 的 Docker socket 为 `/var/run/docker.sock`，Mac 上的 Colima 转发 socket 用于环境诊断。若需在 Mac 看 App，显式建立测试专用的 SSH 本地转发，或单独记录 Colima 的端口转发映射。
+Server 仅监听 Mac 回环，浏览器通过 `https://localhost:18443` 建立同源 Cookie 和 WSS。主 Host 是 OrbStack 默认引擎所在的 Linux VM，Agent 以容器运行：`--network host` 让它进入该 VM 的网络命名空间，挂载的 `/var/run/docker.sock` 指向同一引擎。Agent 只对 loopback 上的发布端口做 HTTP 健康探测（[`probeHealth`](../internal/agent/docker.go)），所以必须与发布端口在同一网络命名空间。host 网络中的 `host.orb.internal` 可到达只监听 Mac 回环的 Server。Mac 上的 `docker` 直接操作这个引擎，不切换 context。
 
-以下命令供后续在 Bash 执行。只对本轮专用 profile、状态目录、测试证书和资源执行写操作。
+默认引擎同时承载其他项目的容器和数据。本方案不停止或重启该引擎，不执行 `prune` 或不带过滤的批量删除，只操作带本轮 `duckyard-e2e=$run` 标签、属于本轮 Compose Project 或以本轮名称命名的资源。需要停止 Engine 或第二个独立 Engine 的用例在 [dind Host](#dind-host) 上执行，D01、D02 在 [systemd machine](#systemd-machine) 上执行。
 
-### 隔离工作区并创建 VM
+| Host | 运行方式 | 用例 |
+| --- | --- | --- |
+| 主 Host `e2e-a` | 默认引擎和 Agent 容器 | E、M、T，F03 以外的 F，A08 以外的 A，H01 的 A |
+| dind Host `e2e-b` | 同一 privileged 容器内的 dockerd 与 Agent | F03、A08、H01 的 B、T03 的 Engine 不可用分支 |
+| systemd machine | 每轮新建的 OrbStack Linux machine | D01、D02 |
+
+Agent 把实例数据目录写进 Compose 的 bind mount，由引擎解析路径，所以状态目录在 Agent 容器内外必须是同一路径。本方案为每轮创建命名卷，并把它挂在卷自身的 `Mountpoint` 路径上。Agent 要求状态目录为 `0700`，新卷根目录默认不是。
+
+引擎发布在 `127.0.0.1` 的端口由 OrbStack 转发到 Mac 的 `127.0.0.1`，发布在 `0.0.0.0` 的端口转发到 Mac 的所有地址，`docker.expose_ports_to_lan` 开启时局域网也能访问。测试包因此保留回环绑定，判定以 Agent 容器内的请求为准。测试端口须同时避开 Mac 上的监听和默认引擎上其他容器已发布的端口。
+
+Agent 上报的容量是整个 OrbStack VM：核数等于 `nproc --all`，内存等于 `/proc/meminfo` 的 `MemTotal`，磁盘为状态目录所在文件系统的大小。主 Host 和 dind Host 共用这个 VM 的 CPU 与内存，E05、H01 以各 Host 内看到的这些值为容量基准，在线汇总会重复计入同一 VM。
+
+主 Host 的状态卷位于 btrfs。Agent 只在 xfs 或开启日志和写屏障的 ext4 上宣告 `dataInheritanceSupported`（[数据沿用检查](../internal/agent/inherited_data.go)），容器内又看不到 ext4 的分设备 sysfs 选项，所以 A08 在 dind Host 上执行，其 Agent 状态位于 xfs loop 挂载。
+
+以下命令供后续在 Bash 执行。只对本轮的容器、卷、镜像、状态目录和测试证书执行写操作。
+
+### 隔离工作区并检查默认引擎
 
 ```bash
 set -euo pipefail
@@ -60,65 +76,32 @@ umask 077
 root=$(git rev-parse --show-toplevel)
 rev=${REV:-$(git -C "$root" rev-parse HEAD)}
 run=$(date -u +%Y%m%d%H%M%S)-$(openssl rand -hex 2)
-profile="duckyard-e2e-$run"
 run_root="$root/var/e2e/$run"
-vm_root="/var/tmp/duckyard-e2e-$run"
-agent_state="$vm_root/agent"
-agent_unit="duckyard-e2e-$run-agent"
 server_port=18443
 git_port=19443
+ssh_port=19022
 who_port=18081
 free_port=18083
 base="https://localhost:$server_port"
-agent_base="https://host.lima.internal:$server_port"
-mkdir -p "$run_root"/{src,bin,fixtures,evidence}
+agent_base="https://host.orb.internal:$server_port"
+host_image="duckyard-e2e/host:$run"
+agent_ctr="duckyard-e2e-$run-agent"
+agent_volume="duckyard-e2e-$run-agent"
+compose_pkg='docker-compose-plugin=2.39.4-0~ubuntu.24.04~noble'
+mkdir -p "$run_root"/{src,bin,fixtures,evidence,host-image}
 git -C "$root" archive "$rev" | tar -x -C "$run_root/src"
 printf '%s\n' "$rev" >"$run_root/evidence/revision.txt"
-printf '%s\n' "$profile" >"$run_root/evidence/profile.txt"
-colima list
-lsof -nP -iTCP:"$server_port" -iTCP:"$git_port" -sTCP:LISTEN || true
-# 如存在同名 profile 或监听，先改本轮命名/端口。
-colima start "$profile" --vm-type vz --arch aarch64 --runtime docker \
-  --cpus 2 --memory 4 --disk 24 --activate=false --mount none \
-  --ssh-agent=false --ssh-config=false --template=false
-vm() (cd /; colima ssh --profile "$profile" -- "$@")
-dvm() { vm docker --host unix:///var/run/docker.sock "$@"; }
-agent_docker() {
-  vm env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$agent_state/docker" LANG=C LC_ALL=C \
-    docker --host unix:///var/run/docker.sock --config "$agent_state/docker" "$@"
-}
-vm install -d -m 0700 "$vm_root" "$agent_state" "$agent_state/docker"
-vm uname -sm
-vm ps -p 1 -o comm=
-vm df -h "$vm_root"
-vm sudo -n true
-vm stat -c '%A %U %G %n' /var/run/docker.sock
-vm id -Gn
-vm systemctl show docker.service docker.socket ssh.service \
-  --property=Id,LoadState,ActiveState
-vm ss -H -lnt
-vm getent ahostsv4 host.lima.internal
-if ! compose_version=$(agent_docker compose version --short); then
-  compose_version=missing
-fi
-printf 'VM Compose: %s\n' "$compose_version"
-agent_docker info --format '{{.ServerVersion}} {{.OSType}} {{.Architecture}}'
+orb version
+docker context show
+docker info --format '{{.ServerVersion}} {{.OperatingSystem}} {{.Architecture}} {{.Driver}}'
+docker image ls --format '{{.ID}} {{.Repository}}:{{.Tag}}' | sort >"$run_root/evidence/images-before.txt"
+lsof -nP -iTCP:"$server_port" -iTCP:"$git_port" -iTCP:"$ssh_port" -iTCP:"$who_port" \
+  -iTCP:"$free_port" -sTCP:LISTEN || true
+docker ps --format '{{.Names}} {{.Ports}}' | grep -E ":($ssh_port|$who_port|$free_port)->" || true
+# 如有占用，先改本轮端口。
 ```
 
-`--activate=false` 保留原默认 context，`--mount none` 让 Agent 状态和卷位于 VM 本地文件系统。核对 VM 内的测试端口均空闲。x86_64 Linux VM 使用 `GOARCH=amd64`，并相应选择兼容的运行时和镜像。
-
-`vm` 从 Mac 的 `/` 发起 SSH，因为 Colima 会尝试在 guest 进入客户端的当前目录。VM 禁用挂载时，Mac 工作树路径在 guest 内不存在。
-
-如果干净 VM 的系统 Compose 为 v5、缺失或只在用户目录中，准备对应架构的 Compose v2 发布二进制，例如 v2.39.4 的 `docker-compose-linux-aarch64`。保存并核对发布校验值，然后只在专用 VM 安装。有关构建、镜像或权限的失败记入环境预检结果。
-
-```bash
-# COMPOSE_V2_BINARY 指向已校验的本地可执行发布文件。
-vm tee "$vm_root/docker-compose-v2" <"$COMPOSE_V2_BINARY" >/dev/null
-vm sudo -n install -Dm0755 "$vm_root/docker-compose-v2" \
-  /usr/local/lib/docker/cli-plugins/docker-compose
-```
-
-进入下一步前，`agent_docker compose version --short` 须为 `2.x`，`agent_docker info` 须成功。记录两个命令的结果。
+`docker context show` 须为 `orbstack`。记录 `orb version` 和引擎版本。
 
 ### 构建并启动 Server、Git fixture 和浏览器
 
@@ -137,13 +120,45 @@ openssl rand -hex 24 >"$run_root/admin-password"
 git_cfg="$run_root/fixtures/marketplace.gitconfig"
 ```
 
+构建 Host 镜像。基础镜像 `docker:29.5.2-dind` 同时提供 dind Host 的 Engine 和 Agent 使用的 Docker CLI。Compose 换成从 Docker 官方 apt 源安装的 `compose_pkg`，可选版本在第一阶段用 `apt-cache madison docker-compose-plugin` 查看，Compose 5 变体改用对应的 `5.x` 版本。
+
+```bash
+docker pull docker:29.5.2-dind
+docker pull ubuntu:24.04
+docker image inspect --format '{{.RepoTags}} {{index .RepoDigests 0}}' \
+  docker:29.5.2-dind ubuntu:24.04 >"$run_root/evidence/host-image-bases.txt"
+cp "$run_root/bin/duckyard-agent" "$run_root/host-image/"
+cat >"$run_root/host-image/Dockerfile" <<'DOCKERFILE'
+FROM ubuntu:24.04 AS compose
+ARG COMPOSE_PKG
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && install -m 0755 -d /etc/apt/keyrings \
+ && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
+ && . /etc/os-release \
+ && printf 'Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: %s\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n' \
+    "$VERSION_CODENAME" >/etc/apt/sources.list.d/docker.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends "$COMPOSE_PKG"
+
+FROM docker:29.5.2-dind
+RUN apk add --no-cache curl python3 xfsprogs
+COPY --from=compose /usr/libexec/docker/cli-plugins/docker-compose \
+  /usr/local/libexec/docker/cli-plugins/docker-compose
+COPY duckyard-agent /usr/local/bin/duckyard-agent
+DOCKERFILE
+docker build --label "duckyard-e2e=$run" --build-arg "COMPOSE_PKG=$compose_pkg" \
+  -t "$host_image" "$run_root/host-image"
+docker run --rm --entrypoint sh "$host_image" -c 'docker --version; docker compose version --short'
+```
+
 按[测试数据](#测试数据)准备镜像、Git 仓库和专用认证配置，再启动 Server。
 
 ```bash
 test -r "$git_cfg"
 start_server() {
   env -i PATH="$PATH" "$run_root/bin/duckyard-server" \
-    --listen "127.0.0.1:$server_port" --tls-names host.lima.internal \
+    --listen "127.0.0.1:$server_port" --tls-names host.orb.internal \
     --offline-after 20s --state-dir "$run_root/server" \
     --admin-password-file "$run_root/admin-password" \
     --catalog-dir "$src/catalog" --web-dir "$src/duckyard-web/dist" \
@@ -159,11 +174,12 @@ start_server
 ca="$run_root/server/ca.crt"
 # 重试以下两条只读检查，直到健康就绪或 30 秒预算用完。
 curl --noproxy '*' --max-time 5 --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 -fsS --cacert "$ca" "$base/healthz"
-vm tee "$vm_root/ca.crt" <"$ca" >/dev/null
-vm curl --noproxy '*' --max-time 5 --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 -fsS --cacert "$vm_root/ca.crt" "$agent_base/healthz"
+docker run --rm --network host -v "$ca:/etc/duckyard-e2e/ca.crt:ro" --entrypoint curl "$host_image" \
+  --noproxy '*' --max-time 5 --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 -fsS \
+  --cacert /etc/duckyard-e2e/ca.crt "$agent_base/healthz"
 ```
 
-两端都验证证书链和各自使用的主机名。若 DNS 可解析但回环桥接不可用，先检查 Colima/VZ 网络。用同一 profile 的 `ssh_cfg` 和 `ssh_alias` 建立 `ssh -F "$ssh_cfg" -S none -N -o ExitOnForwardFailure=yes -R 127.0.0.1:<vm-port>:127.0.0.1:<server-port> "$ssh_alias"`。此时 VM 使用 `https://localhost:<vm-port>` 并沿用 CA。Mac 可在该命令中改用 `-L 127.0.0.1:<free-mac-port>:127.0.0.1:<published-port>` 访问 VM 的 App。启动后记录转发 PID 并确认绑定地址，保留 Agent 使用的实际 URL。[SSH 配置取值](#ssh-认证-fixture)
+两端都验证证书链和各自使用的主机名。
 
 浏览器用本轮专用 Firefox/NSS profile。以下命令使用 lockfile 中的 Playwright 启动可见窗口，供手工用例操作，保留真实证书验证。
 
@@ -200,7 +216,7 @@ JS
 browser_pid=$!
 ```
 
-### 注册并启动 VM 内 Agent
+### 注册并启动 Agent 容器
 
 先完成 E01/E02。E03 从空 **Applications → Register host** 给本轮 Host 命名，例如 `e2e-a`。在 UI 点 **Copy token** 后，可用 `pbpaste >"$run_root/enrollment-token"` 在已设置 `umask 077` 的 Bash 保存。API 路线可用 `POST /api/v1/hosts/enrollment-tokens`，正文 `{"name":"e2e-a"}`，从 `201` 响应取 `.token`。留证只取令牌到期时间和后续 Host ID。
 
@@ -210,34 +226,126 @@ http() {
     --cacert "$ca" --user "admin:$(cat "$run_root/admin-password")" "$@"
 }
 api() { http --fail-with-body "$@"; }
-vm tee "$vm_root/duckyard-agent" <"$run_root/bin/duckyard-agent" >/dev/null
-vm chmod 0700 "$vm_root/duckyard-agent"
-vm sh -c 'umask 077; cat >"$1"' sh "$vm_root/enrollment-token" <"$run_root/enrollment-token"
+docker volume create --label "duckyard-e2e=$run" "$agent_volume"
+agent_state=$(docker volume inspect --format '{{.Mountpoint}}' "$agent_volume")
+docker run --rm -v "$agent_volume:$agent_state" --entrypoint chmod "$host_image" 0700 "$agent_state"
+docker run --rm -i -v "$agent_volume:$agent_state" --entrypoint sh "$host_image" \
+  -c 'umask 077; cat >"$1"' sh "$agent_state/enrollment-token" <"$run_root/enrollment-token"
 host_name=e2e-a
 start_agent() {
-  vm sudo -n systemd-run --unit "$agent_unit" --collect --uid "$(vm id -u)" \
-    -p Type=exec -p SupplementaryGroups=docker \
-    -p WorkingDirectory="$vm_root" \
-    /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin \
-    "$vm_root/duckyard-agent" --server "$agent_base" --ca "$vm_root/ca.crt" \
-    --name "$host_name" --state-dir "$agent_state" --docker-socket /var/run/docker.sock \
-    --heartbeat-interval 4s "$@"
+  docker run -d --name "$agent_ctr" --label "duckyard-e2e=$run" --init --network host \
+    -v /var/run/docker.sock:/var/run/docker.sock -v "$agent_volume:$agent_state" \
+    -v "$ca:/etc/duckyard-e2e/ca.crt:ro" --entrypoint duckyard-agent "$host_image" \
+    --server "$agent_base" --ca /etc/duckyard-e2e/ca.crt --name "$host_name" \
+    --state-dir "$agent_state" --docker-socket /var/run/docker.sock --heartbeat-interval 4s "$@"
 }
-start_agent --enrollment-token-file "$vm_root/enrollment-token"
-vm sudo -n journalctl -u "$agent_unit" --no-pager -n 30
+stop_agent() {
+  docker stop "$agent_ctr"
+  docker rm -v "$agent_ctr"
+}
+hrun() { docker exec -i "$agent_ctr" "$@"; }
+agent_docker() {
+  hrun env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$agent_state/docker" LANG=C LC_ALL=C \
+    docker --host unix:///var/run/docker.sock --config "$agent_state/docker" "$@"
+}
+start_agent --enrollment-token-file "$agent_state/enrollment-token"
+agent_docker compose version --short
+agent_docker info --format '{{.ServerVersion}} {{.OSType}} {{.Architecture}}'
+docker logs "$agent_ctr"
 api "$base/api/v1/hosts" | jq '.[] | {id,name,connectionStatus,runtimeStatus,architecture,terminalSupported}'
-# E04 如需重放，在有效期内先完成；之后删除 Mac 和 VM 的本轮令牌文件。
+# E04 如需重放，在有效期内先完成；之后删除 Mac 上的令牌文件和状态卷中的 enrollment-token。
 ```
 
-以上通过 systemd 临时单元运行前台二进制，便于定向停止和取日志。D01 另验收仓库提供的正式服务单元。重启 Agent 先停本轮临时单元并确认已退出，然后执行 `start_agent`，复用原状态/身份且省略 enrollment 参数。Server 重启也沿用本轮原路径、CA、配置和数据库。[运维恢复](operations.md#状态与重启)
+`agent_docker compose version --short` 须为 `2.x`，`agent_docker info` 须成功，记录两者的结果。`hrun` 在 Agent 容器内执行命令，该容器与引擎共享网络命名空间并挂载状态卷，下文的 Host 内请求和状态文件读取都经它完成。`--init` 让 Agent 不作为 PID 1 运行，信号按普通进程处理。D01 另验收仓库提供的正式服务单元。重启 Agent 先执行 `stop_agent`，再执行 `start_agent`，复用状态卷和身份并省略 enrollment 参数。需要强制中断时用 `docker kill --signal=SIGKILL "$agent_ctr"`，容器内的其他进程随之结束，再 `docker rm -v "$agent_ctr"` 后启动。Host 镜像继承 `docker:dind` 声明的 `VOLUME /var/lib/docker`，删除 Agent 容器时须带 `-v`，否则留下匿名卷。Server 重启也沿用本轮原路径、CA、配置和数据库。[运维恢复](operations.md#状态与重启)
+
+### dind Host
+
+F03、A08、H01 的 B 和 T03 的 Engine 不可用分支使用 dind Host：一个 privileged 容器内同时运行独立的 dockerd 和 Agent。容器的 PID 1 是 `sleep`，停止 dockerd 时容器、网络命名空间和 Agent 都保留，Host 因而保持在线并报告 `not_ready`。Agent 状态位于容器内的 xfs loop 挂载，Host 因此宣告 `dataInheritanceSupported`。dind 的发布端口只存在于该容器的网络命名空间，Host 内请求用 `brun`。
+
+```bash
+dind_ctr="duckyard-e2e-$run-b"
+docker run -d --privileged --init --name "$dind_ctr" --label "duckyard-e2e=$run" \
+  --entrypoint sleep "$host_image" infinity
+brun() { docker exec -i "$dind_ctr" "$@"; }
+bdocker() { brun docker --host unix:///var/run/docker.sock "$@"; }
+bstart_engine() {
+  docker exec -d "$dind_ctr" sh -c \
+    'exec dind dockerd --host=unix:///var/run/docker.sock >>/var/log/dockerd.log 2>&1'
+  brun sh -c 'for i in $(seq 1 30); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+}
+bstop_engine() {
+  brun sh -c 'kill "$(cat /var/run/docker.pid)"; while [ -e /var/run/docker.pid ]; do sleep 1; done'
+}
+brun sh -euc '
+  truncate -s 8G /var/lib/duckyard-agent.img
+  mkfs.xfs -q /var/lib/duckyard-agent.img
+  install -d /var/lib/duckyard-agent
+  mount -o loop /var/lib/duckyard-agent.img /var/lib/duckyard-agent
+  chmod 0700 /var/lib/duckyard-agent'
+bstart_engine
+bdocker info --format '{{.ServerVersion}} {{.Driver}} {{.ID}}'
+docker cp "$ca" "$dind_ctr:/etc/duckyard-e2e-ca.crt"
+brun sh -c 'umask 077; cat >/var/lib/duckyard-agent/enrollment-token' <"$run_root/enrollment-token-b"
+bstart_agent() {
+  docker exec -d "$dind_ctr" sh -c 'exec duckyard-agent "$@" >>/var/log/duckyard-agent.log 2>&1' sh \
+    --server "$agent_base" --ca /etc/duckyard-e2e-ca.crt --name e2e-b \
+    --state-dir /var/lib/duckyard-agent --docker-socket /var/run/docker.sock --heartbeat-interval 4s "$@"
+}
+bstop_agent() {
+  brun sh -c 'pkill -TERM -x duckyard-agent; while pgrep -x duckyard-agent >/dev/null; do sleep 1; done'
+}
+bstart_agent --enrollment-token-file /var/lib/duckyard-agent/enrollment-token
+brun tail -n 20 /var/log/duckyard-agent.log
+```
+
+`enrollment-token-b` 是为 `e2e-b` 另生成的令牌，生成和保存方式同主 Host。需要 Probe 等本地镜像时用 `docker save duckyard-e2e/probe:1.0.0 duckyard-e2e/worker:1.0.0 | bdocker load` 预置。在 dind Host 上取证时，把前文模板里的 `docker`、`hrun`、`start_agent`、`stop_agent` 换成 `bdocker`、`brun`、`bstart_agent`、`bstop_agent`。`bstop_engine`、`bstart_engine` 相当于停启 Docker 单元：容器随 dockerd 停止，恢复时按重启策略启动。
+
+### systemd machine
+
+D01、D02 验证由 systemd 启动的 Agent，在每轮新建的 OrbStack Linux machine 中执行。两项都会安装正式单元、服务用户、`/etc/duckyard` 和镜像，需要从干净状态开始；[测试环境规则](../AGENTS.md#测试环境)也要求测试结束后清理本任务创建的资源，所以 machine 在两项取证后删除，不长期保留。
+
+machine 以 `--isolated` 创建，不挂载 Mac 的 `/Users`、`/private`、`/Volumes` 等目录，也没有暴露其他 machine 和默认引擎卷的 `/mnt/machines`。它与默认引擎共用 OrbStack 的 VM 和内核，但有自己的 systemd、网络命名空间和 Docker Engine。machine 内监听 `127.0.0.1` 的端口由 OrbStack 转发到 Mac 的 `127.0.0.1`。
+
+```bash
+machine="duckyard-e2e-$run"
+machine_root="/var/tmp/duckyard-e2e-$run"
+orb list
+# 如存在同名 machine，先改本轮命名。
+orb create --isolated --arch arm64 --cpus 2 --memory 4G --disk 24G ubuntu:noble "$machine"
+mrun() { orb -m "$machine" -w / "$@"; }
+mdocker() { mrun docker --host unix:///var/run/docker.sock "$@"; }
+mrun sudo -n sh -euc '
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  . /etc/os-release
+  printf "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: %s\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n" \
+    "$VERSION_CODENAME" >/etc/apt/sources.list.d/docker.sources
+  apt-get update -qq
+  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin "$1"
+  usermod -aG docker "$2"
+' sh "$compose_pkg" "$(mrun id -un)"
+mrun install -d -m 0700 "$machine_root"
+mrun uname -sm
+mrun ps -p 1 -o comm=
+mrun sh -c 'test ! -e /Users && test ! -e /mnt/mac && test ! -e /mnt/machines'
+mrun systemctl show docker.service docker.socket --property=Id,LoadState,ActiveState
+mdocker compose version --short
+mdocker info --format '{{.ServerVersion}} {{.OSType}} {{.Architecture}}'
+```
+
+`mrun` 固定 `-w /`：`orb` 默认沿用 Mac 的当前目录，isolated machine 中没有该路径时改用用户主目录。`orb create` 不改变 Docker context，machine 内的引擎只经 `mdocker` 访问。D01、D02 取证后执行 `orb delete -f "$machine"`，再用 `orb list` 和 `lsof` 确认 machine 及其转发端口已消失。
 
 ## 测试数据
 
 ### 有可观察响应的测试包
 
-主路径用仓库自带 Whoami，用运行号构造两个不同的 `HOSTNAME`。HTTP `GET /` 为 `200` 且响应包含当前名称。保留包默认的 `APP_PORT` 和 `BIND_ADDRESS`，安装时传入 `HOST_PORT=$who_port`。镜像按仓库中的 digest 拉取，确认支持 VM 架构。[内置包](../catalog/whoami/app.yaml) · [Whoami Compose](../catalog/whoami/compose.yaml)
+主路径用仓库自带 Whoami，用运行号构造两个不同的 `HOSTNAME`。HTTP `GET /` 为 `200` 且响应包含当前名称。保留包默认的 `APP_PORT` 和 `BIND_ADDRESS`，安装时传入 `HOST_PORT=$who_port`。镜像按仓库中的 digest 拉取，确认支持 Host 架构。[内置包](../catalog/whoami/app.yaml) · [Whoami Compose](../catalog/whoami/compose.yaml)
 
-另建 `e2e-probe` 验证存储、Secret、多服务终端、健康与回滚。先执行 `fixture="$run_root/fixtures"` 和 `mkdir -p "$fixture/image" "$fixture/repo/packages/probe"`。以下文件保存到 image 目录并打包到 VM。
+另建 `e2e-probe` 验证存储、Secret、多服务终端、健康与回滚。先执行 `fixture="$run_root/fixtures"` 和 `mkdir -p "$fixture/image" "$fixture/repo/packages/probe"`。以下文件保存到 image 目录，作为默认引擎上的构建上下文。
 
 ```python
 # image/probe.py
@@ -309,16 +417,14 @@ CMD ["python3", "-c", "import time; time.sleep(86400)"]
 ```
 
 ```bash
-vm install -d -m 0700 "$vm_root/image"
-tar -C "$fixture/image" -cf - . | vm tar -C "$vm_root/image" -xf -
 base_tag=python:3.12-alpine
-dvm pull "$base_tag"
-base_digest=$(dvm image inspect --format '{{index .RepoDigests 0}}' "$base_tag")
+docker pull "$base_tag"
+base_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base_tag")
 printf '%s\n' "$base_digest" >"$run_root/evidence/probe-base.txt"
-dvm build --build-arg "BASE=$base_digest" --target probe \
-  -t duckyard-e2e/probe:1.0.0 "$vm_root/image"
-dvm build --build-arg "BASE=$base_digest" --target worker \
-  -t duckyard-e2e/worker:1.0.0 "$vm_root/image"
+docker build --label "duckyard-e2e=$run" --build-arg "BASE=$base_digest" --target probe \
+  -t duckyard-e2e/probe:1.0.0 "$fixture/image"
+docker build --label "duckyard-e2e=$run" --build-arg "BASE=$base_digest" --target worker \
+  -t duckyard-e2e/worker:1.0.0 "$fixture/image"
 ```
 
 重跑可把 `base_tag` 换成已记录的 digest。保留两份本地镜像 ID 及 worker 的 `bash --version`。镜像须以包中完全相同的名称预置在本轮 Engine。镜像构建用于提供测试数据，App 的 Compose Project 一律由正常安装入口创建。[镜像与包约束](app-package.md#受控-compose) · [Agent Compose 调用](../internal/agent/operations.go)
@@ -371,7 +477,7 @@ services:
 
 ### 可反复变更的本地 Git 来源
 
-复用 Probe 和内置 Whoami，创建一个只在本机和本轮 VM 使用的 Git 仓库。各来源可以指向同一测试快照，安装时记录实际 `sourceId`、版本和快照 commit。测试用的 Git 身份和 key 独立于日常账户。
+复用 Probe 和内置 Whoami，创建一个只在本机和本轮测试容器使用的 Git 仓库。各来源可以指向同一测试快照，安装时记录实际 `sourceId`、版本和快照 commit。测试用的 Git 身份和 key 独立于日常账户。
 
 ```bash
 repo="$fixture/repo"
@@ -413,7 +519,7 @@ M05 构造 B 时，将 `probe/app.yaml` 的版本改为 `1.1.0`，将 `MESSAGE` 
 
 ### 托管启动测试包
 
-A07、F08 使用独立的 file Marketplace。复用 Probe 镜像、HTTP 响应和声明式数据，在同一实例目录中放置控制文件。执行到用例指定的门槛后，再从 VM 创建对应控制文件。[依赖和初始化契约](app-package.md#依赖与初始化)
+A07、F08 使用独立的 file Marketplace。复用 Probe 镜像、HTTP 响应和声明式数据，在同一实例目录中放置控制文件。执行到用例指定的门槛后，再用 `hrun` 创建对应控制文件。[依赖和初始化契约](app-package.md#依赖与初始化)
 
 ```bash
 managed_repo="$fixture/managed-market"
@@ -485,7 +591,7 @@ g -C "$managed_repo" commit -m 'managed startup fixture'
 managed_url=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$managed_repo")
 ```
 
-开始运行 A07 或 F08 时，在 **Catalog → Marketplaces** 添加 `$managed_url`，记录返回的来源 ID 和 commit。两项用例各选独立实例 ID 和 VM 空闲端口，安装 `e2e-managed-startup` `1.0.0`，传入本轮 `RUN_MARKER` 和测试 `API_SECRET`。从实例详情 API 取得 `deploymentId`，控制文件路径为 `$agent_state/deployments/<deploymentId>/data/data/`。通过 VM 内的 `touch` 创建文件，按 Compose Project 和服务标签定位指定实例的容器。用 `docker inspect` 记录指定容器的状态、退出码和启动时间。[Engine 验收方法](#engine-验收方法)
+开始运行 A07 或 F08 时，在 **Catalog → Marketplaces** 添加 `$managed_url`，记录返回的来源 ID 和 commit。两项用例各选独立实例 ID 和 Host 空闲端口，安装 `e2e-managed-startup` `1.0.0`，传入本轮 `RUN_MARKER` 和测试 `API_SECRET`。从实例详情 API 取得 `deploymentId`，控制文件路径为 `$agent_state/deployments/<deploymentId>/data/data/`。通过 `hrun touch` 创建文件，按 Compose Project 和服务标签定位指定实例的容器。用 `docker inspect` 记录指定容器的状态、退出码和启动时间。[Engine 验收方法](#engine-验收方法)
 
 ### HTTPS 认证 fixture
 
@@ -609,24 +715,34 @@ printf '%s\n' "$git_pid" >"$run_root/git.pid"
 
 ### SSH 认证 fixture
 
-在本轮 VM 的 Git/sshd 上提供 A 的只读副本。下述命令针对新 profile 的 VM 用户，写入的是该 VM 的 `authorized_keys`。VM 镜像须有 `git-upload-pack`，sshd 须接受该用户的公钥登录。使用 Lima 生成的回环 SSH 入口和 VM 的已知公开主机密钥。
+用本轮 sshd 容器提供 A 的只读副本。容器把 22 端口发布到引擎回环，OrbStack 转发到 Mac 的 `127.0.0.1:$ssh_port`，Mac 上的 Server 经此访问。主机密钥在容器启动时生成。
 
 ```bash
-ssh_cfg="$HOME/.colima/_lima/colima-$profile/ssh.config"
-ssh_alias=$(awk '$1=="Host" {print $2; exit}' "$ssh_cfg")
-ssh -G -F "$ssh_cfg" "$ssh_alias" 2>/dev/null | awk '$1=="hostname" || $1=="port"'
-ssh_port=$(ssh -G -F "$ssh_cfg" "$ssh_alias" 2>/dev/null | awk '$1=="port" {print $2}')
-ssh_user=$(vm id -un)
-upload_pack=$(vm which git-upload-pack)
-case "$upload_pack" in /*) ;; *) exit 1 ;; esac
+sshd_image="duckyard-e2e/sshd:$run"
+sshd_ctr="duckyard-e2e-$run-sshd"
+mkdir -p "$fixture/sshd-image"
+cat >"$fixture/sshd-image/Dockerfile" <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-server git \
+ && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+ && useradd -m -p '*' -s /bin/sh git \
+ && install -d -m 0700 -o git -g git /home/git/.ssh \
+ && install -d -m 0755 /run/sshd /srv/git
+CMD ["sh", "-c", "ssh-keygen -A >/dev/null && exec /usr/sbin/sshd -D -e -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no"]
+DOCKERFILE
+docker build --label "duckyard-e2e=$run" -t "$sshd_image" "$fixture/sshd-image"
+docker run -d --name "$sshd_ctr" --label "duckyard-e2e=$run" -p "127.0.0.1:$ssh_port:22" "$sshd_image"
 ssh-keygen -q -t ed25519 -N '' -C "duckyard-e2e-$run" -f "$fixture/git-ssh-key"
-tar -C "$fixture" -cf - market.git | vm tar -C "$vm_root" -xf -
-vm mv "$vm_root/market.git" "$vm_root/ssh-market.git"
+tar -C "$fixture" -cf - market.git | docker exec -i "$sshd_ctr" tar -C /srv/git -xf -
+docker exec "$sshd_ctr" sh -c 'mv /srv/git/market.git /srv/git/ssh-market.git && chown -R git:git /srv/git'
 {
-  printf 'restrict,command="%s %s" ' "$upload_pack" "$vm_root/ssh-market.git"
+  printf 'restrict,command="/usr/bin/git-upload-pack /srv/git/ssh-market.git" '
   cat "$fixture/git-ssh-key.pub"
-} | vm sh -c 'umask 077; mkdir -p "$HOME/.ssh"; cat >>"$HOME/.ssh/authorized_keys"'
-vm cat /etc/ssh/ssh_host_ed25519_key.pub |
+} | docker exec -i "$sshd_ctr" sh -c \
+  'umask 077; cat >/home/git/.ssh/authorized_keys; chown git:git /home/git/.ssh/authorized_keys'
+docker exec "$sshd_ctr" sh -c \
+  'until [ -s /etc/ssh/ssh_host_ed25519_key.pub ]; do sleep 1; done; cat /etc/ssh/ssh_host_ed25519_key.pub' |
   awk -v host="[127.0.0.1]:$ssh_port" '{print host,$1,$2}' >"$fixture/git-known-hosts"
 cat >"$fixture/git-ssh.config" <<CONF
 Host 127.0.0.1 duckyard-e2e-ssh
@@ -640,25 +756,25 @@ Host 127.0.0.1 duckyard-e2e-ssh
   StrictHostKeyChecking yes
 CONF
 g config --file "$git_cfg" core.sshCommand "ssh -F \"$fixture/git-ssh.config\""
-ssh_url="ssh://$ssh_user@127.0.0.1:$ssh_port$vm_root/ssh-market.git"
-scp_url="$ssh_user@duckyard-e2e-ssh:$vm_root/ssh-market.git"
+ssh_url="ssh://git@127.0.0.1:$ssh_port/srv/git/ssh-market.git"
+scp_url="git@duckyard-e2e-ssh:/srv/git/ssh-market.git"
 ```
 
-若生成的配置路径或绑定地址不同，从该 profile 的 Lima 配置取得实际值再继续。VM 重建后重取其主机公钥、端口及用户。[Git URL 与配置](operations.md#marketplace-来源)
+sshd 日志用 `docker logs "$sshd_ctr"` 读取。容器重建后重取主机公钥。[Git URL 与配置](operations.md#marketplace-来源)
 
 ## 执行与取证约定
 
-按以下顺序执行。保留 Whoami 和 Probe 到 A06，故障用例使用新的实例 ID 和 VM 空闲端口。每个 ID 带本轮 `$run` 后缀。失败后先完成该用例的恢复与清理，再执行依赖它的用例。
+按以下顺序执行。保留 Whoami 和 Probe 到 A06，故障用例使用新的实例 ID 和 Host 空闲端口。每个 ID 带本轮 `$run` 后缀。失败后先完成该用例的恢复与清理，再执行依赖它的用例。
 
 需要切换 Host 维护状态、停启共享组件或停启 Engine 的用例应独占对应环境。并行用例使用各自的实例、端口和浏览器 profile，并等共享 Host 恢复 Active、Online、Ready 后再提交新安装。
 
 1. 记录环境预检，跑 E01–E05 与 M01–M04。
 2. 用 Whoami 跑 A01–A03。用 HTTPS 来源的 A 快照安装 A04 的 Probe，保存来源、版本、初始 Release 和数据。
 3. 跑 M05、M06，完成 A04 中既有 Release 和 Secret 的断言。保留固定在 A 的 file 来源供 F05、F06 和 A08 使用。
-4. 跑 A05 和 T01–T03，再跑 F01–F07。复核应用稳定后跑 A06。
-5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。用固定的 file 来源跑 A08。M07 使用独立的可移动 ref，保持包版本不变。H01、D01、D02 可单独起状态运行。
+4. 跑 A05 和 T01–T03，再跑 F01–F07，其中 F03 在 dind Host 上。复核应用稳定后跑 A06。
+5. 用独立来源跑 A07 和 F08。F08 独占该 Host 的 Agent。用固定的 file 来源在 dind Host 上跑 A08。M07 使用独立的可移动 ref，保持包版本不变。H01、D01、D02 可单独起状态运行。
 
-用 `var/e2e/<run>/evidence/<case>/` 保存各表列出的证据。每条用例记录命令或 UI 动作、UTC 时间、退出码/HTTP 状态、目标 profile/Host、结论 `PASS`、`FAIL` 或 `BLOCKED`。写操作保存请求中的非敏感字段、响应 `operationId`、`Location` 与最终响应。只保留 Agent、Server、Docker 日志的相关片段。令牌、口令、会话 Cookie、环境明文、Agent journal、数据库与 TLS/SSH 私钥留在私有运行目录。屏幕截图避开输入或显示凭据的页面。
+用 `var/e2e/<run>/evidence/<case>/` 保存各表列出的证据。每条用例记录命令或 UI 动作、UTC 时间、退出码/HTTP 状态、目标 Host、结论 `PASS`、`FAIL` 或 `BLOCKED`。写操作保存请求中的非敏感字段、响应 `operationId`、`Location` 与最终响应。只保留 Agent、Server、Docker 日志的相关片段。令牌、口令、会话 Cookie、环境明文、Agent 日志、数据库与 TLS/SSH 私钥留在私有运行目录。屏幕截图避开输入或显示凭据的页面。
 
 ### 提交和等待
 
@@ -710,10 +826,10 @@ wait_op "$op" succeeded "$case_dir/operation.json"
 api "$instance" >"$case_dir/instance.json"
 project=$(jq -er .composeProject "$case_dir/instance.json")
 deployment=$(jq -er .deploymentId "$case_dir/instance.json")
-dvm ps -a --filter "label=com.docker.compose.project=$project" \
+docker ps -a --filter "label=com.docker.compose.project=$project" \
   --format '{{.ID}} {{.Status}} {{.Ports}} {{.Label "com.docker.compose.service"}}' \
   >"$case_dir/containers.txt"
-vm curl --noproxy '*' --max-time 5 -fsS -w '\nHTTP %{http_code}\n' \
+hrun curl --noproxy '*' --max-time 5 -fsS -w '\nHTTP %{http_code}\n' \
   "http://127.0.0.1:$who_port/" >"$case_dir/response.txt"
 grep -F "who-a-$run" "$case_dir/response.txt"
 ```
@@ -734,9 +850,9 @@ api -X DELETE "$instance"
 
 ### Engine 验收方法
 
-- 用 API 返回的 `composeProject` 和 `deploymentId` 对照每个服务，用 `dvm inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$container_id"` 读指定字段。需要 Compose `ps` 时，在该 VM 读取 journal 中指定部署的 `runtime.generation`，用 `agent_docker compose --project-directory "$agent_state/deployments/$deployment" --env-file /dev/null --project-name "$project" -f "$agent_state/deployments/$deployment/compose-$recipe_generation.yaml" ps --all`。运行时 recipe 代次可早于 Server 的部署代次，例如失败回滚或停止。保存 Compose 输出，避免归档完整配置。
-- 核对已发布端口为 `127.0.0.1:<port>` 且目标正确。停止和卸载后执行 `vm sh -c 'curl --noproxy "*" --max-time 5 -sS -o /dev/null -w "HTTP %{http_code} " "$1"; printf "curl exit %s\n" "$?"' sh "http://127.0.0.1:$port/"`，期望 `HTTP 000 curl exit 7`。在 VM 内记录退出码，因为 Colima SSH 可能转换它。HTTP 503 是端口可达的应用响应。
-- 卸载后用 `dvm ps -aq --filter "label=com.docker.compose.project=$project"` 和 `dvm network ls -q --filter "label=com.docker.compose.project=$project"` 验证项目容器和网络都清理。Agent 成功确认的是 Compose down 和容器已无，网络另取证。Probe 数据验证 `vm cat "$agent_state/deployments/$deployment/data/data/sentinel"`。记录目录仍是普通目录且内容等于安装时标记。
+- 用 API 返回的 `composeProject` 和 `deploymentId` 对照每个服务，用 `docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$container_id"` 读指定字段。需要 Compose `ps` 时，从状态目录读取 journal 中指定部署的 `runtime.generation`，用 `agent_docker compose --project-directory "$agent_state/deployments/$deployment" --env-file /dev/null --project-name "$project" -f "$agent_state/deployments/$deployment/compose-$recipe_generation.yaml" ps --all`。运行时 recipe 代次可早于 Server 的部署代次，例如失败回滚或停止。保存 Compose 输出，避免归档完整配置。
+- 核对已发布端口为 `127.0.0.1:<port>` 且目标正确。停止和卸载后执行 `hrun sh -c 'curl --noproxy "*" --max-time 5 -sS -o /dev/null -w "HTTP %{http_code} " "$1"; printf "curl exit %s\n" "$?"' sh "http://127.0.0.1:$port/"`，期望 `HTTP 000 curl exit 7`。HTTP 503 是端口可达的应用响应。
+- 卸载后用 `docker ps -aq --filter "label=com.docker.compose.project=$project"` 和 `docker network ls -q --filter "label=com.docker.compose.project=$project"` 验证项目容器和网络都清理。Agent 成功确认的是 Compose down 和容器已无，网络另取证。Probe 数据验证 `hrun cat "$agent_state/deployments/$deployment/data/data/sentinel"`。记录目录仍是普通目录且内容等于安装时标记。
 
 ## 用例
 
@@ -746,13 +862,13 @@ api -X DELETE "$instance"
 
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
 | --- | --- | --- | --- |
-| E01 Server、Web 和 TLS | 新 profile、构建产物和空 Server 状态，按准备步骤启动。Mac 与 VM 分别访问 `/healthz`，打开真实 HTTPS 首页及其 bundle。在未加入测试 CA 的客户端重复一次 | 两条受信任路径返回 200/`ok`，UI 渲染登录页、静态资源 200；未信任 CA 的请求在 TLS 阶段失败。Agent 实际 URL 的 SAN 可验证 | `E01/` 保存两端 HTTP/证书摘要、浏览器非敏感 Network 截图与 Server 启动记录，保留服务供后续使用 |
+| E01 Server、Web 和 TLS | 本轮 Host、构建产物和空 Server 状态，按准备步骤启动。Mac 与引擎主机网络中的容器分别访问 `/healthz`，打开真实 HTTPS 首页及其 bundle。在未加入测试 CA 的客户端重复一次 | 两条受信任路径返回 200/`ok`，UI 渲染登录页、静态资源 200；未信任 CA 的请求在 TLS 阶段失败。Agent 实际 URL 的 SAN 可验证 | `E01/` 保存两端 HTTP/证书摘要、浏览器非敏感 Network 截图与 Server 启动记录，保留服务供后续使用 |
 | E02 管理员会话 | E01，准备本轮正确密码和错误值。浏览器访问受保护页，错密码后正确登录，并验证退出。用 API 发无认证请求、带 Basic 的请求、带错误 `Origin` 的合法测试写请求 | 无会话 `401 AUTH_REQUIRED`；错密码 `401 INVALID_PASSWORD`；正确登录并进入受保护页，Cookie 属性为 Secure、HttpOnly、SameSite=Strict，退出 `204` 后受保护页回到登录；Basic 正常，跨源写入 `403 CROSS_ORIGIN` | `E02/` 保存状态/错误码与去值后的 Cookie 属性。关闭额外会话，重新为后续用例登录 |
-| E03 真实 Agent 注册 | E01/E02、VM 系统级 Compose v2。从空 Applications 点 **Register host** 打开注册对话框。生成 `e2e-a` 令牌，用 **Copy token** 传到本轮文件，按命令模板填写本轮参数并启动 Linux Agent。分别读 Hosts UI 和 `GET /hosts/{id}` | 令牌响应 `201` 且有到期时间，复制给出反馈，复制内容可用于注册。命令包含 Server 地址、公开 CA、状态目录及令牌文件参数，界面指出 Online 和 Ready 两项就绪条件。Agent 日志出现一个 Host ID，Host 达到 `online/ready/active`，OS=`linux`、架构与 VM 一致（本例为 `arm64`）、当前 Agent 终端能力出现，`lastSeen` 继续更新 | `E03/` 保存 Host JSON、Agent 注册和 heartbeat 侧证。保留 Agent 和状态，按下一用例处理令牌并清空测试剪贴板 |
-| E04 注册重放和鉴权 | E03 令牌有效期内，用 VM 内本轮 `enrollment.csr`，另生成测试 CSR。调用 `POST /api/v1/agent/enroll`。另用错令牌，或令一个未兑换令牌自然到期后使用。用 Agent CLI 分别从独立空状态目录提交错令牌和已领取令牌。以管理员访问 Agent 专用 heartbeat 路径，使用 Agent 客户端证书访问管理路由 | 同 token+同公钥 `201` 且 Host ID 和证书指纹相同；另一公钥 `409 TOKEN_USED`；错值/到期 `401 INVALID_ENROLLMENT_TOKEN`。CLI 两次退出码均为 1，分别提示生成新令牌和使用原 Agent 状态目录，输出无令牌。管理员凭据单独访问 Agent 路由 `401 AGENT_CERTIFICATE_REQUIRED`；Agent 证书单独访问管理路由 `401 AUTH_REQUIRED` | `E04/` 保存状态码、Host 数量和指纹。CSR 重放正文在本轮私有目录中处理，清理多余测试 key 和令牌文件 |
-| E05 Host 管理与资源 | E03 Online/Ready。Hosts 列表进入详情，Edit host 把标签改为 `{"lane":"e2e"}`，设为 Maintenance；Catalog 试选它，API 对该 Host 请求新安装。恢复 Active，并用 API 验证省略标签和 `{}` 清空、非法状态/空标签键。A01 后在 Maintenance 验证已有应用可执行 Stop/Start | 标签原样显示，整体替换并持久，省略保留；维护 Host UI 不可选，API `409 HOST_MAINTENANCE`。非法写返回 `422` 和对应问题码。现有实例操作仍可用。Host `/stats` 与 `/system/status`、`/system/resources` 有正确计数、容量和可用样本，Host 的 `/instances` 归属正确 | `E05/` 保存管理状态前后 JSON、UI 目标选项、资源样本和归属。恢复 Active，清空测试 labels |
+| E03 真实 Agent 注册 | E01/E02、Host 镜像中的系统级 Compose v2。从空 Applications 点 **Register host** 打开注册对话框。生成 `e2e-a` 令牌，用 **Copy token** 传到本轮文件，按命令模板填写本轮参数并启动 Linux Agent。分别读 Hosts UI 和 `GET /hosts/{id}` | 令牌响应 `201` 且有到期时间，复制给出反馈，复制内容可用于注册。命令包含 Server 地址、公开 CA、状态目录及令牌文件参数，界面指出 Online 和 Ready 两项就绪条件。Agent 日志出现一个 Host ID，Host 达到 `online/ready/active`，OS=`linux`、架构与 Host 一致（本例为 `arm64`）、当前 Agent 终端能力出现，`lastSeen` 继续更新 | `E03/` 保存 Host JSON、Agent 注册和 heartbeat 侧证。保留 Agent 和状态，按下一用例处理令牌并清空测试剪贴板 |
+| E04 注册重放和鉴权 | E03 令牌有效期内，用状态卷中本轮的 `enrollment.csr`，另生成测试 CSR。调用 `POST /api/v1/agent/enroll`。另用错令牌，或令一个未兑换令牌自然到期后使用。用 Agent CLI 分别从独立空状态目录提交错令牌和已领取令牌。以管理员访问 Agent 专用 heartbeat 路径，使用 Agent 客户端证书访问管理路由 | 同 token+同公钥 `201` 且 Host ID 和证书指纹相同；另一公钥 `409 TOKEN_USED`；错值/到期 `401 INVALID_ENROLLMENT_TOKEN`。CLI 两次退出码均为 1，分别提示生成新令牌和使用原 Agent 状态目录，输出无令牌。管理员凭据单独访问 Agent 路由 `401 AGENT_CERTIFICATE_REQUIRED`；Agent 证书单独访问管理路由 `401 AUTH_REQUIRED` | `E04/` 保存状态码、Host 数量和指纹。CSR 重放正文在本轮私有目录中处理，清理多余测试 key 和令牌文件 |
+| E05 Host 管理与资源 | E03 Online/Ready。Hosts 列表进入详情，Edit host 把标签改为 `{"lane":"e2e"}`，设为 Maintenance；Catalog 试选它，API 对该 Host 请求新安装。恢复 Active，并用 API 验证省略标签和 `{}` 清空、非法状态/空标签键。A01 后在 Maintenance 验证已有应用可执行 Stop/Start | 标签原样显示，整体替换并持久，省略保留；维护 Host UI 不可选，API `409 HOST_MAINTENANCE`。非法写返回 `422` 和对应问题码。现有实例操作仍可用。Host `/stats` 与 `/system/status`、`/system/resources` 有正确计数、容量和可用样本（容量基准见[拓扑](#拓扑与环境准备)），Host 的 `/instances` 归属正确 | `E05/` 保存管理状态前后 JSON、UI 目标选项、资源样本和归属。恢复 Active，清空测试 labels |
 
-E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$csr" '{token:($token|rtrimstr("\n")),csr:$csr,name:"e2e-a"}'` 构造正文。用 `openssl ecparam -name prime256v1 -genkey -noout -out "$run_root/other-csr.key"` 和 `openssl req -new -key "$run_root/other-csr.key" -subj /CN=e2e-other -out "$run_root/other.csr"` 生成第二个测试请求。自然过期只需提早生成独立令牌，超过 `expiresAt` 后验证。TLS 客户端证书可在测试 VM 从 `identity.json` 提取 `certificate`，配合本地 `agent-key.pem`，仅在 VM 运行 curl。[CSR 校验](../internal/server/pki.go) · [注册 API](../internal/server/hosts.go)
+E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$csr" '{token:($token|rtrimstr("\n")),csr:$csr,name:"e2e-a"}'` 构造正文。用 `openssl ecparam -name prime256v1 -genkey -noout -out "$run_root/other-csr.key"` 和 `openssl req -new -key "$run_root/other-csr.key" -subj /CN=e2e-other -out "$run_root/other.csr"` 生成第二个测试请求。自然过期只需提早生成独立令牌，超过 `expiresAt` 后验证。TLS 客户端证书可在 Agent 容器内从 `identity.json` 提取 `certificate`，配合同一状态目录的 `agent-key.pem`，仅在该容器内运行 curl。[CSR 校验](../internal/server/pki.go) · [注册 API](../internal/server/hosts.go)
 
 ### Catalog 与 Marketplace
 
@@ -761,10 +877,10 @@ E04 可用 `jq -n --rawfile token "$run_root/enrollment-token" --rawfile csr "$c
 | M01 内置 Catalog 与校验 | E01。搜索 Whoami，清空和搜索无命中。API 查 `GET /api/v1/apps/whoami`，用 `POST /api/v1/apps/validate` 分别校验原 Whoami、Probe 和带越权字段的 Compose | UI 与 API 都出现内置 Whoami `1.0.0`，搜索结果正确。两个有效包 `200 valid=true`，坏包 `422 INVALID_PACKAGE`。校验前后 Catalog、实例及项目无变化 | `M01/` 保存 Catalog、校验问题码和资源对照。删除临时无效文件 |
 | M02 file 来源、ref 与来源身份 | fixture A。UI 添加 `$file_url`，Ref `fixture-a`，再以 A 完整 commit 注册一个来源。在各来源行点 **Browse packages** 并搜索 Whoami，再点 **All packages**。负例用 `same`、不存在的 ref、含 HTTPS userinfo 的地址。用 API 按来源/版本查询同 ID Whoami | 两条正确来源都到 A，短 tag 保存为 `refs/tags/fixture-a`，commit 固定。来源内搜索只显示该来源的 Whoami，全量 Catalog 可见两个 Git 来源和内置 Whoami。`same` 报有歧义，`refs/heads/same` 可用。不存在的 ref `422 MARKETPLACE_IMPORT_FAILED`，不支持的 URL `422 INVALID_REPOSITORY_URL`。Git 详情遗漏版本 `400 VERSION_REQUIRED`，错误组合 `404 APP_NOT_FOUND`；内置和 Git 来源的不同默认值可见 | `M02/` 保存来源 ID、规范化 ref、commit 和校验响应。保留一个 pin A 的 file 来源供 F05/F06，移除其余临时来源 |
 | M03 私有 HTTPS | E01 与 smart HTTPS fixture，helper 先读错密码。UI 添加 `$https_url`，Ref 留空；用 API 核对来源列表。切换为正确测试密码后从 UI 重试 | 错密码 UI 显示 Git 鉴权错误，API 等价为 `422 MARKETPLACE_IMPORT_FAILED`，来源无记录，测试口令无回显。正确密码添加 `201`，来源在 A，Catalog 可按来源辨认。`git http-backend` 实际收到 upload-pack | `M03/` 保存错误/成功响应、两次列表和 fixture 的脱敏日志，保留正确凭据和来源给 A04/M05 |
-| M04 私有 SSH | 本轮 VM 只读仓库、专用 key 和 known_hosts。UI 输入 `$ssh_url` 添加，移除后再输入 `$scp_url` 添加。需要验证错误 key 时生成同轮未授权 key，暂换 SSH 配置的 IdentityFile，或用同一来源的 Sync 验证 | 两种写法都经真实 sshd 拉取 A，来源列表保存所填写法。未授权 key 拒绝，失败诊断不包含密钥或原始远端输出；恢复 key 后可再次同步 | `M04/` 保存 URL、commit、成功/失败状态和 sshd 脱敏片段，移除 SSH 来源，保留 VM 凭据仅供本轮 |
+| M04 私有 SSH | 本轮 sshd 容器的只读仓库、专用 key 和 known_hosts。UI 输入 `$ssh_url` 添加，移除后再输入 `$scp_url` 添加。需要验证错误 key 时生成同轮未授权 key，暂换 SSH 配置的 IdentityFile，或用同一来源的 Sync 验证 | 两种写法都经真实 sshd 拉取 A，来源列表保存所填写法。未授权 key 拒绝，失败诊断不包含密钥或原始远端输出；恢复 key 后可再次同步 | `M04/` 保存 URL、commit、成功/失败状态和 sshd 脱敏片段，移除 SSH 来源，sshd 容器和密钥仅供本轮 |
 | M05 同步、并发和坏快照 | A04 已从 HTTPS A 安装 Probe。提交 B，UI Sync。再提交坏快照，以 `hold-sync` 门槛并发发两次 Sync。在第一请求挂起时查询 Catalog，再释放门槛。提交修复 C 并同步 | B 更新来源 commit 和可选包版本。阻塞期间仍读到 B；并发第二请求 `409 MARKETPLACE_SYNC_IN_PROGRESS`；第一请求校验失败 `422 MARKETPLACE_SYNC_FAILED`，`commit`、`syncedAt`、包仍为 B，`syncError` 更新。修复后 commit 到 C 且错误清除。已安装 A 实例始终保留其版本、响应和 Release | `M05/` 保存 A/B/坏/C SHA、两次响应、同步前/中/后快照和 A 实例探测。移除门槛文件，保留修复后的 fixture |
 | M06 移除来源 | M05、Probe 仍由 A Release 运行。UI Remove HTTPS 来源并确认，对比 `GET /marketplaces`、Catalog 和固定 file 来源。用已移除来源的 ID 请求包详情/安装 | 删除 `204`，已移除来源和包从列表消失，旧来源查包/新安装返回 `404 APP_NOT_FOUND`。其他来源可用，Probe 仍响应，A04 后半段可继续改配置/重启 | `M06/` 保存删除响应、列表和 Probe HTTP，固定 file 来源留待 F05/F06 |
-| M07 确认安装快照 | 打开来自可移动 ref 的安装表单，记录 commit A，填写 Host、实例 ID、普通值和 Secret。保持表单打开，在另一页同步同版本且配置默认值改变的 B，再提交旧表单 | 安装返回 `409 CATALOG_SNAPSHOT_CHANGED`，没有实例或 Operation。点 **Review updated package** 才显示 B，仍适用的普通值保留，对应 B 的默认值更新，Secret 需重新输入。再次确认返回 `202`，最终 Operation 成功，VM HTTP 返回 B 的内容 | `M07/` 保存 A/B commit、两次安装 HTTP 状态、无旧实例及新实例的 HTTP 和配置证明。卸载本轮实例 |
+| M07 确认安装快照 | 打开来自可移动 ref 的安装表单，记录 commit A，填写 Host、实例 ID、普通值和 Secret。保持表单打开，在另一页同步同版本且配置默认值改变的 B，再提交旧表单 | 安装返回 `409 CATALOG_SNAPSHOT_CHANGED`，没有实例或 Operation。点 **Review updated package** 才显示 B，仍适用的普通值保留，对应 B 的默认值更新，Secret 需重新输入。再次确认返回 `202`，最终 Operation 成功，Host 内 HTTP 返回 B 的内容 | `M07/` 保存 A/B commit、两次安装 HTTP 状态、无旧实例及新实例的 HTTP 和配置证明。卸载本轮实例 |
 
 M05 使用 `POST /api/v1/marketplaces/$source_id/sync`。创建 `$fixture/hold-sync` 前清掉本轮旧的 `sync-entered` 标志。后台启动第一次请求，观察新的 `sync-entered` 后在 25 秒内读取快照并发第二次请求，记下 HTTP 状态，移除 `hold-sync`，最后等待第一次请求。若门槛没命中，记录夹具失败并重跑，避免把两次串行响应当成并发已验证。M02 的 SHA-256 可在本机 Git 支持时追加同样的文件夹具，以 `git init --object-format=sha256` 生成完整 64 位 SHA，验证选中相同格式而无需远端。
 
@@ -773,21 +889,21 @@ M05 可在修复前用原状态重启 Server，核对 B 快照、`syncedAt` 和 
 - **M01/M05 校验变体。** 在独立夹具中分别使用同时含 `Packages` 和 `packages` 的索引，以及仅当目标端口变量与已发布的同协议端口冲突时才能匹配探测的包。工作区 `validate --json` 应退出 1 并指明问题位置；同步相同内容时保留上一份可用快照。
 - **M02/M05/M06 列表重读变体。** 仅对写入成功后紧接的来源列表 GET 注入 503。确认新增来源仍可见、同步保留已确认的 commit、移除的来源不再可操作。解除注入并点 **Retry**，核对列表与 Server 一致。另记录故障注入，不能将模拟的 503 记成 Git 故障。
 - **M05 同步回执乱序。** 在同一成功快照上依次制造两次原因不同的失败。仅延迟第一次 422 到达浏览器的时间，等另一页面完成第二次同步，在原页面同步另一来源以重读列表，再放行第一次 422，并对紧接的列表 GET 注入 503。另测先读到第一次失败再收到第二次 422 的顺序。两种情况下都应显示较大 `syncRevision` 对应的错误，保留上次成功的 commit。记录两份回执、列表和故障注入；解除注入后核对 **Retry** 结果。
-- **M02–M04 Gitlink 变体。** 在本轮夹具的不同 ref 中，分别用 `git update-index --add --replace --cacheinfo "160000,$test_oid,$gitlink_path"` 把根索引、包文件或其祖先目录替换为指向测试 commit 的 Gitlink。提交已暂存的索引，不重新 `git add`。把测试 ref 更新到本轮 `$fixture/market.git`，若走 SSH 则同步更新 VM 中的 `ssh-market.git` 副本。用 `git ls-tree` 确认相应副本中的模式 `160000`。导入时，根索引和包文件应报告不是普通文件，祖先则应报告该路径不是目录；均为 `422 MARKETPLACE_IMPORT_FAILED`，无新来源。
+- **M02–M04 Gitlink 变体。** 在本轮夹具的不同 ref 中，分别用 `git update-index --add --replace --cacheinfo "160000,$test_oid,$gitlink_path"` 把根索引、包文件或其祖先目录替换为指向测试 commit 的 Gitlink。提交已暂存的索引，不重新 `git add`。把测试 ref 更新到本轮 `$fixture/market.git`，若走 SSH 则同步更新 sshd 容器中的 `ssh-market.git` 副本。用 `git ls-tree` 确认相应副本中的模式 `160000`。导入时，根索引和包文件应报告不是普通文件，祖先则应报告该路径不是目录；均为 `422 MARKETPLACE_IMPORT_FAILED`，无新来源。
 - **M03 缺失凭据变体。** 保持同一个 HTTPS 源和 CA，在独立测试 Server 配置中不设置 helper，再添加相同 ref。确认 TLS 成功、源在无 Authorization 时返回 `401`，Duckyard 返回 `422 MARKETPLACE_IMPORT_FAILED` 及 Git 鉴权诊断，不注册来源。错误凭据变体应在挑战后向源发送 Authorization、仍返回 `401`；取证只记录凭据有无及校验结果，不记录值。
 
 ### App 生命周期与观察
 
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
 | --- | --- | --- | --- |
-| A01 真实安装和放置 | A Host Online/Ready。Catalog 选择内置 Whoami `1.0.0`、A、唯一 ID 和 `HOSTNAME=who-a-$run`、`HOST_PORT=$who_port`。进入实例 Overview、Host 详情和 **View operation**。 | `202` 最终 `succeeded`，实例 `running/healthy`，选中 Host 的一个 `web` 容器已运行，VM GET `200` 且含 `who-a-$run`。Applications 搜索/Running、Host 实例列表和 Operation 事件一致。实例 Overview 和 Host 详情的 **Published ports** 均显示 `127.0.0.1:$who_port` 到 `web:80/tcp`。实例页标明回环地址属于目标 Host，提示转发，并提供 **Copy port bindings** | `A01/` 保存安装回执和 UI、Instance/Operation/Events、Compose 服务和端口、VM HTTP。保留 Whoami 到 A06 |
-| A02 幂等、配置和拒绝 | A01。重发原 body 和安装键，再用同键改正文。UI Configuration 放弃一次草稿，然后保存 `HOSTNAME=who-b-$run`。API 测旧 revision、改 immutable `APP_PORT`、`HOST_PORT` 非整数或空补丁 | 同键原正文返回原 Operation，项目唯一；同键异正文 `409 IDEMPOTENCY_CONFLICT`。保存走 `apply_config` 并成功，revision +1，Release ID 更新，VM HTTP `200` 含 `who-b-$run`。旧 revision `409 REVISION_CONFLICT`；不可变字段 `422 IMMUTABLE_CONFIG`；类型错误 `422 CONFIG_VALIDATION_FAILED`；空补丁 `422 INVALID_CONFIG_REQUEST` | `A02/` 保存回执、错误码、旧/新修订号、HTTP 和项目列表。保留新配置 |
+| A01 真实安装和放置 | A Host Online/Ready。Catalog 选择内置 Whoami `1.0.0`、A、唯一 ID 和 `HOSTNAME=who-a-$run`、`HOST_PORT=$who_port`。进入实例 Overview、Host 详情和 **View operation**。 | `202` 最终 `succeeded`，实例 `running/healthy`，选中 Host 的一个 `web` 容器已运行，Host 内 GET `200` 且含 `who-a-$run`。Applications 搜索/Running、Host 实例列表和 Operation 事件一致。实例 Overview 和 Host 详情的 **Published ports** 均显示 `127.0.0.1:$who_port` 到 `web:80/tcp`。实例页标明回环地址属于目标 Host，提示转发，并提供 **Copy port bindings** | `A01/` 保存安装回执和 UI、Instance/Operation/Events、Compose 服务和端口、Host HTTP。保留 Whoami 到 A06 |
+| A02 幂等、配置和拒绝 | A01。重发原 body 和安装键，再用同键改正文。UI Configuration 放弃一次草稿，然后保存 `HOSTNAME=who-b-$run`。API 测旧 revision、改 immutable `APP_PORT`、`HOST_PORT` 非整数或空补丁 | 同键原正文返回原 Operation，项目唯一；同键异正文 `409 IDEMPOTENCY_CONFLICT`。保存走 `apply_config` 并成功，revision +1，Release ID 更新，Host HTTP `200` 含 `who-b-$run`。旧 revision `409 REVISION_CONFLICT`；不可变字段 `422 IMMUTABLE_CONFIG`；类型错误 `422 CONFIG_VALIDATION_FAILED`；空补丁 `422 INVALID_CONFIG_REQUEST` | `A02/` 保存回执、错误码、旧/新修订号、HTTP 和项目列表。保留新配置 |
 | A03 停止、停止态配置、启动、重启 | A02，依次点 Stop，在停止态把 `HOSTNAME` 改为 `who-c-$run`，然后 Start、Restart。在 stopped 时用 API 试 Restart | Stop `succeeded`，期望/观测 stopped，端口不通，Applications 的 Stopped 筛选可见。停止态 Restart `409 INSTANCE_STOPPED`。停止态 PATCH `succeeded` 且不启动容器；Start 和 Restart 均 `succeeded`，HTTP `200` 含 `who-c-$run`，Restart 的 `StartedAt` 或 Engine 事件变化 | `A03/` 分操作保存状态、UI、项目列表、前后启动时间与端口请求。保持运行 |
 | A04 Git Release、Secret 和存储 | M03 的 A。UI 从 HTTPS 来源安装 Probe `1.0.0`，传 `RUN_MARKER=$run`、唯一端口和仅用于测试的 `API_SECRET`。在 M05/M06 后再改 `MESSAGE` 和重启；可另走 API 更新一份由 LF/CRLF 两行组成的测试 Secret | 安装 `succeeded`，`/` 返回初始 message 和 sentinel，两个服务运行。同步和移除以后，旧实例仍可改 `MESSAGE`，新响应包含新值及原 sentinel。实例 GET 仅列 `configuredSecrets` 的键，响应、API/ UI 日志与 Operation 证据不含测试 Secret，输出启动行含 `[redacted]`。多行变体各非空片段均被遮蔽 | `A04/` 保存安装时 sourceId/commit（Catalog API）、Instance 版本、Release 和 revision、前后 HTTP 与安全日志。Probe 留给终端、故障与卸载 |
-| A05 日志、资源与事件流 | A04 运行。UI Logs 用 50/100/200、Refresh 与 Auto-refresh，Overview 刷新 Resources 和查看任务。API 同时读 `logs?tail=1`、`tail=0`、`stats`、`/operations?instanceId=…`，以及 `logs?follow=true` 和 Operation SSE。VM 请求 Probe `/emit` 生成日志 | UI/JSON/SSE 看到 `web` 的标记，`tail=0` 返回 `400 INVALID_LOG_TAIL`。日志 SSE 在新标记出现后收到 `event: log`；操作 SSE `event: operation` 的终态后关闭。以浏览器 Cookie 开的日志流在退出后关闭，独立 Basic 流可继续直到主动取消。资源数值或缺项符合采样语义，健康和任务独立呈现 | `A05/` 保存裁剪 SSE、API 与 UI、VM `/emit`。结束测试流并重新登录 |
-| A06 卸载与保留 | Whoami、Probe 和故障实例已完成其他用例。UI **Uninstall app** 后先 Cancel，复核无任务，再确认；API 对另一实例 DELETE。另试 `?purge=true`、已卸载实例 Start 与复用原实例 ID | `purge` `422 INVALID_ACTION`。正常卸载 `202→succeeded`，全局和 Host 列表移除，按 ID 查询 `uninstalled` 且历史保留。无项目容器与网络，端口连接失败，Probe 原 sentinel 在原目录。已卸载实例 Start `409 INSTANCE_UNINSTALLED`，新安装复用 ID `409 INSTANCE_EXISTS` | `A06/` 保存卸载回执/历史、列表差异、容器/网络空结果、连接退出码和保留数据。全轮验收后清理专用 VM |
-| A07 托管启动与普通重启 | 目标 Host 宣告 `managedStartupSupported`。从 Catalog 安装[托管启动测试包](#托管启动测试包)。确认 `db` 的健康检查为 `starting` 且下游尚未启动。先创建 `allow-migration` 和 `finish-migration`，再创建 `db-ready`。安装成功后在原实例执行 Restart | `db` 就绪后初始化才开始，`setup` 和 `migrate` 均以 0 退出并显示 `completed`。VM 请求 `/` 返回 200 及预期 message 和本轮 sentinel。Restart 后常驻服务重新启动，两个初始化容器的 ID、启动时间及各自的一条记录保持一致，HTTP 恢复 | `A07/` 保存来源 commit、安装和重启 Operation、门槛前后的 Engine 与服务状态、初始化日志行数及 HTTP。按正常入口卸载 |
-| A08 沿用已卸载实例的数据 | Host 宣告 `dataInheritanceSupported`。从固定的 file 来源依次在同一 Host 安装 Probe 实例 X、A、B，使用三个新 ID 和不同的 `RUN_MARKER`。每次传入仅用于测试的 `API_SECRET`，将 `HOST_PORT` 设置为 VM 中的空闲端口。先正常安装并卸载 X，从卸载结果点 **Reinstall with retained data**，选择版本并确认沿用数据后安装 A。卸载 A 后查询 `GET /api/v1/hosts/{id}/retained-data?packageId=e2e-probe`，用另一个新 ID 直接提交 `inheritDataFrom` 为 X 的安装请求，再从 A 沿用数据安装 B | 卸载结果的链接带入原包与 Host。安装表单预选已验证可沿用的 X。A 和 B 安装成功且 `/` 返回 X 写入的 sentinel，各自的 `data/data/sentinel` 内容与 X 相同，直接来源部署下的 `data/` 已移走。A 卸载后，候选列表包括 A 且排除 X，显式选择 X 返回 `409 INHERIT_SOURCE_CLAIMED`，`detail` 指明 A | `A08/` 保存表单中的选择、安装和卸载的 Operation、候选列表、拒绝响应、三个 `deploymentId`、VM HTTP、sentinel 及目录检查。按正常入口卸载 B |
+| A05 日志、资源与事件流 | A04 运行。UI Logs 用 50/100/200、Refresh 与 Auto-refresh，Overview 刷新 Resources 和查看任务。API 同时读 `logs?tail=1`、`tail=0`、`stats`、`/operations?instanceId=…`，以及 `logs?follow=true` 和 Operation SSE。Host 内请求 Probe `/emit` 生成日志 | UI/JSON/SSE 看到 `web` 的标记，`tail=0` 返回 `400 INVALID_LOG_TAIL`。日志 SSE 在新标记出现后收到 `event: log`；操作 SSE `event: operation` 的终态后关闭。以浏览器 Cookie 开的日志流在退出后关闭，独立 Basic 流可继续直到主动取消。资源数值或缺项符合采样语义，健康和任务独立呈现 | `A05/` 保存裁剪 SSE、API 与 UI、Host `/emit`。结束测试流并重新登录 |
+| A06 卸载与保留 | Whoami、Probe 和故障实例已完成其他用例。UI **Uninstall app** 后先 Cancel，复核无任务，再确认；API 对另一实例 DELETE。另试 `?purge=true`、已卸载实例 Start 与复用原实例 ID | `purge` `422 INVALID_ACTION`。正常卸载 `202→succeeded`，全局和 Host 列表移除，按 ID 查询 `uninstalled` 且历史保留。无项目容器与网络，端口连接失败，Probe 原 sentinel 在原目录。已卸载实例 Start `409 INSTANCE_UNINSTALLED`，新安装复用 ID `409 INSTANCE_EXISTS` | `A06/` 保存卸载回执/历史、列表差异、容器/网络空结果、连接退出码和保留数据。全轮验收后按[重跑与清理](#重跑与清理)删除本轮资源 |
+| A07 托管启动与普通重启 | 目标 Host 宣告 `managedStartupSupported`。从 Catalog 安装[托管启动测试包](#托管启动测试包)。确认 `db` 的健康检查为 `starting` 且下游尚未启动。先创建 `allow-migration` 和 `finish-migration`，再创建 `db-ready`。安装成功后在原实例执行 Restart | `db` 就绪后初始化才开始，`setup` 和 `migrate` 均以 0 退出并显示 `completed`。Host 内请求 `/` 返回 200 及预期 message 和本轮 sentinel。Restart 后常驻服务重新启动，两个初始化容器的 ID、启动时间及各自的一条记录保持一致，HTTP 恢复 | `A07/` 保存来源 commit、安装和重启 Operation、门槛前后的 Engine 与服务状态、初始化日志行数及 HTTP。按正常入口卸载 |
+| A08 沿用已卸载实例的数据 | 在 [dind Host](#dind-host) 上执行，Host 宣告 `dataInheritanceSupported`。从固定的 file 来源依次在同一 Host 安装 Probe 实例 X、A、B，使用三个新 ID 和不同的 `RUN_MARKER`。每次传入仅用于测试的 `API_SECRET`，将 `HOST_PORT` 设置为 Host 中的空闲端口。先正常安装并卸载 X，从卸载结果点 **Reinstall with retained data**，选择版本并确认沿用数据后安装 A。卸载 A 后查询 `GET /api/v1/hosts/{id}/retained-data?packageId=e2e-probe`，用另一个新 ID 直接提交 `inheritDataFrom` 为 X 的安装请求，再从 A 沿用数据安装 B | 卸载结果的链接带入原包与 Host。安装表单预选已验证可沿用的 X。A 和 B 安装成功且 `/` 返回 X 写入的 sentinel，各自的 `data/data/sentinel` 内容与 X 相同，直接来源部署下的 `data/` 已移走。A 卸载后，候选列表包括 A 且排除 X，显式选择 X 返回 `409 INHERIT_SOURCE_CLAIMED`，`detail` 指明 A | `A08/` 保存表单中的选择、安装和卸载的 Operation、候选列表、拒绝响应、三个 `deploymentId`、Host HTTP、sentinel 及目录检查。按正常入口卸载 B |
 
 A01/A03 的一次性容器变体在专用 Host 给运行中的测试项目添加一个已退出的 `docker compose run` 容器，以及一个不在包定义中的孤立容器。确认两者仍被 `docker compose ps --all` 列出，但不会改变应用的 `running/healthy`，也不会阻止 Stop 或 Start 的正常验证。保存项目容器清单、实例状态和重新启动后的 HTTP 结果。卸载前只移除孤立容器，保留一次性容器交给卸载清理。
 
@@ -805,7 +921,7 @@ A07 的能力变体使用独立 Host。按 E04 用测试令牌和 P-256 CSR 先�
 
 A07 的副本变体在专用项目中为无发布端口的常驻服务增加一个受管副本，停止其中一个。确认其余副本仍运行，实例为 `degraded/unhealthy`，详情显示未就绪副本的状态；恢复全部副本后再次检查。一次性容器不能作为副本证据。
 
-A05 的乱序变体在专用 VM 暂停 Agent，以本轮 Host 的 mTLS 身份领取新任务。打开 SSE，确认收到 `claimed` 且流仍打开。向 `/api/v1/agent/operations/{id}/events` 先发送 `applying`，再发送同代次且从未上报的 `pulling_images`、重复的 `applying`，最后发送 `checking_health`。四次均返回 `204`；中途 GET 保持 `applying`，最后前进至 `checking_health`；JSON 和 SSE 只出现一次 `applying`，不包含迟到的 `pulling_images`。恢复 Agent 接续该任务，确认同一条 SSE 收到终态后关闭。仅保存请求阶段、代次和响应，不保存 Host 私钥。
+A05 的乱序变体用 `stop_agent` 暂停本轮 Agent，以本轮 Host 的 mTLS 身份领取新任务。打开 SSE，确认收到 `claimed` 且流仍打开。向 `/api/v1/agent/operations/{id}/events` 先发送 `applying`，再发送同代次且从未上报的 `pulling_images`、重复的 `applying`，最后发送 `checking_health`。四次均返回 `204`；中途 GET 保持 `applying`，最后前进至 `checking_health`；JSON 和 SSE 只出现一次 `applying`，不包含迟到的 `pulling_images`。恢复 Agent 接续该任务，确认同一条 SSE 收到终态后关闭。仅保存请求阶段、代次和响应，不保存 Host 私钥。
 
 A05 的已有回退变体先在旧 Server 上向已领取的操作发送 `applying`、`preparing`，确认当前为 `preparing`，但历史保留 `applying`。保留本轮私有状态目录及 CA，换用受验 Server。重发 `applying` 或首次上报 `pulling_images` 均应返回 `204`，操作及历史原样保留；首次上报 `checking_health` 才继续推进。恢复 Agent 完成同一个操作。
 
@@ -823,7 +939,7 @@ A08 的目录缺失变体只用本轮专用测试实例。Stop 后把已有哨�
 | T02 断开、权限和回收 | T01。每个子项重新 Connect。分别测试 `exit 7`、Disconnect、关闭页面、管理员退出、Agent/Server 重启、已有终端时从另一页面 Restart 实例。API 对 Basic 或错误 Origin 提交 session；保留旧容器目标，配置更新重建后用旧代次/ID 创建会话 | 每次断开关联的两个 Docker exec 均停止。正常退出显示 code 7；只断终端时 App 主进程继续提供 HTTP，实例重启后恢复 HTTP。Basic 创建为 `401`，跨源拒绝，旧目标 `409 CONTAINER_REPLACED` 并提示刷新。新目标可再次登录连接 | `T02/` 保存会话列表、Docker `exec_create`/inspect 的安全字段、App 启动时间和请求。恢复 Agent/Server，退出临时会话 |
 | T03 不可用、Degraded 与候选路径 | 用已装 Whoami 试 Auto/手选 `sh`。Probe 的 `worker` 创建 `/tmp/e2e-degraded` 并等待其 Docker health 失败；停 Agent、停 App 或触发 F03 时查询 targets。候选路径变体验证下列镜像 | Whoami 显示无 shell 或指定 shell 不可用；Degraded 实例仍列运行容器并可连。离线、Engine 不可用、无运行容器分别显示对应状态。每个单路径镜像的 Auto 和对应手选都显示实际路径，选择不存在的候选组得到可解释错误。`bash-sh` 变体的 Bash 启动时输出 locale 警告，Auto、`sh` 和 `bash` 仍能连接并执行命令 | `T03/` 保存 targets JSON、实际路径、界面错误、worker 健康、App 请求；删除健康标志，恢复 Agent/实例，卸载变体 |
 
-T03 的候选镜像可在同一 `image/Dockerfile` 追加下列 stage。用 `dvm build --build-arg "BASE=$base_digest" --build-arg "SHELL_VARIANT=$variant" --target shell-variant -t "duckyard-e2e/worker-$variant:1.0.0" "$vm_root/image"` 构建 `bash`、`ash` 和 `busybox`。在创建 A 前为每种复制一份 Probe 包并用唯一 App ID，把 `worker` 镜像换为对应标签，加入 Marketplace 索引。每次安装用独立端口和 ID。T03 的 unsupported 分支需要确实缺少相应协议信号的旧 Agent 构建，当前构建不能产生该条件。
+T03 的候选镜像可在同一 `image/Dockerfile` 追加下列 stage。用 `docker build --label "duckyard-e2e=$run" --build-arg "BASE=$base_digest" --build-arg "SHELL_VARIANT=$variant" --target shell-variant -t "duckyard-e2e/worker-$variant:1.0.0" "$fixture/image"` 构建 `bash`、`ash` 和 `busybox`。在创建 A 前为每种复制一份 Probe 包并用唯一 App ID，把 `worker` 镜像换为对应标签，加入 Marketplace 索引。每次安装用独立端口和 ID。T03 的 unsupported 分支需要确实缺少相应协议信号的旧 Agent 构建，当前构建不能产生该条件。
 
 ```dockerfile
 FROM worker AS shell-variant
@@ -840,7 +956,7 @@ RUN rm -f /bin/sh /usr/bin/sh /bin/ash \
 USER 10001:10001
 ```
 
-`bash-sh` 变体须基于 glibc。把下列内容另存为 `image/shell-locale.Dockerfile`，不要并入共用的 `image/Dockerfile`，以免其他构建也须提供该基础镜像。按下面的命令构建 `duckyard-e2e/worker-bash-sh:1.0.0`，同样复制一份 Probe 包使用它。先用 `dvm run --rm duckyard-e2e/worker-bash-sh:1.0.0 sh -c :` 确认 stderr 有 `setlocale: LC_ALL: cannot change locale`，保存为前置证据。终端不显示就绪前的 shell 输出，所以界面上看不到这条警告。
+`bash-sh` 变体须基于 glibc。把下列内容另存为 `image/shell-locale.Dockerfile`，不要并入共用的 `image/Dockerfile`，以免其他构建也须提供该基础镜像。按下面的命令构建 `duckyard-e2e/worker-bash-sh:1.0.0`，同样复制一份 Probe 包使用它。先用 `docker run --rm duckyard-e2e/worker-bash-sh:1.0.0 sh -c :` 确认 stderr 有 `setlocale: LC_ALL: cannot change locale`，保存为前置证据。终端不显示就绪前的 shell 输出，所以界面上看不到这条警告。
 
 ```dockerfile
 ARG GLIBC_BASE
@@ -860,21 +976,21 @@ CMD ["python3", "-c", "import time; time.sleep(86400)"]
 
 ```bash
 glibc_tag=python:3.12-slim
-dvm pull "$glibc_tag"
-glibc_digest=$(dvm image inspect --format '{{index .RepoDigests 0}}' "$glibc_tag")
+docker pull "$glibc_tag"
+glibc_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$glibc_tag")
 printf '%s\n' "$glibc_digest" >"$run_root/evidence/shell-locale-base.txt"
-dvm build -f "$vm_root/image/shell-locale.Dockerfile" --build-arg "GLIBC_BASE=$glibc_digest" \
-  -t duckyard-e2e/worker-bash-sh:1.0.0 "$vm_root/image"
+docker build --label "duckyard-e2e=$run" -f "$fixture/image/shell-locale.Dockerfile" \
+  --build-arg "GLIBC_BASE=$glibc_digest" -t duckyard-e2e/worker-bash-sh:1.0.0 "$fixture/image"
 ```
 
 在 T02 开启会话前记录 Engine 事件的开始时间，按 `label=com.docker.compose.project=$project`、`event=exec_create` 录制。用容器完整 ID、会话 ID 和时间窗找出 guard 与 TTY 两个 exec。事件 `Action` 含终端会话 ID，因而可以排除同一容器中的健康检查 exec。可按下面模板取单个 exec 的指定字段。正常退出时同时核对 TTY 的退出码。只归档用例自己的 exec 证据。
 
 ```bash
 # 事后用 --since / --until 限定连接时间窗，记录相关 exec ID。
-dvm events --since "$since_utc" --until "$until_utc" \
+docker events --since "$since_utc" --until "$until_utc" \
   --filter "label=com.docker.compose.project=$project" --filter event=exec_create \
   --format '{{json .}}'
-vm curl --silent --show-error --unix-socket /var/run/docker.sock \
+hrun curl --silent --show-error --unix-socket /var/run/docker.sock \
   "http://localhost/exec/$exec_id/json" | jq '{ID,ContainerID,Running,ExitCode}'
 ```
 
@@ -884,20 +1000,20 @@ vm curl --silent --show-error --unix-socket /var/run/docker.sock \
 
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
 | --- | --- | --- | --- |
-| F01 Agent 离线、排队与重连 | A01/A04 已运行。停本轮 Agent，等待 Host Offline。查看 Applications 的 **Needs attention**。用 Catalog 选仍 Active 的 A 发新安装，打开实例概览和 **View operation**，向同一 pending 实例再发一个变更。用原状态重新启动 Agent | 超过 20s 阈值看到 Offline，对应实例进入 attention 筛选，现有 App 仍 HTTP 200，UI 显示上次上报数据。新任务保持 `queued`，两个页面显示目标 Host 离线及 **View target Host**，重复变更 `409 OPERATION_IN_PROGRESS`。重连以原 Host ID 到 Online/Ready，执行原 Operation 到 `succeeded`，在原 VM 创建项目，真实端口响应正确 | `F01/` 保存 lastSeen、队列前后、Agent 日志、Compose 和两个 App 响应。卸载临时实例并保留主实例 |
-| F02 Server 重启与回执补报 | A04，原状态目录。先在 Agent 停止时排一条任务，关闭 Server 并直接请求 App，再启动 Server/Agent。第二轮使用下述健康门槛让已经领取的操作在 Server 停机时完成，并在 Server 恢复前重启 Agent | Server 停机时应用继续响应，原 CA、Host ID、快照、历史和队列保留，旧浏览器 Cookie 需要重新登录。原 queued 操作最终执行。第二轮在 VM 有 `completed` 且未上报的原回执；重连后原 Operation `succeeded`，无额外的容器重启或重复项目 | `F02/` 保存两个 Operation ID、原 CA 指纹、队列/快照、回执白名单字段、响应与 StartedAt。原配置恢复，移除健康标志 |
-| F03 Docker 不可用 | 专用 VM 的 Docker 单元基线 active、Agent 在线。用 `vm sudo -n systemctl stop docker.service docker.socket`，等 Host 状态；提交新安装，再启动原来的 socket/Engine | heartbeat 继续更新，Host `online/not_ready`，`runtimeDetail=docker_unavailable`；稳定 NotReady 后新任务留在 `queued`。Engine 恢复后 Agent Ready、原任务成功并有真实 HTTP。停 Engine 时现有容器样本单独记录 | `F03/` 保存单元状态、runtimeDetail、队列、Container 与 HTTP。恢复两单元至初始状态，卸载临时实例 |
-| F04 端口占用与真实绑定冲突 | Whoami 持有 `$who_port`。在 Catalog 选 A 安装 Whoami，确认表单列出 `$who_port/tcp` 已被原实例占用；用另一实例 ID 和另一个 HOSTNAME 提交同一端口。停止原实例后重试。在 VM 新建本轮专用空目录 `$empty_dir`，运行 `python3 -m http.server "$free_port" --bind 127.0.0.1 --directory "$empty_dir"`，以第二实例 ID 安装到 `$free_port`。终态后结束该进程并对新实例点 **Start** | 两次提交都同步返回 `409 PORT_CONFLICT`，`detail` 指明原实例，不创建实例和 Operation，原实例停止期间端口仍保留。外部进程占用时 Operation `failed/PORT_CONFLICT`，清理后失败项目无容器，外部进程的响应不变。进程结束后新实例 Start 成功，GET 显示新的 HOSTNAME，旧失败 Operation 保留 | `F04/` 保存两次 409 响应、Engine 项目/端口、外部进程 PID 与两个 HTTP 标记。卸载第二实例，确认外部进程已退出，清理本轮空目录，再启动原实例 |
+| F01 Agent 离线、排队与重连 | A01/A04 已运行。停本轮 Agent，等待 Host Offline。查看 Applications 的 **Needs attention**。用 Catalog 选仍 Active 的 A 发新安装，打开实例概览和 **View operation**，向同一 pending 实例再发一个变更。用原状态重新启动 Agent | 超过 20s 阈值看到 Offline，对应实例进入 attention 筛选，现有 App 仍 HTTP 200，UI 显示上次上报数据。新任务保持 `queued`，两个页面显示目标 Host 离线及 **View target Host**，重复变更 `409 OPERATION_IN_PROGRESS`。重连以原 Host ID 到 Online/Ready，执行原 Operation 到 `succeeded`，在原引擎创建项目，真实端口响应正确 | `F01/` 保存 lastSeen、队列前后、Agent 日志、Compose 和两个 App 响应。卸载临时实例并保留主实例 |
+| F02 Server 重启与回执补报 | A04，原状态目录。先在 Agent 停止时排一条任务，关闭 Server 并直接请求 App，再启动 Server/Agent。第二轮使用下述健康门槛让已经领取的操作在 Server 停机时完成，并在 Server 恢复前重启 Agent | Server 停机时应用继续响应，原 CA、Host ID、快照、历史和队列保留，旧浏览器 Cookie 需要重新登录。原 queued 操作最终执行。第二轮在 Agent 状态中有 `completed` 且未上报的原回执；重连后原 Operation `succeeded`，无额外的容器重启或重复项目 | `F02/` 保存两个 Operation ID、原 CA 指纹、队列/快照、回执白名单字段、响应与 StartedAt。原配置恢复，移除健康标志 |
+| F03 Docker 不可用 | 在 [dind Host](#dind-host) 上执行，dockerd 运行、Agent 在线。用 `bstop_engine` 停止 dockerd，等 Host 状态；提交新安装，再用 `bstart_engine` 启动 | heartbeat 继续更新，Host `online/not_ready`，`runtimeDetail=docker_unavailable`；稳定 NotReady 后新任务留在 `queued`。Engine 恢复后 Agent Ready、原任务成功并有真实 HTTP。停 Engine 时现有容器样本单独记录 | `F03/` 保存 dockerd 进程状态、runtimeDetail、队列、Container 与 HTTP。恢复 dockerd，卸载临时实例 |
+| F04 端口占用与真实绑定冲突 | Whoami 持有 `$who_port`。在 Catalog 选 A 安装 Whoami，确认表单列出 `$who_port/tcp` 已被原实例占用；用另一实例 ID 和另一个 HOSTNAME 提交同一端口。停止原实例后重试。在 Agent 容器内新建本轮专用空目录 `$empty_dir`，用 `docker exec -d "$agent_ctr"` 运行 `python3 -m http.server "$free_port" --bind 127.0.0.1 --directory "$empty_dir"`，以第二实例 ID 安装到 `$free_port`。终态后结束该进程并对新实例点 **Start** | 两次提交都同步返回 `409 PORT_CONFLICT`，`detail` 指明原实例，不创建实例和 Operation，原实例停止期间端口仍保留。外部进程占用时 Operation `failed/PORT_CONFLICT`，清理后失败项目无容器，外部进程的响应不变。进程结束后新实例 Start 成功，GET 显示新的 HOSTNAME，旧失败 Operation 保留 | `F04/` 保存两次 409 响应、Engine 项目/端口、外部进程 PID 与两个 HTTP 标记。卸载第二实例，确认外部进程已退出，清理本轮空目录，再启动原实例 |
 | F05 HTTP 健康失败与配置回滚 | 固定 A 来源。在新端口以 `HEALTH_MODE=bad` 安装 Probe，验证 503。另在已运行 Probe 的配置页提交新标记、替换 Secret 和 `HEALTH_MODE=bad`。回滚后打开 **View operation** 查看失败原因，再返回同一实例点 **Continue editing failed configuration**，恢复 `HEALTH_MODE=ok` 后重新提交。最后给健康实例设置数据目录内 `fail-health` 标志，收到 503 后再提交一次 `HEALTH_MODE=bad` 的配置，终态后移除标志 | 初装 `failed/HEALTH_CHECK_FAILED`，`failure` 指明探测的服务、`http_probe_failed` 和日志摘要；Compose 清理后无容器、端口不通，保留声明数据。运行态 PATCH 失败后旧 revision/Release、实例响应和 `healthy` 恢复。继续编辑时保留新标记与失败的健康选项，Secret 输入为空。修正健康选项重试成功，修订号增加，HTTP 和原 sentinel 恢复。运行期标志导致 `observedState=running,health=unhealthy`，旧 Operation 仍 `succeeded`。标志存在时提交的配置以 `HEALTH_CHECK_FAILED` 失败而非 `ROLLBACK_FAILED`，原 revision 和运行中的容器恢复；清标志后健康恢复，此后无新 Operation | `F05/` 保存 503、终态、当前修订、容器/网络、回滚后 200 和 sentinel。清标志、卸载初装失败实例，保留主 Probe |
 | F06 Compose 失败、卸载重试 | 安装现成的 `e2e-fail-exec` 包，使用预置镜像和独立端口。另给一个可清理的已成功实例，暂将 journal `runtime.generation` 对应的 Compose 文件原子移动到同目录测试名，提交正常 DELETE。失败后还原文件，再发 DELETE | 缺少容器可执行文件触发 `failed/COMPOSE_FAILED`，清理项目容器与网络。故障卸载 `failed/COMPOSE_FAILED`，实例与历史仍可查，且原应用仍响应。还原后第二次使用新 Operation，`succeeded`，端口关闭、项目清理、历史保留 | `F06/` 保存诊断、两个卸载 ID 和前后 Engine/HTTP 状态。以退出 trap 还原准确的 recipe 路径，保存证据时略过配置文件内容。卸载失败安装实例 |
-| F07 已领取操作中断 | 主 Probe 的数据目录放 `slow-stop`，先清除旧 `stopping`。提交 Restart，在 VM 观察同一 `operationId` 的持久 `applying` 与新 `stopping` 标志，立即停本轮 Agent，再用原状态重启。另可在 `checking_health` 门槛做一次中断，用健康文件有界释放 | 命中 `applying` 时终态 `failed/RESTART_UNCERTAIN`，恢复不重新发 Compose restart；保留 Engine 的实际状态，检查后显式恢复。命中 `checking_health` 时重启 Agent 后接续验证，释放门槛后同一操作能成功，无重复 restart。未观察到指定阶段的运行缺少此场景的证据 | `F07/` 保存 journal 精简字段、同一 Operation ID、Engine 事件与 HTTP。删 `slow-stop`/`stopping`/`fail-health`，必要时按实际状态执行明确的新 Start/Restart，验证 200 |
+| F07 已领取操作中断 | 主 Probe 的数据目录放 `slow-stop`，先清除旧 `stopping`。提交 Restart，在状态目录观察同一 `operationId` 的持久 `applying` 与新 `stopping` 标志，立即停本轮 Agent，再用原状态重启。另可在 `checking_health` 门槛做一次中断，用健康文件有界释放 | 命中 `applying` 时终态 `failed/RESTART_UNCERTAIN`，恢复不重新发 Compose restart；保留 Engine 的实际状态，检查后显式恢复。命中 `checking_health` 时重启 Agent 后接续验证，释放门槛后同一操作能成功，无重复 restart。未观察到指定阶段的运行缺少此场景的证据 | `F07/` 保存 journal 精简字段、同一 Operation ID、Engine 事件与 HTTP。删 `slow-stop`/`stopping`/`fail-health`，必要时按实际状态执行明确的新 Start/Restart，验证 200 |
 | F08 托管初始化失败与中断恢复 | 在新实例安装[托管启动测试包](#托管启动测试包)。`db` 运行后只创建 `db-ready`，等失败进入终态。在原实例创建 `allow-migration`，提交 Start，按下述门槛中断 Agent 后接续 | 安装 `failed`，`failure` 标明 `migrate`、`applying`、`exit_nonzero`、退出码 17，诊断包含 `fixture migration denied`。`setup` 为 `completed`，`migrate` 为 `failed`，`web` 未启动。恢复后同一 Start Operation 成功，`setup.log` 仍一行，`migrate.log` 共两行。成功的重试容器未因 Agent 中断重新启动，真实 HTTP 返回预期内容 | `F08/` 保存两条 Operation、失败诊断、门槛前后 Agent 和 Engine 状态、初始化计数及 HTTP。恢复测试 Agent 后按正常入口卸载，并在两项用例均完成后移除独立来源 |
 
 F02、F07、F08 可通过以下模板只读取指定部署的回执字段。journal 的 `runtime.generation` 同样可留作 F06 选择文件的依据。
 
 ```bash
 journal_status() {
-  vm python3 -c '
+  hrun python3 -c '
 import json, sys
 record = json.load(open(sys.argv[1])).get(sys.argv[2], {})
 op = record.get("operation", {})
@@ -912,14 +1028,14 @@ print(json.dumps({
 - **F02 回执门槛**。停止 Probe，创建 `data/data/fail-health`，提交 Start。等 Engine 容器启动、HTTP 503 且指定 Operation 进入 `checking_health`，立即停止本轮 Server 并确认进程退出。移除标志以便在验证窗口内得到 200。等 `completed`、`hasResult=true` 且 `reported=false`，记录容器 ID/StartedAt，再停 Agent。依次启动原 Server 和原 Agent，验证补报前后 StartedAt 一致。断连阶段停止/启动操作要明确使用本轮 PID 和单元。
 - **F05 并发配置变体**。在打开失败草稿之前，用另一标签页成功应用新配置。确认 **Continue editing failed configuration** 仍恢复非敏感编辑，Secret 输入为空；使用 A02 的复核步骤时提交最新修订且保留另一页未被草稿修改的值。
 - **F05 无健康信号变体**。用无 HTTP 探测、无 Docker 健康检查的包，分别安装稳定运行的实例，以及在 `checking_health` 中从 Engine 首次进入运行态起不到一秒便以退出码 3 退出、随后持续崩溃重启的实例。第一条应 `succeeded` 并报告 `running/unknown`；第二条应 `failed/HEALTH_CHECK_FAILED`，诊断包含服务、`exit_nonzero`、退出码 3 和退出日志，且项目已清理。保存 Engine 的启动、退出与重启时间、注入时的操作阶段及终态。
-- **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<VM 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
+- **F06 镜像拉取变体**。可另用 fixture 源新增包，镜像改为 `127.0.0.1:<Host 空闲端口>/e2e/missing:1.0.0`。通过 Catalog 安装，验证 `failed/IMAGE_PULL_FAILED`、Compose 项目无容器，卸载失败实例。拉取先于 Compose up。
 - **F06 启动错误归属**。对缺少可执行文件的夹具，若清理前只有一个受管服务报告容器启动错误，核对 Operation 和终态事件保留该服务、`applying` 及脱敏诊断。不以一次性或孤立容器的错误归因。
 - **F05 仅观察到重启**。若连续运行态采样之间容器 ID 或启动时间变化，直至超时仍未观察到退出码，核对 `checking_health / timeout` 及对应服务，不推断退出码。记录采样和 Engine 事件，不把只观察到退出的运行当成该变体。
 - **F08 失败结果恢复**。另用带门槛的迁移脚本，在 Agent 中断后释放门槛让迁移以 23 退出，再令其依赖不健康。恢复原 Agent，确认同一 Operation 保留迁移失败和退出码、执行次数不变。新 Start 须重新满足依赖后才重试。
 - **F06 残留容器变体**。在待卸载实例的项目中分别留一个已退出和一个仍运行的 `docker compose run` 容器，再发一次 DELETE，应 `succeeded`；复核两容器、项目网络和应用端口均已清理，声明数据仍在。另留一个非一次性的孤立容器时，DELETE 应 `failed/UNINSTALL_INCOMPLETE` 且不删除它；只删除本轮创建的孤立容器，再 DELETE 应成功。
-- **F06 自动删除冲突变体**。若无法稳定触发真实竞态，可在独占 VM 的 Agent 私有 `PATH` 中用临时 Docker 包装器，只对目标容器完整 ID 的首次 `container rm --force` 模拟 `removal of container <id> is already in progress`，其余调用交给真实 Docker。确认后续重试确实调用 Engine，且同一个 DELETE 成功，项目容器和网络均为空。将模拟冲突与自然出现的 Engine 错误分别取证。
-- **F07 中断门槛**。在 VM 用短间隔观察标记与过滤后的 journal，同一脚本完成检测与停止 Agent，避免 SSH 往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
-- **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL "$agent_unit"` 中断本轮 Agent。确认原进程退出、迁移容器仍在运行，再用 `start_agent` 和原状态目录启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
+- **F06 自动删除冲突变体**。若无法稳定触发真实竞态，可在本轮 Agent 容器的私有 `PATH` 中用临时 Docker 包装器，只对目标容器完整 ID 的首次 `container rm --force` 模拟 `removal of container <id> is already in progress`，其余调用交给真实 Docker。确认后续重试确实调用 Engine，且同一个 DELETE 成功，项目容器和网络均为空。将模拟冲突与自然出现的 Engine 错误分别取证。
+- **F07 中断门槛**。用同一脚本短间隔观察标记与过滤后的 journal 并停止 Agent 容器，避免逐条命令的往返占满 8 秒窗口。重新启动前确认 journal 没有完成回执；以同一项目的 Docker 事件和 StartedAt 验证未再次执行。若验证时序落在其他阶段，保存实际状态再重跑此用例。对于 `ROLLBACK_FAILED` 的扩展验证，可让 F05 候选 Release 换空闲端口且报 503，此时用本轮故障容器占用旧端口，阻断恢复旧 Recipe。只在两个端口的实际占用得到确认后断言 `ROLLBACK_FAILED`，随后移除故障容器并验证原 Release 可恢复。
+- **F08 中断门槛**。确认同一个 Start 的 journal 处于 `applying`，`migrate.log` 已写入第二行，`migrate` 容器仍在运行。记录其 ID 和 `StartedAt`，用 `docker kill --signal=SIGKILL "$agent_ctr"` 中断本轮 Agent。确认原容器退出、迁移容器仍在运行，执行 `docker rm -v "$agent_ctr"` 后用 `start_agent` 和原状态卷启动 Agent。原 Host 恢复 Online/Ready 后创建 `finish-migration`，等待原 Operation 的终态。核对迁移容器 ID、启动时间、退出码及任务计数；若中断前后任何门槛未命中，另起实例重跑。
 
 Docker 停机后的已领取任务依据实际注入点检查结果，只有稳定 NotReady 时的新任务确定等待领取。[状态与排障](operations.md#监控和排障) · [Agent 恢复与回滚](../internal/agent/operations.go) · [Agent 领取与补报](../internal/agent/agent.go)
 
@@ -927,40 +1043,41 @@ Docker 停机后的已领取任务依据实际注入点检查结果，只有稳�
 
 | 用例 | 前置、数据与入口 | 通过判据 | 取证与清理 |
 | --- | --- | --- | --- |
-| H01 两台真实 Host 与身份隔离 | 按准备步骤创建第二个专用 Colima profile，B 使用自己的 Engine、Agent 状态、令牌和 ID，连接同一 Mac Server。暂停 A Agent，提交 A 任务；B 无待办时用其 mTLS 调用领取和提交 A 结果；对 A 操作做 HEAD。再恢复 A，分别安装给 A/B 的实例，可在各 VM 用相同端口 | B 的 GET `/agent/operations/next?wait=1s` 返回 `204`，B 对 A 的结果提交 `404 NOT_FOUND`；A 的 HEAD 返回 `405` 且任务未领取。恢复后各自实际领到自己的任务，每个项目在另一 Engine 不存在，HTTP 响应能区分 A/B。UI Host 实例视图归属一致，系统计数与在线资源聚合符合状态 | `H01/` 保存两 VM 的 profile、Host ID、API 结果、交叉项目列表和 HTTP。分别卸载，停止测试 B，再清理独立的 B profile |
-| D01 仓库提供的 systemd 部署 | 新专用 Linux VM，PID 1 为 systemd，Agent/Server 用 Linux 架构构建。在 VM 内按运维安装两个真实服务单元、用户、Web/Catalog 及状态路径，执行 `systemd-analyze verify`。Server VM 本地回环 HTTPS，Mac 用独立 SSH 本地转发；通过 UI 安装 Whoami 并执行卸载。分别停/启服务，另测试 `Restart=on-failure` | 两个单元成功加载，Server 可通过 `LoadCredential` 使用测试密码，Agent 服务用户通过 `docker` 组访问 socket 并找到系统级 Compose v2。日志、身份和状态保留，健康端点及 Whoami HTTP 正常，卸载后项目清除。显式故障退出后在单元的 `RestartSec` 与启动预算内服务恢复。自定义 TLS 子项使用 `--tls-cert`/`--tls-key` 和测试签发链，确认管理员/Agent 验证服务端后，Agent 仍用原 Server CA 签发身份 | `D01/` 保存 verify/status/show/journal 白名单、浏览器操作、Operation、VM Engine 与 HTTP。停止/禁用本轮服务，清理本轮 VM、测试 CA 与转发 |
-| D02 仓库提供的 Server 镜像与 Compose | 新专用 Linux VM，在 VM 内用受验提交执行 `docker build -t duckyard-server:e2e .`，或拉取该提交对应的 `sha-<短哈希>` 镜像并记录 digest。按运维的 Docker Compose 步骤准备密码文件和 `.env`，`DUCKYARD_IMAGE` 指向该镜像，发布到 VM 回环。Agent 按 D01 的 systemd 单元安装在同一 VM，指向 `https://localhost:8443`。通过 UI 安装 Whoami 并卸载。另添加一个 HTTPS 和一个 SSH Marketplace 来源，SSH 使用 `compose.override.yaml` 挂载的配置。执行 `docker compose restart`、`docker compose down` 后再 `up -d` | 容器以 UID `10001` 运行并变为 `healthy`，`docker compose cp` 取出的 CA 可让 Agent 和浏览器验证服务端。Whoami 安装、HTTP 和卸载与 D01 一致。两个 Marketplace 来源同步成功。`down`/`up` 后登录、Host 身份、实例与来源保留。修改 `DUCKYARD_TLS_NAMES` 并重建容器后，新名称出现在服务端证书的 SAN 中 | `D02/` 保存镜像 ID 或 digest、`docker compose ps`/`logs` 白名单、证书 SAN、Operation、VM Engine 与 HTTP。`docker compose down -v` 删除本轮状态卷，清理本轮镜像、VM 与转发 |
+| H01 两台真实 Host 与身份隔离 | 按 [dind Host](#dind-host) 准备 B，B 使用自己的 Engine、Agent 状态、令牌和 ID，连接同一 Mac Server。用 `stop_agent` 暂停 A Agent，提交 A 任务；B 无待办时用其 mTLS 调用领取和提交 A 结果；对 A 操作做 HEAD。再恢复 A，分别安装给 A/B 的实例，两个引擎可用相同端口 | B 的 GET `/agent/operations/next?wait=1s` 返回 `204`，B 对 A 的结果提交 `404 NOT_FOUND`；A 的 HEAD 返回 `405` 且任务未领取。恢复后各自实际领到自己的任务，每个项目在另一 Engine 不存在，HTTP 响应能区分 A/B。UI Host 实例视图归属一致，系统计数与在线资源聚合符合状态 | `H01/` 保存两个 Host 的容器名和 Engine ID、Host ID、API 结果、交叉项目列表和 HTTP。分别卸载，停止 B 的 Agent，再删除 B 的 dind 容器及其卷 |
+| D01 仓库提供的 systemd 部署 | 按 [systemd machine](#systemd-machine) 新建本轮 machine，PID 1 为 systemd，Agent/Server 用 Linux 架构构建。在 machine 内按运维安装两个真实服务单元、用户、Web/Catalog 及状态路径，执行 `systemd-analyze verify`。Server 监听 machine 回环 HTTPS，Mac 经 OrbStack 转发访问；通过 UI 安装 Whoami 并执行卸载。分别停/启服务，另测试 `Restart=on-failure` | 两个单元成功加载，Server 可通过 `LoadCredential` 使用测试密码，Agent 服务用户通过 `docker` 组访问 socket 并找到系统级 Compose v2。日志、身份和状态保留，健康端点及 Whoami HTTP 正常，卸载后项目清除。显式故障退出后在单元的 `RestartSec` 与启动预算内服务恢复。自定义 TLS 子项使用 `--tls-cert`/`--tls-key` 和测试签发链，确认管理员/Agent 验证服务端后，Agent 仍用原 Server CA 签发身份 | `D01/` 保存 verify/status/show/journal 白名单、浏览器操作、Operation、machine Engine 与 HTTP。停止/禁用本轮服务，删除本轮 machine，清理测试 CA |
+| D02 仓库提供的 Server 镜像与 Compose | 按 [systemd machine](#systemd-machine) 新建本轮 machine，在 machine 内用受验提交执行 `docker build -t duckyard-server:e2e .`，或拉取该提交对应的 `sha-<短哈希>` 镜像并记录 digest。按运维的 Docker Compose 步骤准备密码文件和 `.env`，`DUCKYARD_IMAGE` 指向该镜像，发布到 machine 回环。Agent 按 D01 的 systemd 单元安装在同一 machine，指向 `https://localhost:8443`。通过 UI 安装 Whoami 并卸载。另添加一个 HTTPS 和一个 SSH Marketplace 来源，SSH 使用 `compose.override.yaml` 挂载的配置。执行 `docker compose restart`、`docker compose down` 后再 `up -d` | 容器以 UID `10001` 运行并变为 `healthy`，`docker compose cp` 取出的 CA 可让 Agent 和浏览器验证服务端。Whoami 安装、HTTP 和卸载与 D01 一致。两个 Marketplace 来源同步成功。`down`/`up` 后登录、Host 身份、实例与来源保留。修改 `DUCKYARD_TLS_NAMES` 并重建容器后，新名称出现在服务端证书的 SAN 中 | `D02/` 保存镜像 ID 或 digest、`docker compose ps`/`logs` 白名单、证书 SAN、Operation、machine Engine 与 HTTP。`docker compose down -v` 删除本轮状态卷，清理本轮镜像并删除 machine |
 
-H01 的 B mTLS 请求在 B 内执行，证书/私钥留在各自 VM。对 A 的结果提交用 `POST /api/v1/agent/operations/$op/complete`，正文 `{"deploymentGeneration":<A的代次>,"success":true}`。针对测试数据还可发送一次相同代次的已完成结果，期望 `204`、无重复完成事件；旧代次 `409 STALE_GENERATION`。测试态证书应配合 `--cacert "$vm_root/ca.crt"`，避免读出私钥。
+H01 的 B mTLS 请求在 B 内执行，证书/私钥留在各自 Host 内。对 A 的结果提交用 `POST /api/v1/agent/operations/$op/complete`，正文 `{"deploymentGeneration":<A的代次>,"success":true}`。针对测试数据还可发送一次相同代次的已完成结果，期望 `204`、无重复完成事件；旧代次 `409 STALE_GENERATION`。测试态证书应配合 B 内的 `--cacert /etc/duckyard-e2e-ca.crt`，避免读出私钥。
 
-D01 浏览器本地转发用 `ssh -F "$ssh_cfg" -S none -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<新Mac端口>:127.0.0.1:8443 "$ssh_alias"`，并在本轮 NSS profile 导入对应 CA。打开 Restart 测试时，可用 `vm sudo -n systemctl kill --kill-whom=main --signal=SIGKILL duckyard-agent.service` 触发，Server 单元同理。自定义 TLS 测试签发证书应包含浏览器及 Agent 实际访问名，私钥放到单元用户可读的专用 `/etc/duckyard/` 路径。在 `server.env` 配置 `DUCKYARD_TLS_CERT` 和 `DUCKYARD_TLS_KEY`，Agent 的 `--ca` 切换到该签发链，保留原 Agent 身份。验证正式单元时分别记录 `User`、`StateDirectory`、`ProtectHome`、`SupplementaryGroups` 和 `NRestarts`。VM 无 systemd 或无法创建测试服务用户时，在获准的独立 Linux systemd VM 重跑此用例。[systemd 安装与路径](operations.md#systemd) · [Server 单元](../deploy/systemd/duckyard-server.service) · [Agent 单元](../deploy/systemd/duckyard-agent.service)
+D01、D02 的 Server 监听 machine 回环 8443，OrbStack 把它转发到 Mac 的 `127.0.0.1:8443`。浏览器打开 `https://localhost:8443` 前，用 `lsof -nP -iTCP:8443 -sTCP:LISTEN` 确认 Mac 上的监听进程是 OrbStack，并在本轮 NSS profile 导入对应 CA。打开 Restart 测试时，可用 `mrun sudo -n systemctl kill --kill-whom=main --signal=SIGKILL duckyard-agent.service` 触发，Server 单元同理。自定义 TLS 测试签发证书应包含浏览器及 Agent 实际访问名，私钥放到单元用户可读的专用 `/etc/duckyard/` 路径。在 `server.env` 配置 `DUCKYARD_TLS_CERT` 和 `DUCKYARD_TLS_KEY`，Agent 的 `--ca` 切换到该签发链，保留原 Agent 身份。验证正式单元时分别记录 `User`、`StateDirectory`、`ProtectHome`、`SupplementaryGroups` 和 `NRestarts`。[systemd 安装与路径](operations.md#systemd) · [Server 单元](../deploy/systemd/duckyard-server.service) · [Agent 单元](../deploy/systemd/duckyard-agent.service)
 
-D02 的 SSH 来源由本轮 VM 的 sshd 提供只读副本，授权方式同 [SSH 认证 fixture](#ssh-认证-fixture)。Server 容器内的 `localhost` 是容器自身，Colima 下的 `host-gateway` 又解析到 Mac 的 `host.lima.internal`，两者都不能指向 VM 的 sshd。先用 `vm ip -4 -o addr show eth0` 取得 VM 地址，在 `compose.override.yaml` 的 `extra_hosts` 中把测试别名（如 `git-ssh.d02`）映射到该地址。`known_hosts` 按这个别名记录 VM 的 `/etc/ssh/ssh_host_ed25519_key.pub`，SSH 配置启用 `StrictHostKeyChecking yes`。VM 重建后重新获取地址和主机公钥。[Docker Compose 部署](operations.md#docker-compose)
+D02 的 SSH 来源用本轮 sshd 镜像在 machine 的引擎中提供只读副本，授权方式同 [SSH 认证 fixture](#ssh-认证-fixture)。用 `docker save "$sshd_image" | mdocker load` 导入并启动容器，再用 `mdocker network connect --alias git-ssh.d02 <网络> <容器>` 接入 Server 容器所在的 Compose 网络。`known_hosts` 按 `git-ssh.d02` 记录该容器的 `/etc/ssh/ssh_host_ed25519_key.pub`，SSH 配置经 `compose.override.yaml` 挂载并启用 `StrictHostKeyChecking yes`。sshd 容器重建后重新获取主机公钥。[Docker Compose 部署](operations.md#docker-compose)
 
 ## 重跑与清理
 
-1. 时序中断或重启测试须保留原 Server 私有状态、VM Agent 状态和 CA。重跑普通失败用例前，查询原 `operationId`、实例与 Compose Project，判断写请求是否已落盘。只有安装请求具备文档化的幂等键重放。失败安装用原实例 Start，失败配置读取当前 revision，失败卸载用原实例 DELETE。想重跑全流程时用新 run/profile/ID。
+1. 时序中断或重启测试须保留原 Server 私有状态、Agent 状态卷（dind Host 为其 xfs 状态）和 CA。重跑普通失败用例前，查询原 `operationId`、实例与 Compose Project，判断写请求是否已落盘。只有安装请求具备文档化的幂等键重放。失败安装用原实例 Start，失败配置读取当前 revision，失败卸载用原实例 DELETE。想重跑全流程时用新 run/machine/ID。
 2. 先结束终端与 SSE，解除本轮注入并恢复 Agent/Docker。对本轮每个已登记实例走正常卸载，逐个保存 Operation、容器/网络空结果、端口关闭，按用例确认数据保留。清理仅属于本轮的 Git 来源。对仍有残留的失败用例记录具体项目和容器，再只清理核实标签或名称匹配的资源。
-3. 用 `vm sudo -n systemctl stop "$agent_unit"` 停本轮 Agent。确认 PID 的命令和运行目录后向本轮 Server、Git fixture、SSH 转发及专用浏览器发送退出信号，确认监听释放。浏览器测试 CA 随其专用 profile 清理。
-4. 检查 `colima list` 中的实际 profile 严格匹配本轮记录。只有已取证且本轮授权可销毁时，执行 `colima stop "$profile"`，再执行 `colima delete "$profile" --data`。第二 VM 措施相同。保留脱敏 `evidence/`，按本轮私有路径清除 fixture、口令、证书私钥和状态。
+3. 用 `stop_agent` 停本轮 Agent，dind Host 用 `bstop_agent`。确认 PID 的命令和运行目录后向本轮 Server、Git fixture 及专用浏览器发送退出信号，确认监听释放。浏览器测试 CA 随其专用 profile 清理。
+4. 用 `docker ps -a`、`docker volume ls` 和 `docker image ls` 加 `--filter label=duckyard-e2e=$run` 列出本轮资源，核对后用 `docker rm -f -v` 删除 Agent 容器、sshd 容器和 dind 容器及其匿名卷，再删除状态卷和本轮构建的 `$host_image`、`$sshd_image`、`duckyard-e2e/probe`、`duckyard-e2e/worker*` 镜像。对照 `images-before.txt` 删除本轮新拉取且没有容器使用的镜像。本轮构建留下的 BuildKit 缓存用 `docker buildx du --verbose` 找出记录 ID，逐个执行 `docker buildx prune -f --filter id=<ID>`，仍被其他记录依赖的在依赖记录删除后重试。确认本轮 Compose Project 在默认引擎上没有容器和网络，不执行全量 `prune`。跑过 D01、D02 时按 [systemd machine](#systemd-machine) 删除 machine。保留脱敏 `evidence/`，按本轮私有路径清除 fixture、口令、证书私钥和状态。
 
 ## 按改动选择用例
 
 按[验证改动](../CONTRIBUTING.md#验证改动)选择用例时，逐项记录变更、直接和间接受影响的用户流程、选择的用例 ID 及理由。接口、共享模型、包渲染、Agent 队列、部署和运行环境的变化要沿调用链检查其下游；同时纳入能复现本轮修复的用例。
 
-变更影响托管启动、依赖判定或初始化恢复时，选取 A07、F08，并检查普通安装和 Agent 领取契约是否受影响。修改 Agent 的 Compose 或恢复逻辑时，把生命周期、遥测、终端和故障用例纳入影响分析。Colima、Engine 或 Compose 版本改变时，重新核对环境及运行时证据。
+变更影响托管启动、依赖判定或初始化恢复时，选取 A07、F08，并检查普通安装和 Agent 领取契约是否受影响。修改 Agent 的 Compose 或恢复逻辑时，把生命周期、遥测、终端和故障用例纳入影响分析。OrbStack、默认引擎、Host 镜像、Engine 或 Compose 版本改变时，重新核对环境及运行时证据。
 
 交接保留本轮选择理由、实跑结果与沿用的证据。
 
 ## 当前验收记录
 
-判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标 profile）写在本表，`var/` 下被 Git 忽略的完整证据只作补充。
+判定所需的证据（命令或 UI 动作、退出码或 HTTP 状态、目标环境）写在本表，`var/` 下被 Git 忽略的完整证据只作补充。
 
 原登记的被测提交 `705c546` 在仓库历史重建后不可达。它与主线 `bea5b8ea26f4cbd36c43677d3612856488d2aed5` 只差 `.md` 文件（`CONTRIBUTING.md`、两篇 ADR、本方案和运维手册），因此改指该提交。
 
 | 用例 | 最近通过的提交 | 环境 | 结果与证据 |
 | --- | --- | --- | --- |
-| E01–E05、M01–M06、A01–A06、F01–F07、T01–T03、H01 | `bea5b8ea26f4cbd36c43677d3612856488d2aed5` | 原登记未记录 | 通过。原登记未保留逐用例证据。 |
+| E01–E05、M01–M06、A02–A06、F01–F07、T01–T03、H01 | `bea5b8ea26f4cbd36c43677d3612856488d2aed5` | 原登记未记录 | 通过。原登记未保留逐用例证据。 |
+| A01 | `1aa4b322b51eba764a8edb2824cf609540683fe2` | 2026-12-14，OrbStack 2.2.5 默认引擎（Docker Engine 29.8.2，aarch64）上的 Agent 容器，Host 镜像基于 `docker:29.5.2-dind`，Compose 2.39.4 | 通过。经 Firefox 从 Catalog 安装内置 Whoami，返回 `202`，Operation `succeeded`，实例 `running/healthy`。默认引擎中项目只有一个运行中的 `web` 容器，绑定 `127.0.0.1:18081->80/tcp`，Agent 容器内 GET 返回 HTTP 200 和本轮名称。Overview 与 Host 详情显示端口绑定、回环转发提示和 **Copy port bindings**，Applications 筛选、Host 实例列表与 Operation 事件一致。见 [2026-12-14 OrbStack 默认引擎上的 A01](#2026-12-14-orbstack-默认引擎上的-a01) 和 `var/e2e/20261213233024-7416/evidence/A01/`。 |
 | M07、A07、F08 | 无 | — | 原登记之后新增，尚无已提交版本的通过记录。 |
 | A08 | `b39b80d81bb4c63db67855b5e8f400f50b54af64` | 2026-11-29，Colima 0.10.3 专用 profile `duckyard-migration-b39b80d-f55567`（VZ、aarch64），Engine 29.4.1，系统级 Compose 2.39.4 | 通过。Host 宣告 `dataInheritanceSupported`。使用固定 Probe file 来源 `1286b3bea254909b5fffa30767388f9ac339538b`，经 Firefox 安装 X 并卸载，在安装表单选择 X 安装 A，再选择 A 安装 B。A、B 的 VM HTTP 和磁盘均返回 X 的 `x-original-sentinel`，来源的 `data/` 分别移走。A 卸载后候选含 A 且排除 X，显式指定 X 返回 `409 INHERIT_SOURCE_CLAIMED`，`detail` 指明 `a08-a`。三次安装和卸载均返回 `202` 且 Operation `succeeded`，卸载 B 后容器与网络为空。实跑退出码 0，见 `var/migration/evidence/A08/`。 |
 | D01 | `b39b80d81bb4c63db67855b5e8f400f50b54af64` | 2026-11-29，Colima 0.10.3 专用 profile `duckyard-migration-b39b80d-f55567`（VZ、Ubuntu 24.04.4、aarch64），Engine 29.4.1，系统级 Compose 2.39.4 | 通过。两个正式单元 `systemd-analyze verify` 退出码 0，Server 用 `LoadCredential`，Agent 用 `SupplementaryGroups=docker` 访问 socket 并 Online/Ready。经 Firefox 和独立 SSH 回环转发安装 Whoami，HTTP 200。显式停启后 Host 和部署身份不变。两个单元分别以 `systemctl kill --kill-whom=main --signal=SIGKILL` 触发 `NRestarts 0 → 1`，均在 3 秒恢复。改由测试 CA 签发服务端证书后，OpenSSL 验证码 0，Firefox 登录和 Agent 重连成功，原 Agent client certificate 与 Server CA 指纹不变。UI 卸载成功，项目容器与网络为空，端口返回 `curl exit 7`。见 `var/migration/evidence/D01/`。 |
@@ -1125,3 +1242,17 @@ A07、F08 和终端实例均 `202→succeeded` 卸载；项目容器和网络为
 ### 2026-12-12 离线复核范围
 
 基于 `94718257a8e6ce6922b6a2a2ec20443589218f8d` 的未提交工作区只做了[离线流程核对](offline-e2e.md)。本方案的实机用例本轮均未执行，不更新通过提交和评估基点。
+
+### 2026-12-14 OrbStack 默认引擎上的 A01
+
+基于 `1aa4b322b51eba764a8edb2824cf609540683fe2` 的已提交源码（`git archive`）。OrbStack 2.2.5，默认 context `orbstack`，Docker Engine 29.8.2（aarch64）。主 Host 按本方案运行 Agent 容器：Host 镜像基于 `docker:29.5.2-dind`（`sha256:6b9cd914eb9c6b342c040a49a27a5eb3804453bae6ecc90f7ff96133595a95e8`），Compose 为 Docker apt 源的 2.39.4，使用主机网络，状态卷挂在其 `Mountpoint`。macOS 上的 Server 只监听回环。本机没有 Go 和 NSS `certutil`，同样的 `go build` 与 `certutil` 命令在默认引擎的一次性 `golang:1.26` 和 Debian 容器中执行；界面步骤由 Playwright Firefox 无头模式使用本轮 NSS profile 执行，保留真实证书校验。Host 经 API 注册；A01 不用 Marketplace，Git 配置为空文件。A01 的结论已记入上表。证据见 `var/e2e/20261213233024-7416/evidence/`。
+
+| 用例或步骤 | 实测证据 |
+| --- | --- |
+| 环境与注册 | Mac 和引擎主机网络中的容器访问 `/healthz` 均返回 `{"status":"ok"}`，服务端证书 SAN 含 `host.orb.internal`，不带 CA 为 `curl exit 60`。Agent 环境中 `docker compose version --short` 为 `2.39.4`，`docker info` 为 `29.8.2 linux aarch64`。Host `e2e-a` 为 `online/ready`、`linux/arm64`，上报 18 核和 50496630784 B 内存；状态卷在 btrfs 上，Host 未宣告 `dataInheritanceSupported`。 |
+| A01 | 从 Catalog 选择内置 Whoami `1.0.0`、`e2e-a`、实例 `who-20261213233024-7416`、`HOSTNAME=who-a-20261213233024-7416` 和端口 18081，安装返回 `202`。Operation `op_645bef75b0a15f5340e09976034c95b8ddaf3366bea28bcf` 经 `queued → claimed → preparing → pulling_images → applying → checking_health` 约 3.2 秒后 `succeeded`，该实例没有其他 Operation。实例为 `running/healthy`；默认引擎中项目只有一个运行中的 `web` 容器，绑定 `127.0.0.1:18081->80/tcp`，Compose 配置位于状态卷路径下；Agent 容器内 GET 返回 HTTP 200 和 `Name: who-a-20261213233024-7416`。实例 Overview 显示 `127.0.0.1:18081 → web:80/tcp`、提示 “Use 127.0.0.1 on e2e-a. Forward the port to your device for remote access.”、**Copy port bindings** 和 Health · Healthy。Host 详情的 Published ports 为 `18081/tcp`、`127.0.0.1`、`web:80`；Host 实例列表、Applications 搜索加 Running 筛选与实例状态一致，无匹配的搜索显示 **No matching applications**。**View operation** 打开同一 Operation 的成功事件。Mac 上的 18081 由 OrbStack 监听，经转发的请求同样返回 200。 |
+| dind Host | 按本方案启动 `e2e-b`：Engine 29.5.2，Agent 状态为 `xfs /dev/loop0`，Host `online/ready` 并宣告 `dataInheritanceSupported`。`bstop_engine` 后 Agent 仍在运行，Host 为 `online/not_ready`、`docker_unavailable`；`bstart_engine` 后回到 `ready`；`bstop_agent` 后没有 Agent 进程。只验证了这些前置条件和机制，F03、A08、H01 未执行。 |
+| sshd 容器 | 按本方案启动 sshd 容器，Mac 的 `127.0.0.1:19022` 由 OrbStack 监听。经 Git 配置中的 `core.sshCommand`，`ssh://` 与 scp 写法均能 `git ls-remote`，sshd 记录公钥登录。仓库用最小夹具代替完整 Marketplace，M04 未执行。 |
+| systemd machine | 按本方案新建 isolated machine：PID 1 为 systemd，没有 Mac 挂载，`docker.service`、`docker.socket` 为 active，Compose 2.39.4、Engine 29.10.2，随后删除。D01、D02 未执行。 |
+| 端口暴露 | 默认引擎上发布到 `0.0.0.0:19188` 的测试容器由 OrbStack 在 Mac 的 `*:19188` 监听，经本机局域网地址返回 HTTP 200。 |
+| 清理 | A01 实例 `DELETE` 返回 `202`，卸载 Operation `op_10c8d09c0a21e2ee30d7824868a248f28f47c61e21ea7d5c` `succeeded`，实例为 `uninstalled`，项目容器和网络为空，Agent 容器内为 `HTTP 000 curl exit 7`。本轮容器、状态卷、匿名卷、镜像和 BuildKit 缓存记录均已删除，默认引擎上没有带本轮标签的资源。 |

@@ -45,7 +45,7 @@ Server 或 Agent 重启后，原 Host 可继续未完成的任务或补报已有
 - [App Package](docs/app-package.md)
 - [部署与运维](docs/operations.md)
 - [离线流程核对与验收](docs/offline-e2e.md) 区分模拟边界与实机验证。
-- [端到端测试方案](docs/colima-e2e.md) 给出 Colima 实机用例、按改动选择用例的方法和当前验收记录。
+- [端到端测试方案](docs/e2e.md) 给出 OrbStack 上的实机用例、按改动选择用例的方法和当前验收记录。
 - [ADR 0001](docs/adr/0001-agent-pull-deployments.md) 记录手动放置和 Agent 主动连接的理由。
 - [ADR 0002](docs/adr/0002-instance-terminal-scope.md) 记录实例终端的范围和 shell 选择理由。
 - [ADR 0003](docs/adr/0003-dynamic-marketplace.md) 记录动态注册 Git 来源和固定安装快照的取舍。

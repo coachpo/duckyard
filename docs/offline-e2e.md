@@ -22,7 +22,7 @@
 | 原部分实现，已补齐：Applications / 实例 → [操作历史](../duckyard-web/src/operation-history.tsx) → 详情和事件 | 可找回已卸载实例、查看重试前失败；操作状态与健康分开 | `TestOperationEventStreamEndsAfterTerminalPhase`、`TestReplayedAndLateOperationEventsLeaveOperationUnchanged` | 全局最近 100 条已被其他实例占满时，按实例仍返回此前的卸载和安装；浏览器验证筛选、重试、详情返回、等待终态及空列表 |
 | 已实现：[观测采集](../internal/agent/monitor.go) → 心跳 → [日志、资源、SSE](../internal/server/telemetry.go) | 采样缺失保留旧值，显式空日志清空；其他 Host 或旧代次不能覆盖 | `TestStateOnlyCompletionKeepsTelemetry`、`TestCompletionPreservesLaterSameGenerationHeartbeat` | 采集轮转与分批、Secret 遮蔽、部分报告、新旧观测竞争、SSE 终态关闭和会话失效。未验证真实容器数据 |
 | 已实现：[实例终端](../duckyard-web/src/terminal.tsx) → [Server 中继](../internal/server/terminal.go) → [Agent](../internal/agent/terminal.go) | 会话绑定管理员、Host、代次和容器；被替换或不再可用时拒绝，生命周期变更时回收 | `TestTerminalAttachmentBindingAndFrames`、`TestDockerTerminalShellSelection` | 测试 WebSocket、Unix socket 替身及浏览器分别覆盖目标、shell、尺寸、重连、注销、回收；未启动真实 shell |
-| 已有部署入口，运行未核实：[命令](../cmd/)、[systemd](../deploy/systemd/)、[Compose](../deploy/compose/)、[镜像](../Dockerfile) | Server 管理控制端状态，Agent 执行本机任务 | [实机方案 D01/D02](colima-e2e.md#多-host-和-linux-安装入口) | 本机、Linux arm64 和 amd64 编译；未启服务、构建镜像或部署 |
+| 已有部署入口，运行未核实：[命令](../cmd/)、[systemd](../deploy/systemd/)、[Compose](../deploy/compose/)、[镜像](../Dockerfile) | Server 管理控制端状态，Agent 执行本机任务 | [实机方案 D01/D02](e2e.md#多-host-和-linux-安装入口) | 本机、Linux arm64 和 amd64 编译；未启服务、构建镜像或部署 |
 
 [v1 范围](../README.md#项目现状)之外的备份恢复、应用升级、自动 ingress、跨 Host 迁移、独立管理 CLI、证书轮换和接管已有部署，在当前管理路由和 Web 入口中未实现。包校验命令、配置回滚及同 Host 数据沿用不等同于这些功能。
 
@@ -79,5 +79,5 @@ go test -race -count=1 ./cmd/duckyard-server ./internal/apppackage ./internal/se
 ## 未验证与阻塞
 
 - **Git 传输受限。** [包](../internal/apppackage/marketplace_test.go)和 [Server](../internal/server/marketplaces_test.go) 中 10 个顶层测试的完整执行会在临时 Git 仓库创建提交，本轮未整项执行。要复跑原测试，需单独允许仅在新临时夹具中产生 Git 提交。索引、存储快照与 UI 替身不能证明真实 HTTPS/SSH、ref 解析或远程同步。
-- **实机验收未授权。** 对照 `bea5b8ea26f4cbd36c43677d3612856488d2aed5`、`b39b80d81bb4c63db67855b5e8f400f50b54af64` 与 HEAD 的差异及工作树，Web 共用请求和 Host 影响 E01–E05，包与来源影响 M01–M07，实例、启动与恢复影响 A01–A08、F01–F08，部署和终端联动涉及 T01–T03、H01。D01/D02 还依赖 Linux 单元及镜像。需另行授权独立 Linux 测试 Host、专用状态目录和测试引擎，按[实机方案](colima-e2e.md)分场景验证。未改动实机通过提交或评估基点。
+- **实机验收未授权。** 对照 `bea5b8ea26f4cbd36c43677d3612856488d2aed5`、`b39b80d81bb4c63db67855b5e8f400f50b54af64` 与 HEAD 的差异及工作树，Web 共用请求和 Host 影响 E01–E05，包与来源影响 M01–M07，实例、启动与恢复影响 A01–A08、F01–F08，部署和终端联动涉及 T01–T03、H01。D01/D02 还依赖 Linux 单元及镜像。需另行授权独立 Linux 测试 Host、专用状态目录和测试引擎，按[实机方案](e2e.md)分场景验证。未改动实机通过提交或评估基点。
 - **本轮未覆盖。** 仅运行 Chromium。锁定版 Playwright 期望的 Firefox 和 WebKit 构建不在本机缓存；若需复验，准备对应浏览器后使用 [Web 验证入口](../duckyard-web/CONTRIBUTING.md)。会话到期使用测试时限，未实际等待默认的 12 小时。

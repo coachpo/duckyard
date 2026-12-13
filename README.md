@@ -15,7 +15,7 @@ v1 支持安装、修改配置、启动、停止、重启和卸载。实例由�
 
 构建需要 Go、Node.js 和 npm。Go 和 Node.js 版本分别见 [go.mod](go.mod) 和 [Web 清单](duckyard-web/package.json)的 `engines`。同机启动需让 Linux Host 上的 Agent 能访问本机 Docker Unix socket 和系统级 Compose 插件。先用 `docker compose version` 和 `docker info` 检查环境。
 
-在 macOS 使用 Colima 时，Server 和 Web 可在 Mac 上运行，Linux Agent 与 Docker Engine 在同一台 VM 中运行。连接 Host 和检查应用端口见 [Colima 拓扑与环境准备](docs/colima-e2e.md#拓扑与环境准备)。
+在 macOS 使用 OrbStack 时，Server 和 Web 可在 Mac 上运行，Linux Agent 以容器运行在 OrbStack 的 Docker 引擎上，使用主机网络并挂载该引擎的 Docker socket。Agent 镜像、状态目录和应用端口见 [OrbStack 拓扑与环境准备](docs/e2e.md#拓扑与环境准备)。
 
 以下同机命令在 Linux 上从仓库根目录执行。
 

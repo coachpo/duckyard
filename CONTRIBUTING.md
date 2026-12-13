@@ -69,8 +69,8 @@
 | Server API、Host 隔离和持久化 | `go test -race ./internal/server` |
 | Go 跨组件行为与静态检查 | `go test -race ./...`、`go vet ./...` |
 | Web 与浏览器交互 | [Web 验证](duckyard-web/CONTRIBUTING.md) |
-| Server 镜像、Compose 与 CI 工作流 | `docker build -t duckyard-server:dev .` 构建本机架构镜像，`docker compose -f deploy/compose/compose.yaml config` 检查 Compose 文件。容器部署按[端到端测试方案](docs/colima-e2e.md)的 D02 验证。[工作流](.github/workflows/server-image.yml)在 PR 上构建两种架构但不推送 |
-| Linux 运行时与部署端到端 | Go 测试只使用本地替身。实际 Compose 或 systemd 行为按[端到端测试方案](docs/colima-e2e.md)在配备 Compose v2 的获授权 Linux 测试 Host 上验证，执行前核对目标 Host、Docker socket 及 Server 和 Agent 的状态目录 |
+| Server 镜像、Compose 与 CI 工作流 | `docker build -t duckyard-server:dev .` 构建本机架构镜像，`docker compose -f deploy/compose/compose.yaml config` 检查 Compose 文件。容器部署按[端到端测试方案](docs/e2e.md)的 D02 验证。[工作流](.github/workflows/server-image.yml)在 PR 上构建两种架构但不推送 |
+| Linux 运行时与部署端到端 | Go 测试只使用本地替身。实际 Compose 或 systemd 行为按[端到端测试方案](docs/e2e.md)在配备 Compose v2 的获授权 Linux 测试 Host 上验证，执行前核对目标 Host、Docker socket 及 Server 和 Agent 的状态目录 |
 
 ## 文档
 
