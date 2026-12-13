@@ -95,9 +95,11 @@
 
 ## 提交约定
 
-- 每个提交只包含相关改动，保持可独立审查。
-- 使用 Conventional Commits，格式为 `<type>: <description>`。类型为 `feat`、`fix`、`chore`、`refactor`、`docs`、`test`、`build`、`ci` 或 `perf`。仅在有助于理解时使用 `<type>(<scope>): <description>`。
-- 描述反映实际差异，使用英文小写祈使语气，末尾不加句号。主题尽量不超过 72 个字符，必要时补充正文。
+- 每个提交围绕一个独立的工程目的，包含相关实现、测试和必要文档，保持可独立审查。不同目的的改动分别提交。
+- 使用 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)，格式为 `<type>: <description>`。类型为 `feat`、`fix`、`chore`、`refactor`、`docs`、`test`、`build`、`ci` 或 `perf`。仅在有助于理解时使用 `<type>(<scope>): <description>`。
+- 描述反映实际差异，使用英文小写祈使语气，末尾不加句号。主题尽量不超过 72 个字符。
+- 通常只写主题。若从主题和差异中无法直接理解修改原因、设计取舍或影响，补充英文正文，说明问题及其影响、解决思路和必要的兼容或迁移要求。主题与正文之间空一行，不重复罗列文件和代码差异。
+- 破坏性变更在类型或作用域后的冒号前添加 `!`，或使用 `BREAKING CHANGE:` 页脚，说明不兼容的行为及必要的迁移步骤。
 
 ## 拉取请求（PR）
 
