@@ -339,6 +339,24 @@ mdocker info --format '{{.ServerVersion}} {{.OSType}} {{.Architecture}}'
 
 `mrun` 固定 `-w /`：`orb` 默认沿用 Mac 的当前目录，isolated machine 中没有该路径时改用用户主目录。`orb create` 不改变 Docker context，machine 内的引擎只经 `mdocker` 访问。D01、D02 取证后执行 `orb delete -f "$machine"`，再用 `orb list` 和 `lsof` 确认 machine 及其转发端口已消失。
 
+machine 镜像自带 LXC generator（`/etc/systemd/system-generators/lxc`），每次启动都会生成对所有服务生效的 `/run/systemd/system/service.d/zzz-lxc-service.conf`。该 drop-in 清空 `LoadCredential=` 和 `ImportCredential=`，并关闭 `NoNewPrivileges`、`ProtectSystem`、`ProtectHome`、`PrivateTmp` 等加固。不处理时，Server 单元拿不到 `${CREDENTIALS_DIRECTORY}/admin-password` 而反复重启，两个单元也不在声明的沙箱中运行。按运维安装单元文件后、执行 `systemctl enable --now` 之前，为每个单元加一个文件名排在其后的 drop-in，只重新声明仓库单元中被覆盖的行。D02 只为 Agent 单元执行。
+
+```bash
+mrun sudo -n sh -euc '
+  for unit in "$@"; do
+    install -d -m 0755 "/etc/systemd/system/$unit.service.d"
+    { printf "[Service]\n"
+      grep -E "^(LoadCredential|NoNewPrivileges|ProtectSystem|ProtectHome|PrivateTmp)=" "/etc/systemd/system/$unit.service"
+    } >"/etc/systemd/system/$unit.service.d/zzzz-e2e-restore-unit.conf"
+  done
+  systemctl daemon-reload
+' sh duckyard-server duckyard-agent
+mrun systemctl show duckyard-server duckyard-agent \
+  --property=DropInPaths,ProtectSystem,ProtectHome,PrivateTmp,NoNewPrivileges
+```
+
+`DropInPaths` 应以该 drop-in 结尾，加固项为 `yes` 或 `strict`。服务启动后，Server 进程的凭据目录应包含 `admin-password`。
+
 ## 测试数据
 
 ### 有可观察响应的测试包
