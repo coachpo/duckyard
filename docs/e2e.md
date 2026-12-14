@@ -1069,7 +1069,9 @@ H01 的 B mTLS 请求在 B 内执行，证书/私钥留在各自 Host 内。对 
 
 D01、D02 的 Server 监听 machine 回环 8443，OrbStack 把它转发到 Mac 的 `127.0.0.1:8443`。浏览器打开 `https://localhost:8443` 前，用 `lsof -nP -iTCP:8443 -sTCP:LISTEN` 确认 Mac 上的监听进程是 OrbStack，并在本轮 NSS profile 导入对应 CA。打开 Restart 测试时，可用 `mrun sudo -n systemctl kill --kill-whom=main --signal=SIGKILL duckyard-agent.service` 触发，Server 单元同理。自定义 TLS 测试签发证书应包含浏览器及 Agent 实际访问名，私钥放到单元用户可读的专用 `/etc/duckyard/` 路径。在 `server.env` 配置 `DUCKYARD_TLS_CERT` 和 `DUCKYARD_TLS_KEY`，Agent 的 `--ca` 切换到该签发链，保留原 Agent 身份。验证正式单元时分别记录 `User`、`StateDirectory`、`ProtectHome`、`SupplementaryGroups` 和 `NRestarts`。[systemd 安装与路径](operations.md#systemd) · [Server 单元](../deploy/systemd/duckyard-server.service) · [Agent 单元](../deploy/systemd/duckyard-agent.service)
 
-D02 的 SSH 来源用本轮 sshd 镜像在 machine 的引擎中提供只读副本，授权方式同 [SSH 认证 fixture](#ssh-认证-fixture)。用 `docker save "$sshd_image" | mdocker load` 导入并启动容器，再用 `mdocker network connect --alias git-ssh.d02 <网络> <容器>` 接入 Server 容器所在的 Compose 网络。`known_hosts` 按 `git-ssh.d02` 记录该容器的 `/etc/ssh/ssh_host_ed25519_key.pub`，SSH 配置经 `compose.override.yaml` 挂载并启用 `StrictHostKeyChecking yes`。sshd 容器重建后重新获取主机公钥。[Docker Compose 部署](operations.md#docker-compose)
+D02 的 SSH 来源用本轮 sshd 镜像在 machine 的引擎中提供只读副本，授权方式同 [SSH 认证 fixture](#ssh-认证-fixture)。用 `docker save "$sshd_image" | mdocker load` 导入并启动容器，再用 `mdocker network connect --alias git-ssh.d02 <网络> <容器>` 接入 Server 容器所在的 Compose 网络。`known_hosts` 按 `git-ssh.d02` 记录该容器的 `/etc/ssh/ssh_host_ed25519_key.pub`，SSH 配置经 `compose.override.yaml` 挂载并启用 `StrictHostKeyChecking yes`。sshd 容器重建后重新获取主机公钥。
+
+D02 的 HTTPS 来源同样在 machine 的引擎中提供。用 `python:3.12-alpine` 容器运行 [HTTPS 认证 fixture](#https-认证-fixture) 的副本，安装 `git` 和 `git-daemon`（Alpine 的 `git http-backend` 在后者中）。副本监听 `0.0.0.0`，并给 Git 响应补 `Content-Length`，因为 Server 镜像中的 Git 使用 OpenSSL 3，会把未发送 `close_notify` 的连接结束当作错误。证书由本轮测试 CA 为 `git-https.d02` 签发，容器以该别名接入同一 Compose 网络。`DUCKYARD_MARKETPLACE_GIT_CONFIG` 只对该 URL 设置 `sslCAInfo` 和读取挂载口令文件的 credential helper，这些文件同样由 UID `10001` 所有。`docker compose down` 会删除该网络，因此先把两个 fixture 容器移出网络，`up -d` 后再接入。[Docker Compose 部署](operations.md#docker-compose)
 
 ## 重跑与清理
 
